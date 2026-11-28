@@ -311,6 +311,7 @@ type App struct {
 	sendEmail                 mailout.Sender
 	hostingSnapshotReports    chan struct{}
 	hostingSnapshotDeliveries chan hostingSnapshotNetChanDeliveryTask
+	hostingDiskAlertWake      chan struct{}
 	hostingAndSupportPanel    chan hostingAndSupportPanelRequest
 	billingInvoices           chan billingInvoiceProcessRequest
 	renderTemplates           renderTemplateProcess
@@ -4720,6 +4721,10 @@ type analyticsDomainResolution struct {
 }
 
 func (a *App) resolveAnalyticsDomain(domain string, resolutions map[string]analyticsDomainResolution) string {
+	domain = canonicalLocalDomain(domain)
+	if domain == "" {
+		return ""
+	}
 	if a.siteDatabaseRouter == nil {
 		return domain
 	}
@@ -4729,13 +4734,17 @@ func (a *App) resolveAnalyticsDomain(domain string, resolutions map[string]analy
 	}
 	boundary, cancel := context.WithTimeout(contextWithDomain(context.Background(), domain), 250*time.Millisecond)
 	defer cancel()
-	var primary string
-	rows, err := a.siteDatabaseRouter.QueryContext(boundary, `SELECT primary_domain FROM domain_aliases WHERE alias_domain=? AND is_verified=1 AND dns_a_ok=1`, domain)
-	if err == nil {
-		if rows.Next() {
-			err = rows.Scan(&primary)
+	primary := a.analyticsSystemWWWDomain(boundary, domain)
+	var err error
+	if primary == "" {
+		var rows *sql.Rows
+		rows, err = a.siteDatabaseRouter.QueryContext(boundary, `SELECT primary_domain FROM domain_aliases WHERE alias_domain=? AND is_verified=1 AND dns_a_ok=1`, domain)
+		if err == nil {
+			if rows.Next() {
+				err = rows.Scan(&primary)
+			}
+			err = errors.Join(err, rows.Err(), rows.Close())
 		}
-		err = errors.Join(err, rows.Err(), rows.Close())
 	}
 	resolved := analyticsDomainResolution{domain: domain, expires: now.Add(time.Minute)}
 	if err == nil && strings.TrimSpace(primary) != "" {
@@ -4744,7 +4753,7 @@ func (a *App) resolveAnalyticsDomain(domain string, resolutions map[string]analy
 		// A failing alias lookup must not discard observations for a known
 		// primary site. Never create an analytics database for an unknown host.
 		primaryFile := siteDatabaseFile(siteDatabaseRootPath(a.serverControlDBPath()), domain)
-		if info, statErr := os.Stat(primaryFile); statErr == nil && info.Mode().IsRegular() {
+		if info, statErr := os.Stat(primaryFile); !a.siteDatabaseRouter.partitioned && statErr == nil && info.Mode().IsRegular() {
 			resolved.domain = domain
 		} else {
 			resolved.domain = ""
@@ -4763,6 +4772,52 @@ func (a *App) resolveAnalyticsDomain(domain string, resolutions map[string]analy
 		resolutions[resolved.domain] = analyticsDomainResolution{domain: resolved.domain, expires: resolved.expires}
 	}
 	return resolved.domain
+}
+
+func (a *App) analyticsSystemWWWDomain(ctx context.Context, domain string) string {
+	if !strings.HasPrefix(domain, "www.") || a.controlDatabase == nil {
+		return ""
+	}
+	primary := a.systemWWWStorageDomain(ctx, domain)
+	if primary == "" {
+		return ""
+	}
+	primaryContext := contextWithDomain(ctx, primary)
+	rows, err := a.siteDatabaseRouter.QueryContext(primaryContext, `SELECT primary_domain FROM domain_aliases WHERE alias_domain=? AND is_verified=1 AND dns_a_ok=1`, primary)
+	if err != nil {
+		return ""
+	}
+	if rows.Next() {
+		err = rows.Scan(&primary)
+	}
+	if errors.Join(err, rows.Err(), rows.Close()) != nil {
+		return ""
+	}
+	primaryContext = contextWithDomain(ctx, primary)
+	setting := a.domainAutomaticSSLSetting(primaryContext, domain)
+	checked, err := time.Parse(time.RFC3339, setting.LastCheckedAt)
+	if age := time.Since(checked); err == nil && setting.Enabled && age >= 0 && age < 24*time.Hour {
+		return primary
+	}
+	if a.webPublicIPs == nil {
+		return ""
+	}
+	inventory, err := a.webIPSnapshot(ctx.Done())
+	if err != nil {
+		return ""
+	}
+	addresses, err := net.DefaultResolver.LookupIPAddr(ctx, domain)
+	if err != nil {
+		return ""
+	}
+	records := make([]net.IP, 0, len(addresses))
+	for _, address := range addresses {
+		records = append(records, address.IP)
+	}
+	if domainIPRecordsMatchAll(records, inventory.Candidates()) {
+		return primary
+	}
+	return ""
 }
 
 func (a *App) analyticsEventIsAdmin(r *http.Request, contentSource string) bool {
@@ -5607,8 +5662,10 @@ func (a *App) runBrowserAnalytics(stopRequested <-chan struct{}) {
 			}
 			pressured = false
 			if len(maintenance) > 0 && now.Sub(lastMaintenance) >= time.Minute {
-				domain := maintenance[0]
-				if slot := slots[domain]; slot != nil {
+				domain := a.resolveAnalyticsDomain(maintenance[0], resolutions)
+				if domain == "" {
+					maintenance = maintenance[1:]
+				} else if slot := slots[domain]; slot != nil {
 					slot.dirty = true
 					maintenance = maintenance[1:]
 					lastMaintenance = now
@@ -5845,11 +5902,13 @@ func (a *App) runSecurityAnalytics(stop <-chan struct{}) {
 				continue
 			}
 			if len(maintenance) > 0 {
-				domain := maintenance[0]
+				domain := a.resolveAnalyticsDomain(maintenance[0], resolutions)
 				maintenance = maintenance[1:]
-				if state := load(domain); state != nil {
-					state.Prune(time.Now().UTC())
-					dirty[domain] = true
+				if domain != "" {
+					if state := load(domain); state != nil {
+						state.Prune(time.Now().UTC())
+						dirty[domain] = true
+					}
 				}
 			}
 			today := time.Now().UTC().Format("2006-01-02")
@@ -10901,6 +10960,7 @@ func runSitebrushServer(ctx context.Context, config serverRunConfig) error {
 		go application.runSecurityGlobalSync(ctx.Done())
 		application.hostingSnapshotDeliveries = startHostingSnapshotNetChanDeliveryWorker(ctx.Done(), application.centralNetChanIdentity)
 		application.hostingSnapshotReports = application.startHostingSnapshotReporter(ctx)
+		application.hostingDiskAlertWake = application.startHostingDiskAlertWorker(ctx)
 		application.startHostingSnapshotMetricsMonitor(ctx)
 		application.startHostingSnapshotNetChanListener(ctx)
 		application.startHostingServerMonitor(ctx)
@@ -38442,57 +38502,42 @@ func (a *App) decodeServiceMailRelayRequest(ctx context.Context, requestBody []b
 	return request, nil
 }
 
+var errRelayKeyUnavailable = errors.New("relay encryption key is not configured")
+var errRelayKeyRead = errors.New("relay encryption key could not be read")
+
 func serviceMailDecryptRelayEnvelope(envelope serviceMailEncryptedEnvelope, fallbackRelayDomain string) ([]byte, error) {
 	privateKeyBytes, found := serviceMailRelayPrivateKeyForDomain(firstNonEmpty(envelope.RelayDomain, fallbackRelayDomain))
 	if !found {
-		return nil, errors.New("relay private key is not configured")
+		return nil, errRelayKeyUnavailable
 	}
-	relayPrivateKey, err := ecdh.X25519().NewPrivateKey(privateKeyBytes)
-	if err != nil {
-		return nil, err
-	}
-	ephemeralPublicKeyBytes, err := base64.StdEncoding.DecodeString(strings.TrimSpace(envelope.EphemeralPublicKey))
-	if err != nil {
-		return nil, err
-	}
-	ephemeralPublicKey, err := ecdh.X25519().NewPublicKey(ephemeralPublicKeyBytes)
-	if err != nil {
-		return nil, err
-	}
-	sharedSecret, err := relayPrivateKey.ECDH(ephemeralPublicKey)
-	if err != nil {
-		return nil, err
-	}
-	encryptionKey := sha256.Sum256(append([]byte("sitebrush service mail relay\n"), sharedSecret...))
-	block, err := aes.NewCipher(encryptionKey[:])
-	if err != nil {
-		return nil, err
-	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, err
-	}
-	nonce, err := base64.StdEncoding.DecodeString(strings.TrimSpace(envelope.Nonce))
-	if err != nil {
-		return nil, err
-	}
-	ciphertext, err := base64.StdEncoding.DecodeString(strings.TrimSpace(envelope.Ciphertext))
-	if err != nil {
-		return nil, err
-	}
-	return gcm.Open(nil, nonce, ciphertext, nil)
+	return serviceMailDecryptRelayEnvelopeWithPrivateKey(envelope, privateKeyBytes)
 }
 
 func (a *App) decryptServiceMailRelayEnvelope(ctx context.Context, envelope serviceMailEncryptedEnvelope, fallbackRelayDomain string) ([]byte, error) {
-	relayDomain := firstNonEmpty(envelope.RelayDomain, fallbackRelayDomain)
+	relayDomain := normalizeDomainName(firstNonEmpty(envelope.RelayDomain, fallbackRelayDomain))
 	privateKeyBytes, found := serviceMailRelayPrivateKeyForDomain(relayDomain)
-	if !found && a != nil {
-		privateKeyBytes, found = a.serviceMailRelayPrivateKeyFromControlDatabase(ctx, relayDomain)
-	}
 	if !found {
-		return nil, errors.New("relay private key is not configured")
+		if a == nil || relayDomain != "sitebrush.com" {
+			return nil, errRelayKeyUnavailable
+		}
+		var err error
+		privateKeyBytes, err = a.serviceMailRelayPrivateKeyFromControlDatabase(ctx, relayDomain)
+		if err != nil {
+			return nil, err
+		}
 	}
 	return serviceMailDecryptRelayEnvelopeWithPrivateKey(envelope, privateKeyBytes)
+}
+
+func relayDecodeFailure(err error) (string, int) {
+	switch {
+	case errors.Is(err, errRelayKeyUnavailable):
+		return errRelayKeyUnavailable.Error(), http.StatusServiceUnavailable
+	case errors.Is(err, errRelayKeyRead):
+		return errRelayKeyRead.Error(), http.StatusServiceUnavailable
+	default:
+		return "bad request", http.StatusBadRequest
+	}
 }
 
 func serviceMailDecryptRelayEnvelopeWithPrivateKey(envelope serviceMailEncryptedEnvelope, privateKeyBytes []byte) ([]byte, error) {
@@ -38525,6 +38570,9 @@ func serviceMailDecryptRelayEnvelopeWithPrivateKey(envelope serviceMailEncrypted
 	if err != nil {
 		return nil, err
 	}
+	if len(nonce) != gcm.NonceSize() {
+		return nil, errors.New("invalid relay nonce")
+	}
 	ciphertext, err := base64.StdEncoding.DecodeString(strings.TrimSpace(envelope.Ciphertext))
 	if err != nil {
 		return nil, err
@@ -38532,30 +38580,65 @@ func serviceMailDecryptRelayEnvelopeWithPrivateKey(envelope serviceMailEncrypted
 	return gcm.Open(nil, nonce, ciphertext, nil)
 }
 
-func (a *App) serviceMailRelayPrivateKeyFromControlDatabase(ctx context.Context, relayDomain string) ([]byte, bool) {
-	if normalizeDomainName(relayDomain) != "sitebrush.com" {
-		return nil, false
+func (a *App) serviceMailRelayPrivateKeyFromControlDatabase(ctx context.Context, relayDomain string) ([]byte, error) {
+	var privateKeyPath, recordedPublicKey string
+	readBinding := func(database *sql.DB) error {
+		return database.QueryRowContext(ctx, `SELECT COALESCE(private_key_path,''),COALESCE(public_key,'') FROM sitebrush_com_keys WHERE domain='sitebrush.com'`).Scan(&privateKeyPath, &recordedPublicKey)
 	}
-	var privateKeyPath string
-	if err := a.withServerControlDatabaseRead(ctx, "service-mail-relay-key", func(database *sql.DB) error {
-		return database.QueryRowContext(ctx, `SELECT private_key_path FROM sitebrush_com_keys WHERE domain='sitebrush.com'`).Scan(&privateKeyPath)
-	}); err != nil {
-		return nil, false
+	err := a.withServerControlDatabaseRead(ctx, "service-mail-relay-key", readBinding)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("%w: %v", errRelayKeyRead, err)
 	}
-	if strings.TrimSpace(privateKeyPath) == "" {
-		if err := a.migrateLegacySitebrushComPrivateKey(ctx); err != nil {
-			return nil, false
+	if err == nil && strings.TrimSpace(privateKeyPath) == "" {
+		if a.migrateLegacySitebrushComPrivateKey(ctx) == nil {
+			if err := a.withServerControlDatabaseRead(ctx, "service-mail-relay-key-reload", readBinding); err != nil {
+				return nil, fmt.Errorf("%w: %v", errRelayKeyRead, err)
+			}
 		}
-		_ = a.withServerControlDatabaseRead(ctx, "service-mail-relay-key-reload", func(database *sql.DB) error {
-			return database.QueryRowContext(ctx, `SELECT private_key_path FROM sitebrush_com_keys WHERE domain='sitebrush.com'`).Scan(&privateKeyPath)
-		})
 	}
-	privateKeyBytes, readErr := a.readFileInsideStorage(strings.TrimSpace(privateKeyPath))
-	if readErr != nil {
-		return nil, false
+
+	// A restored control database can contain an absolute path from its old
+	// installation. Only a key matching the expected public identity is reusable.
+	expectedPublicKey, _ := serviceMailRelayPublicKeyForDomain(relayDomain)
+	if recorded, decodeErr := base64.StdEncoding.DecodeString(strings.TrimSpace(recordedPublicKey)); decodeErr == nil && len(recorded) == 32 {
+		expectedPublicKey = recorded
 	}
-	decodedKeyBytes, decodeErr := base64.StdEncoding.DecodeString(strings.TrimSpace(string(privateKeyBytes)))
-	return decodedKeyBytes, decodeErr == nil && len(decodedKeyBytes) == 32
+	keyDirectory := filepath.Join(a.storageRootDir(), "keys", "sitebrush.com")
+	currentPath := filepath.Join(keyDirectory, "relay-x25519.private")
+	var readFailure error
+	for _, location := range []string{strings.TrimSpace(privateKeyPath), currentPath} {
+		if location == "" {
+			continue
+		}
+		realPath, pathErr := a.existingPathInsideStorageSubtree(keyDirectory, location)
+		if errors.Is(pathErr, os.ErrNotExist) {
+			continue
+		}
+		if pathErr != nil {
+			readFailure = pathErr
+			continue
+		}
+		encoded, readErr := a.readFileInsideStorage(realPath)
+		if readErr != nil {
+			readFailure = readErr
+			continue
+		}
+		decoded, decodeErr := base64.StdEncoding.DecodeString(strings.TrimSpace(string(encoded)))
+		if decodeErr != nil {
+			readFailure = errors.New("invalid relay key encoding")
+			continue
+		}
+		key, keyErr := ecdh.X25519().NewPrivateKey(decoded)
+		if keyErr != nil || !bytes.Equal(key.PublicKey().Bytes(), expectedPublicKey) {
+			readFailure = errors.New("relay key does not match its public identity")
+			continue
+		}
+		return decoded, nil
+	}
+	if readFailure != nil {
+		return nil, fmt.Errorf("%w: %v", errRelayKeyRead, readFailure)
+	}
+	return nil, errRelayKeyUnavailable
 }
 
 func serviceMailRelayPublicKeyForURL(relayURL string) ([]byte, bool) {
@@ -39077,11 +39160,13 @@ func (a *App) sendHostingSnapshotWithRegistration(ctx context.Context, snapshotU
 }
 
 func (a *App) reportHostingSnapshot(ctx context.Context) error {
-	netChanErr := a.reportHostingSnapshotNetChan(ctx)
+	snapshot, err := a.buildHostingSnapshot(ctx)
+	if err != nil {
+		return err
+	}
+	netChanErr := a.reportHostingSnapshotNetChan(ctx, &snapshot)
 	if netChanErr == nil {
 		return nil
-	} else if errors.Is(netChanErr, errMailMonitorLegacyPeer) {
-		return netChanErr
 	} else {
 		mailDiagnosticLog("hosting snapshot netchan report skipped: %s", diagnosticlog.SafeLogValue(netChanErr.Error()))
 	}
@@ -39098,10 +39183,6 @@ func (a *App) reportHostingSnapshot(ctx context.Context) error {
 	}
 	if len(encryptedSnapshotURLs) == 0 {
 		return errors.Join(fmt.Errorf("NetChan registry: %w", netChanErr), fmt.Errorf("HTTPS registry encryption key is not configured for %s", serviceMailRelayDomainFromURL(firstNonEmpty(snapshotURLs...))))
-	}
-	snapshot, err := a.buildHostingSnapshot(ctx)
-	if err != nil {
-		return err
 	}
 	request := serviceMailRequest{
 		Version:         2,
@@ -39123,18 +39204,33 @@ func (a *App) reportHostingSnapshot(ctx context.Context) error {
 		if a.systemMailOwnerDomain(ctx) == "sitebrush.com" {
 			return nil
 		}
-		return a.syncMailMonitor(ctx, func(payload []byte) error {
+		a.syncHostingSnapshotMailMonitor(ctx, func(payload []byte) error {
 			encrypted, err := serviceMailEncryptPayloadForRelay(snapshotURL, payload)
 			if err != nil {
 				return err
 			}
 			return postServiceMailRelayPayload(ctx, snapshotURL, encrypted, payload, true)
 		})
+		return nil
 	}
 	if lastErr != nil {
 		return errors.Join(fmt.Errorf("NetChan registry: %w", netChanErr), fmt.Errorf("HTTPS registry: %w", lastErr))
 	}
 	return errors.New("hosting snapshot url is empty")
+}
+
+func (a *App) syncHostingSnapshotMailMonitor(ctx context.Context, deliver func([]byte) error) {
+	if err := a.syncMailMonitor(ctx, deliver); err != nil {
+		summary := fmt.Sprintf("MAIL journal sync pending after registry acknowledgment: %s", mailmonitor.SafeError(err))
+		if a.mailSummaryLogs == nil {
+			mailDiagnosticLog("%s", summary)
+			return
+		}
+		select {
+		case a.mailSummaryLogs <- mailmonitor.LogMessage{Key: "registry:mail-journal", Text: summary}:
+		default:
+		}
+	}
 }
 
 func (a *App) startHostingSnapshotNetChanListener(ctx context.Context) {
@@ -39167,6 +39263,8 @@ func (a *App) sitebrushNetChanServerTLS(ctx context.Context) (*tls.Config, error
 func (a *App) serveHostingSnapshotNetChanListener(stop <-chan struct{}, legacyContext context.Context, listener *netchan.Listener[sitebrushNetChanRequest]) {
 	defer listener.Close()
 	errorsChannel := listener.Errors
+	var lastNonTLSLog time.Time
+	var nonTLSConnections int
 	for {
 		select {
 		case <-stop:
@@ -39181,11 +39279,24 @@ func (a *App) serveHostingSnapshotNetChanListener(stop <-chan struct{}, legacyCo
 				errorsChannel = nil
 				continue
 			}
+			if isHostingNetChanNonTLSPeer(err) {
+				nonTLSConnections++
+				if now := time.Now(); now.Sub(lastNonTLSLog) >= 5*time.Minute {
+					log.Printf("hosting snapshot netchan rejected non-TLS connections count=%d", nonTLSConnections)
+					lastNonTLSLog, nonTLSConnections = now, 0
+				}
+				continue
+			}
 			log.Printf("hosting snapshot netchan listener error: %v", err)
 		case <-listener.Done:
 			return
 		}
 	}
+}
+
+func isHostingNetChanNonTLSPeer(err error) bool {
+	var header tls.RecordHeaderError
+	return errors.As(err, &header) && strings.HasPrefix(header.Msg, "first record does not look like a TLS handshake")
 }
 
 func (a *App) serveHostingSnapshotNetChanConnection(stop <-chan struct{}, legacyContext context.Context, connection *netchan.Channel[sitebrushNetChanRequest]) {
@@ -39253,8 +39364,9 @@ func (a *App) handleSitebrushNetChanPayload(ctx context.Context, payload []byte)
 		decodeErr = json.Unmarshal(payload, &request)
 	}
 	if decodeErr != nil {
-		log.Printf("hosting snapshot netchan decode failed: %v", decodeErr)
-		return sitebrushNetChanResponse{Status: "payload is invalid", StatusCode: http.StatusBadRequest}
+		message, status := relayDecodeFailure(decodeErr)
+		a.logRelayDecodeFailure("NetChan", message, status)
+		return sitebrushNetChanResponse{Status: message, StatusCode: status}
 	}
 	var status string
 	var statusCode int
@@ -39695,19 +39807,15 @@ func (a *App) handleSecurityReputationRequest(ctx context.Context, request servi
 	}
 }
 
-func (a *App) reportHostingSnapshotNetChan(ctx context.Context) error {
+func (a *App) reportHostingSnapshotNetChan(ctx context.Context, snapshot *hostingandsupport.HostingSnapshot) error {
 	addresses := centralHostingSnapshotNetChanAddresses()
 	if len(addresses) == 0 {
 		return errors.New("hosting snapshot netchan address is not configured")
 	}
-	snapshot, err := a.buildHostingSnapshot(ctx)
-	if err != nil {
-		return err
-	}
 	request := serviceMailRequest{
 		Version:         1,
 		CodeKind:        "installation_register",
-		HostingSnapshot: &snapshot,
+		HostingSnapshot: snapshot,
 		LanguageCode:    "en",
 		CreatedAt:       time.Now().UTC().Format(time.RFC3339),
 	}
@@ -39717,9 +39825,11 @@ func (a *App) reportHostingSnapshotNetChan(ctx context.Context) error {
 		deliveries = startHostingSnapshotNetChanDeliveryWorker(ctx.Done(), a.centralNetChanIdentity)
 	}
 	for _, address := range addresses {
-		err := a.sendSignedRequestCompatible(ctx, request, func(payload []byte) error {
-			return sendHostingSnapshotNetChanPayload(ctx, deliveries, address, payload)
+		attempt, cancel := context.WithTimeout(ctx, 9*time.Second)
+		err := a.sendSignedRequestCompatible(attempt, request, func(payload []byte) error {
+			return sendHostingSnapshotNetChanPayload(attempt, deliveries, address, payload)
 		})
+		cancel()
 		if err != nil {
 			lastErr = err
 			continue
@@ -39727,9 +39837,10 @@ func (a *App) reportHostingSnapshotNetChan(ctx context.Context) error {
 		if a.systemMailOwnerDomain(ctx) == "sitebrush.com" {
 			return nil
 		}
-		return a.syncMailMonitor(ctx, func(payload []byte) error {
+		a.syncHostingSnapshotMailMonitor(ctx, func(payload []byte) error {
 			return sendHostingSnapshotNetChanPayload(ctx, deliveries, address, payload)
 		})
+		return nil
 	}
 	if lastErr != nil {
 		return lastErr
@@ -39973,7 +40084,7 @@ func performHostingSnapshotNetChanDelivery(stop <-chan struct{}, task hostingSna
 	if err != nil {
 		return err, true
 	}
-	connection, err := netchan.Dial[sitebrushNetChanRequest](address, netchantransport.ConfigureWithDiagnostics(netchan.Config{TLS: configuration}, stop, protocolReports))
+	connection, err := netchan.Dial[sitebrushNetChanRequest](address, netchantransport.ConfigureWithDiagnostics(netchan.Config{TLS: configuration}, task.session, protocolReports))
 	if err != nil {
 		return err, true
 	}
@@ -39993,9 +40104,30 @@ func performHostingSnapshotNetChanDelivery(stop <-chan struct{}, task hostingSna
 	defer timer.Stop()
 	errorsChannel := connection.Errors
 	deliveryComplete := false
-	responseReceived := false
-	var closeFinished <-chan error
-	var responseError error
+	accept := func(response sitebrushNetChanResponse, open bool) error {
+		if !open || response.StatusCode < 200 || response.StatusCode > 599 {
+			_ = connection.Abort()
+			return errors.New("invalid registry acknowledgment")
+		}
+		status = response.StatusCode
+		peerVersion = netChanPeerVersion(response.Payload)
+		// A reply proves the request reached the receiver. Teardown is bounded
+		// separately and cannot replace the receiver's application outcome.
+		finishRegistryContact(stop, task.session, connection.Close, connection.Abort)
+		if response.StatusCode >= 300 {
+			return serviceMailRelayRejection{Transport: "netchan", StatusCode: response.StatusCode, Message: response.Status}
+		}
+		return nil
+	}
+	transportFailure := func(failure error) error {
+		select {
+		case response, open := <-networkResponse:
+			return accept(response, open)
+		default:
+			_ = connection.Abort()
+			return failure
+		}
+	}
 	for {
 		select {
 		case selected := <-protocolReports:
@@ -40008,53 +40140,45 @@ func performHostingSnapshotNetChanDelivery(stop <-chan struct{}, task hostingSna
 			return errHostingSnapshotNetChanDeliveryCanceled, false
 		case err := <-deliveryFinished:
 			if err != nil {
-				_ = connection.Abort()
-				return err, true
+				return transportFailure(err), true
 			}
 			deliveryComplete = true
 			deliveryFinished = nil
-		case response := <-networkResponse:
-			status = response.StatusCode
-			peerVersion = netChanPeerVersion(response.Payload)
-			responseReceived = true
-			networkResponse = nil
-			if response.StatusCode >= 400 {
-				responseError = serviceMailRelayRejection{Transport: "netchan", StatusCode: response.StatusCode, Message: response.Status}
-			}
+		case response, open := <-networkResponse:
+			return accept(response, open), true
 		case err, isOpen := <-errorsChannel:
 			if !isOpen {
 				errorsChannel = nil
 				continue
 			}
 			log.Printf("hosting snapshot netchan delivery error address=%s: %v", address, err)
-		case err := <-closeFinished:
-			if err != nil {
-				return err, true
-			}
-			return responseError, true
 		case <-connection.Done:
-			// An application response proves that the remote worker received and
-			// handled the task even if transport shutdown wins the Deliver race.
-			if responseReceived {
-				return responseError, true
-			}
 			if !deliveryComplete {
-				return netchan.ErrChannelClosed, true
+				return transportFailure(netchan.ErrChannelClosed), true
 			}
-			return errors.New("sitebrush netchan closed without a response"), true
+			return transportFailure(errors.New("sitebrush netchan closed without a response")), true
 		case <-timer.C:
-			_ = connection.Abort()
-			return errors.New("netchan delivery timed out"), true
-		}
-		if deliveryComplete && responseReceived && closeFinished == nil {
-			finished := make(chan error, 1)
-			go func() {
-				finished <- connection.Close()
-			}()
-			closeFinished = finished
-			errorsChannel = nil
+			return transportFailure(errors.New("netchan delivery timed out")), true
 		}
 	}
+}
+
+func finishRegistryContact(stop, session <-chan struct{}, closeContact, abort func() error) {
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		_ = closeContact()
+	}()
+	grace := time.NewTimer(250 * time.Millisecond)
+	defer grace.Stop()
+	select {
+	case <-finished:
+		return
+	case <-stop:
+	case <-session:
+	case <-grace.C:
+	}
+	_ = abort()
 }
 
 func hostingSnapshotNetChanDeliveryCanceled(session <-chan struct{}) bool {
@@ -41292,7 +41416,9 @@ func (a *App) serviceMailRelayEndpoint(w http.ResponseWriter, r *http.Request) {
 	}
 	request, err := a.decodeServiceMailRelayRequest(r.Context(), requestBody, a.siteDomain(r.Context(), r))
 	if err != nil {
-		http.Error(w, "bad request", http.StatusBadRequest)
+		message, status := relayDecodeFailure(err)
+		a.logRelayDecodeFailure("HTTPS", message, status)
+		http.Error(w, message, status)
 		return
 	}
 	sourceIP := clientIPAddress(r)
@@ -41318,7 +41444,9 @@ func (a *App) hostingSnapshotEndpoint(w http.ResponseWriter, r *http.Request) {
 	}
 	request, err := a.decodeServiceMailRelayRequest(r.Context(), requestBody, a.siteDomain(r.Context(), r))
 	if err != nil {
-		http.Error(w, "bad request", http.StatusBadRequest)
+		message, status := relayDecodeFailure(err)
+		a.logRelayDecodeFailure("HTTPS", message, status)
+		http.Error(w, message, status)
 		return
 	}
 	status, statusCode := a.handleHostingSnapshotRequest(r.Context(), request, clientIPAddress(r))
@@ -41328,6 +41456,22 @@ func (a *App) hostingSnapshotEndpoint(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]string{"status": status})
+}
+
+func (a *App) logRelayDecodeFailure(transport, message string, status int) {
+	if status != http.StatusServiceUnavailable {
+		mailDiagnosticLog("relay decode rejected transport=%s status=%d", transport, status)
+		return
+	}
+	entry := fmt.Sprintf("relay decode unavailable transport=%s reason=%s", transport, message)
+	if a.mailSummaryLogs == nil {
+		log.Print(entry)
+		return
+	}
+	select {
+	case a.mailSummaryLogs <- mailmonitor.LogMessage{Key: "relay-decode:" + transport + ":" + message, Text: entry}:
+	default:
+	}
 }
 
 func (a *App) handleHostingSnapshotRequest(ctx context.Context, request serviceMailRequest, sourceIP string) (string, int) {
@@ -41378,10 +41522,13 @@ func (a *App) handleHostingSnapshotRequest(ctx context.Context, request serviceM
 		return nil
 	})
 	if err != nil {
+		if statusCode < http.StatusBadRequest {
+			return "snapshot storage unavailable", http.StatusServiceUnavailable
+		}
 		return status, statusCode
 	}
 	a.refreshHostingAndSupportPanel()
-	a.notifyHostingSnapshotDiskThreshold(ctx, snapshot)
+	a.wakeHostingDiskAlerts()
 	return "stored", http.StatusOK
 }
 
@@ -41459,16 +41606,63 @@ func safeServerSettingSuffix(value string) string {
 	return regexp.MustCompile(`[^a-zA-Z0-9_.-]+`).ReplaceAllString(value, "_")
 }
 
-func (a *App) notifyServiceMailRequestHostingSnapshotDiskThreshold(ctx context.Context, request serviceMailRequest, sourceIP string) {
-	if request.HostingSnapshot == nil {
+func (a *App) wakeHostingDiskAlerts() {
+	select {
+	case a.hostingDiskAlertWake <- struct{}{}:
+	default:
+	}
+}
+
+// Snapshots are durable before this worker reads them, so a coalesced wakeup
+// or a restart cannot make a receiver wait for email or lose an alert candidate.
+func (a *App) startHostingDiskAlertWorker(ctx context.Context) chan struct{} {
+	wake := make(chan struct{}, 1)
+	go func() {
+		timer := time.NewTimer(20 * time.Second)
+		defer timer.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-wake:
+			case <-timer.C:
+			}
+			a.checkPersistedHostingDiskAlerts(ctx)
+			timer.Reset(5 * time.Minute)
+		}
+	}()
+	return wake
+}
+
+func (a *App) checkPersistedHostingDiskAlerts(ctx context.Context) {
+	var snapshots []hostingandsupport.HostingSnapshot
+	err := a.withServerControlDatabaseRead(ctx, "hosting-disk-alert-candidates", func(database *sql.DB) error {
+		rows, err := database.QueryContext(ctx, `SELECT installation_id,COALESCE(owner_email,''),COALESCE(server_domain,''),COALESCE(server_ip,''),disk_free_bytes,disk_total_bytes FROM client_hostings WHERE disk_total_bytes>0`)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var snapshot hostingandsupport.HostingSnapshot
+			if err := rows.Scan(&snapshot.InstallationID, &snapshot.OwnerEmail, &snapshot.ServerDomain, &snapshot.ServerIP, &snapshot.DiskFreeBytes, &snapshot.DiskTotalBytes); err != nil {
+				return err
+			}
+			snapshots = append(snapshots, snapshot)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		if ctx.Err() == nil {
+			log.Printf("hosting disk alert read failed: %s", diagnosticlog.SafeLogValue(err.Error()))
+		}
 		return
 	}
-	snapshot := *request.HostingSnapshot
-	snapshot.InstallationID = request.InstallationID
-	if strings.TrimSpace(snapshot.ServerIP) == "" {
-		snapshot.ServerIP = strings.TrimSpace(sourceIP)
+	for _, snapshot := range snapshots {
+		if ctx.Err() != nil {
+			return
+		}
+		a.notifyHostingSnapshotDiskThreshold(ctx, snapshot)
 	}
-	a.notifyHostingSnapshotDiskThreshold(ctx, snapshot)
 }
 
 func (a *App) handleServiceMailRelayRequest(ctx context.Context, r *http.Request, request serviceMailRequest, sourceIP string) (string, int) {
@@ -41638,7 +41832,9 @@ func (a *App) handleServiceMailRelayRequest(ctx context.Context, r *http.Request
 		return err.Error(), http.StatusInternalServerError
 	}
 	a.refreshHostingAndSupportPanel()
-	a.notifyServiceMailRequestHostingSnapshotDiskThreshold(ctx, request, sourceIP)
+	if request.HostingSnapshot != nil && responseStatus < http.StatusBadRequest {
+		a.wakeHostingDiskAlerts()
+	}
 	if !shouldSend {
 		return responseMessage, responseStatus
 	}
@@ -45281,7 +45477,14 @@ func (a *App) listSiteQuotaRows(ctx context.Context) ([]siteQuotaRow, error) {
 }
 
 func (a *App) listSiteQuotaRowsWithControlDatabase(ctx context.Context, controlDatabase *sql.DB) ([]siteQuotaRow, error) {
-	candidates, err := a.siteQuotaDatabaseCandidatesInsideStorage()
+	var candidates []siteQuotaDatabaseCandidate
+	var err error
+	partitioned := a.siteDatabaseRouter != nil && a.siteDatabaseRouter.partitioned
+	if partitioned {
+		candidates, err = a.siteQuotaRegistryCandidates(ctx, controlDatabase)
+	} else {
+		candidates, err = a.siteQuotaDatabaseCandidatesInsideStorage()
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -45298,7 +45501,7 @@ func (a *App) listSiteQuotaRowsWithControlDatabase(ctx context.Context, controlD
 				})
 			}
 		} else {
-			if a.siteDatabaseRouter != nil && a.siteDatabaseRouter.partitioned {
+			if partitioned {
 				var row siteQuotaRow
 				row, err = a.siteQuotaRowFromOwners(ctx, candidate)
 				if err == nil && len(row.AdminEmails) > 0 {
@@ -45309,18 +45512,6 @@ func (a *App) listSiteQuotaRowsWithControlDatabase(ctx context.Context, controlD
 			}
 		}
 		if err != nil {
-			if errors.Is(err, errSiteDatabaseMissing) && a.siteDatabaseRouter != nil && a.siteDatabaseRouter.partitioned {
-				registered, registrationErr := a.siteQuotaCandidateRegistered(ctx, candidate.fallbackDomain)
-				if registrationErr != nil {
-					return nil, registrationErr
-				}
-				if !registered {
-					// The router owns active sites. An orphaned database file must not
-					// prevent registered sites from reaching the panel and registry.
-					log.Printf("site quota skipped unregistered database candidate domain=%s", diagnosticlog.SafeLogValue(candidate.fallbackDomain))
-					continue
-				}
-			}
 			return nil, err
 		}
 		rows = append(rows, candidateRows...)
@@ -45335,22 +45526,44 @@ func (a *App) listSiteQuotaRowsWithControlDatabase(ctx context.Context, controlD
 	return rows, nil
 }
 
-func (a *App) siteQuotaCandidateRegistered(ctx context.Context, domain string) (bool, error) {
-	registered := false
-	err := a.withServerControlDatabaseRead(ctx, "site-quota-candidate-registry", func(database *sql.DB) error {
-		var found int
-		queryErr := database.QueryRowContext(ctx, `SELECT 1 FROM site_registry WHERE domain=?`, normalizeDomainName(domain)).Scan(&found)
-		if errors.Is(queryErr, sql.ErrNoRows) {
-			return nil
+func (a *App) siteQuotaRegistryCandidates(ctx context.Context, controlDatabase *sql.DB) ([]siteQuotaDatabaseCandidate, error) {
+	candidates := []siteQuotaDatabaseCandidate{{path: a.serverControlDBPath()}}
+	root := siteDatabaseRootPath(a.serverControlDBPath())
+	load := func(database *sql.DB) error {
+		rows, err := database.QueryContext(ctx, `SELECT domain,site_id FROM site_registry ORDER BY domain`)
+		if err != nil {
+			return err
 		}
-		registered = queryErr == nil
-		return queryErr
-	})
-	return registered, err
+		defer rows.Close()
+		for rows.Next() {
+			var domain, identifier string
+			if err := rows.Scan(&domain, &identifier); err != nil {
+				return err
+			}
+			if domain == "" || domain != normalizeDomainName(domain) || identifier != stableSiteID(domain) {
+				return errors.New("invalid site registry binding")
+			}
+			candidates = append(candidates, siteQuotaDatabaseCandidate{path: filepath.Join(root, identifier, "content.db"), fallbackDomain: domain})
+		}
+		return rows.Err()
+	}
+	var err error
+	if controlDatabase == nil {
+		err = a.withServerControlDatabaseRead(ctx, "list-site-quota-registry", load)
+	} else {
+		err = load(controlDatabase)
+	}
+	return candidates, err
 }
 
 func (a *App) siteQuotaRowFromOwners(ctx context.Context, candidate siteQuotaDatabaseCandidate) (siteQuotaRow, error) {
 	domain := normalizeDomainName(candidate.fallbackDomain)
+	if _, err := a.existingPathInsideStorageSubtree(siteDatabaseRootPath(a.serverControlDBPath()), candidate.path); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			err = errSiteDatabaseMissing
+		}
+		return siteQuotaRow{}, fmt.Errorf("load registered site %s: %w", domain, err)
+	}
 	siteContext := contextWithDomain(ctx, domain)
 	emailRows, err := a.db.QueryContext(siteContext, `SELECT email FROM users WHERE domain=? AND is_admin=1 AND TRIM(COALESCE(email,''))<>'' AND TRIM(COALESCE(password,''))<>'' ORDER BY email`, domain)
 	if err != nil {

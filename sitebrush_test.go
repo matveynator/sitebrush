@@ -2695,6 +2695,80 @@ func TestSitebrushNetChanHandlerDecryptsV2MailPayload(t *testing.T) {
 	}
 }
 
+func TestHostingSnapshotHTTPSFindsRestoredRelayKeyAndDistinguishesMissingKey(t *testing.T) {
+	application, _ := newTestApplication(t)
+	ctx := context.Background()
+	key, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	publicKey := base64.StdEncoding.EncodeToString(key.PublicKey().Bytes())
+	t.Setenv("SITEBRUSH_SERVICE_MAIL_RELAY_PUBLIC_KEY_SITEBRUSH_COM", publicKey)
+	t.Setenv("SITEBRUSH_SERVICE_MAIL_RELAY_PRIVATE_KEY_SITEBRUSH_COM", "")
+	t.Setenv("SITEBRUSH_SERVICE_MAIL_RELAY_PRIVATE_KEY", "")
+	request := signedServiceMailRequestForTest(t, application, serviceMailRequest{CodeKind: "hosting_snapshot", CreatedAt: time.Now().UTC().Format(time.RFC3339), HostingSnapshot: &hostingandsupport.HostingSnapshot{Version: 1, ServerDomain: "edge.example", DiskTotalBytes: 100, DiskFreeBytes: 2, OwnerEmail: "edge@example.com"}})
+	registerServiceMailInstallationForTest(t, application, request)
+	plain, err := json.Marshal(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const endpoint = "https://sitebrush.com/?hosting_snapshot"
+	encrypted, err := serviceMailEncryptPayloadForRelay(endpoint, plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	post := func(payload []byte, expected int) {
+		t.Helper()
+		response := httptest.NewRecorder()
+		application.hostingSnapshotEndpoint(response, httptest.NewRequest(http.MethodPost, endpoint, bytes.NewReader(payload)))
+		if response.Code != expected {
+			t.Fatalf("registry status=%d expected=%d body=%q", response.Code, expected, response.Body.String())
+		}
+	}
+	post(encrypted, http.StatusServiceUnavailable)
+	if response := application.handleSitebrushNetChanPayload(ctx, encrypted); response.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("NetChan key failure: %+v", response)
+	}
+	restored, err := application.writeSitebrushComPrivateKeyFile(base64.StdEncoding.EncodeToString(key.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := application.withServerControlDatabaseWrite(ctx, "test-restored-relay-key", func(database *sql.DB) error {
+		_, err := (hostingandsupport.Store{DB: database}).SaveSitebrushComKey(ctx, publicKey, filepath.Join(t.TempDir(), "old-storage", "relay-x25519.private"))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	application.hostingDiskAlertWake = make(chan struct{}, 1)
+	post(encrypted, http.StatusOK)
+	if len(application.hostingDiskAlertWake) != 1 {
+		t.Fatal("registry did not schedule the disk alert after accepting the snapshot")
+	}
+	application.checkPersistedHostingDiskAlerts(ctx)
+	select {
+	case job := <-application.emailDelivery:
+		if job.Message.To != "edge@example.com" {
+			t.Fatalf("unexpected persisted snapshot recipient: %q", job.Message.To)
+		}
+	default:
+		t.Fatal("disk alert worker could not read the acknowledged snapshot")
+	}
+	var malformed serviceMailEncryptedEnvelope
+	if err := json.Unmarshal(encrypted, &malformed); err != nil {
+		t.Fatal(err)
+	}
+	malformed.Nonce = ""
+	invalid, err := json.Marshal(malformed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	post(invalid, http.StatusBadRequest)
+	if err := os.WriteFile(restored, []byte("unreadable key encoding"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	post(encrypted, http.StatusServiceUnavailable)
+}
+
 func TestSystemMailRouteUsesLocalSMTPOnlyAfterAddressAndSPFAreReady(t *testing.T) {
 	application, _ := newTestApplication(t)
 	controlDatabase, err := openServerControlDatabaseForTest(context.Background(), application)
@@ -20585,6 +20659,52 @@ func TestHostingSnapshotNetChanListenerReceivesMalformedPayload(t *testing.T) {
 	}
 }
 
+func TestHostingSnapshotRegistryAcknowledgmentSurvivesStalledClose(t *testing.T) {
+	closed := make(chan struct{})
+	started := make(chan struct{})
+	finishRegistryContact(nil, nil, func() error {
+		close(started)
+		<-closed
+		return net.ErrClosed
+	}, func() error {
+		close(closed)
+		return nil
+	})
+	<-started
+	select {
+	case <-closed:
+	default:
+		t.Fatal("stalled contact was not aborted")
+	}
+	if !isHostingNetChanNonTLSPeer(fmt.Errorf("listener: %w", tls.RecordHeaderError{Msg: "first record does not look like a TLS handshake"})) ||
+		isHostingNetChanNonTLSPeer(errors.New("TLS peer identity rejected")) {
+		t.Fatal("only the non-TLS record should be aggregated")
+	}
+}
+
+func TestHostingSnapshotNetChanReportsActualReplyTimeout(t *testing.T) {
+	listener, err := listenTestSitebrushNetChan(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	go func() {
+		connection, ok := <-listener.Channels
+		if !ok {
+			return
+		}
+		defer connection.Abort()
+		<-connection.Receive
+		<-connection.Done
+	}()
+	stop := make(chan struct{})
+	defer close(stop)
+	deliveries := startHostingSnapshotNetChanDeliveryWorker(stop, nil)
+	if err := submitHostingSnapshotNetChanDelivery(stop, deliveries, listener.Address, []byte(`{}`)); err == nil || !strings.Contains(err.Error(), "delivery timed out") {
+		t.Fatalf("missing application reply: %v", err)
+	}
+}
+
 func TestHostingSnapshotNetChanDeliverySkipsTaskWithClosedSession(t *testing.T) {
 	listener, err := listenTestSitebrushNetChan(t)
 	if err != nil {
@@ -31440,6 +31560,13 @@ func TestHostingSnapshotsSkipOrphanedSiteDatabase(t *testing.T) {
 	if err := os.WriteFile(orphanPath, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	brokenOrphan := filepath.Join(filepath.Dir(orphanPath), stableSiteID("www.google.com"))
+	if err := os.MkdirAll(brokenOrphan, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(brokenOrphan, "content.db"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	rows, err := application.listSiteQuotaRows(context.Background())
 	if err != nil || len(rows) != 1 || rows[0].Domain != domain {
 		t.Fatalf("active site rows=%+v error=%v", rows, err)
@@ -31460,6 +31587,30 @@ func TestHostingSnapshotsSkipOrphanedSiteDatabase(t *testing.T) {
 	}
 	if _, err := application.listSiteQuotaRows(context.Background()); !errors.Is(err, errSiteDatabaseMissing) {
 		t.Fatalf("registered site with a missing database was hidden: %v", err)
+	}
+}
+
+func TestSecurityAnalyticsResolvesDNSVerifiedSystemWWW(t *testing.T) {
+	application := newPartitionedTestApplication(t)
+	const owner = "sitebrush.ru"
+	const alias = "www.sitebrush.ru"
+	if err := application.createManagedSite(context.Background(), owner, "owner@example.org", "test", 8<<20); err != nil {
+		t.Fatal(err)
+	}
+	if err := application.createManagedSite(context.Background(), "www.independent.example", "other@example.org", "test", 8<<20); err != nil {
+		t.Fatal(err)
+	}
+	setupBillingOwnerForTest(t, application, owner, "owner@example.org", false).Close()
+	ctx := contextWithDomain(context.Background(), owner)
+	application.upsertDomainAutomaticSSLSetting(ctx, DomainAutomaticSSLSetting{Domain: alias, Enabled: true, LastCheckedAt: time.Now().UTC().Format(time.RFC3339)})
+	resolutions := make(map[string]analyticsDomainResolution)
+	for input, expected := range map[string]string{alias: owner, "www.unknown.example": "", "www.independent.example": "www.independent.example"} {
+		if resolved := application.resolveAnalyticsDomain(input, resolutions); resolved != expected {
+			t.Fatalf("resolve %q = %q, want %q", input, resolved, expected)
+		}
+	}
+	if _, err := os.Stat(siteDatabaseFile(siteDatabaseRootPath(application.serverControlDBPath()), alias)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("analytics alias acquired a site database: %v", err)
 	}
 }
 
@@ -32873,6 +33024,23 @@ func TestHostingSnapshotReportLogAggregatesRetriesAndRecovery(t *testing.T) {
 	}
 	if message := reportLog.record(now.Add(7*time.Minute), nil); message != "" {
 		t.Fatal("restored synchronization was reported twice", message)
+	}
+}
+
+func TestHostingSnapshotMailFailureHasSeparateDiagnostics(t *testing.T) {
+	application, _ := newTestApplication(t)
+	logs := make(chan mailmonitor.LogMessage, 1)
+	application.mailSummaryLogs = logs
+	application.syncHostingSnapshotMailMonitor(context.Background(), func(_ []byte) error {
+		return errors.New("journal transport unavailable")
+	})
+	select {
+	case message := <-logs:
+		if message.Key != "registry:mail-journal" || !strings.Contains(message.Text, "journal transport unavailable") {
+			t.Fatalf("unexpected journal diagnostic: %+v", message)
+		}
+	default:
+		t.Fatal("mail failure was not recorded separately")
 	}
 }
 
