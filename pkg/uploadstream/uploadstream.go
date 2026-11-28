@@ -61,27 +61,32 @@ func IsMCPPost(r *http.Request) bool {
 }
 
 func StartTrace(w http.ResponseWriter, r *http.Request) {
-	id := r.Header.Get(TraceHeader)
-	decoded, err := hex.DecodeString(id)
-	if err != nil || len(decoded) != 16 {
-		var random [16]byte
-		_, _ = rand.Read(random[:])
-		id = hex.EncodeToString(random[:])
+	id, valid := parseTraceID(r.Header.Get(TraceHeader))
+	if !valid {
+		_, _ = rand.Read(id[:])
 	}
-	r.Header.Set(TraceHeader, id)
-	w.Header().Set(TraceHeader, id)
+	encoded := hex.EncodeToString(id[:])
+	r.Header.Set(TraceHeader, encoded)
+	w.Header().Set(TraceHeader, encoded)
 	if r.ProtoMajor == 1 {
 		_ = http.NewResponseController(w).EnableFullDuplex()
 	}
 }
 
 func Log(r *http.Request, stage string, status int) {
-	id := r.Header.Get(TraceHeader)
-	if len(id) != 32 {
+	id, valid := parseTraceID(r.Header.Get(TraceHeader))
+	if !valid {
 		return
 	}
-	if _, err := hex.DecodeString(id); err != nil {
-		return
+	// Correlation uses the decoded identifier across proxy and application logs.
+	log.Printf("FILE UPLOAD id=%x stage=%s status=%d content_length=%d", id, stage, status, r.ContentLength)
+}
+
+func parseTraceID(encoded string) ([16]byte, bool) {
+	var id [16]byte
+	if len(encoded) != hex.EncodedLen(len(id)) {
+		return id, false
 	}
-	log.Printf("FILE UPLOAD id=%s stage=%s status=%d content_length=%d", id, stage, status, r.ContentLength)
+	_, err := hex.Decode(id[:], []byte(encoded))
+	return id, err == nil
 }
