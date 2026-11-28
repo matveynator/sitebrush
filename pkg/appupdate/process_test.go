@@ -1,11 +1,13 @@
 package appupdate
 
 import (
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -63,6 +65,20 @@ func TestMaintenanceLaunchAndUnavailableProcessController(t *testing.T) {
 	if _, err := worker.control("probe"); err == nil {
 		t.Fatal("stopped controller answered probe")
 	}
+}
+
+func TestWaitMaintenanceReportsLastContactError(t *testing.T) {
+	root := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		started := time.Now()
+		_, err := waitMaintenance(root, time.Second)
+		if !errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), filepath.Join(root, maintenanceLogFile)) {
+			t.Fatalf("startup timeout lost the contact error or journal path: %v", err)
+		}
+		if elapsed := time.Since(started); elapsed != time.Second {
+			t.Fatalf("startup wait elapsed %s", elapsed)
+		}
+	})
 }
 
 func TestEmptyProcessControllerRejectsLifecycleWithoutAChild(t *testing.T) {

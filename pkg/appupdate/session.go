@@ -8,6 +8,8 @@ import (
 	"time"
 )
 
+const serverSessionReleaseTimeout = 60 * time.Second
+
 // A process session outlives its HTTP listeners and database handles. Recovery
 // first acquires this local endpoint, so it cannot restore files while an orphan
 // from a crashed supervisor is still draining writes or closing databases.

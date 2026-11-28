@@ -286,6 +286,8 @@ func runCandidate(binary string, arguments []string, directory string, output io
 	}
 }
 
+const maintenanceLogFile = "storage/logs/sitebrush.log"
+
 // StartMaintenance keeps an accepted offline operation alive if its CLI observer
 // disconnects. The temporary supervisor exits after its idle grace period.
 func StartMaintenance(executable, storagePath string, arguments []string, directory string) error {
@@ -294,10 +296,10 @@ func StartMaintenance(executable, storagePath string, arguments []string, direct
 		return err
 	}
 	defer logRoot.Close()
-	if err := logRoot.MkdirAll(filepath.Join("storage", "logs"), 0o700); err != nil {
+	if err := logRoot.MkdirAll(filepath.Dir(maintenanceLogFile), 0o700); err != nil {
 		return err
 	}
-	output, err := logRoot.OpenFile(filepath.Join("storage", "logs", "sitebrush.log"), os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
+	output, err := logRoot.OpenFile(maintenanceLogFile, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
 	if err != nil {
 		return err
 	}
@@ -316,4 +318,35 @@ func StartMaintenance(executable, storagePath string, arguments []string, direct
 		return err
 	}
 	return command.Process.Release()
+}
+
+// WaitMaintenance allows the detached supervisor to acquire the database
+// session and answer over its authenticated contact before a command is sent.
+func WaitMaintenance(storagePath string) (Response, error) {
+	return waitMaintenance(storagePath, serverSessionReleaseTimeout+15*time.Second)
+}
+
+func waitMaintenance(storagePath string, timeout time.Duration) (Response, error) {
+	expired := make(chan struct{})
+	deadline := time.AfterFunc(timeout, func() { close(expired) })
+	defer deadline.Stop()
+	retry := time.NewTicker(100 * time.Millisecond)
+	defer retry.Stop()
+	var lastProblem error
+	for {
+		response, err := Exchange(storagePath, Request{Action: "status"}, expired)
+		if err == nil && !response.State.Busy {
+			return response, nil
+		}
+		if err == nil {
+			lastProblem = fmt.Errorf("supervisor is busy (stage %q, checking %t)", response.State.Stage, response.State.Checking)
+		} else if !sessionStopped(expired) || lastProblem == nil {
+			lastProblem = err
+		}
+		select {
+		case <-expired:
+			return Response{}, fmt.Errorf("local maintenance supervisor is not ready after %s (log %s): %w", timeout, filepath.Join(storagePath, maintenanceLogFile), lastProblem)
+		case <-retry.C:
+		}
+	}
 }

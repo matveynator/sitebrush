@@ -37,6 +37,9 @@ var (
 )
 
 type Request struct {
+	PreparedPage *PreparedPage `json:"-"`
+	StagedFile   *StagedFile   `json:"-"`
+
 	WorkspaceEpoch    uint64    `json:"-"`
 	DraftOnly         bool      `json:"-"`
 	PageOnly          bool      `json:"-"`
@@ -60,6 +63,24 @@ type Request struct {
 	ExpectedVersion   string    `json:"expected_version,omitempty"`
 }
 
+// PreparedPage owns the temporary assets until the save transaction settles.
+type PreparedPage struct {
+	HTML         string
+	PreviousHTML string
+	Existed      bool
+	Assets       []PageAsset
+}
+
+type PageAsset struct {
+	OriginalURL, ResolvedURL string
+	StagedFile
+}
+
+type StagedFile struct {
+	Path, Name, MIME string
+	Size             int64
+}
+
 type Result struct {
 	Operation Operation `json:"operation"`
 	Path      string    `json:"path,omitempty"`
@@ -80,6 +101,8 @@ type Task struct {
 	Request Request
 	Done    <-chan struct{}
 	Reply   chan<- Result
+	// Settled returns ownership of prepared files after success or cancellation.
+	Settled chan struct{}
 
 	accepted     chan struct{}
 	closeRequest bool
@@ -114,37 +137,45 @@ func (executor *Executor) run(store Store) {
 			if task.accepted != nil {
 				close(task.accepted)
 			}
-			if task.Reply == nil || task.Done == nil {
-				continue
-			}
-			select {
-			case <-task.Done:
-				// The consumer is gone. Do not send a cancellation result to a
-				// channel that may have no receiver; dropping the task is the
-				// cancellation protocol and keeps the worker available.
-				continue
-			default:
-			}
-			requestErr := Validate(task.Request)
-			result := Result{Operation: task.Request.Operation, Path: cleanRequestPath(task.Request.Path), Err: requestErr}
-			if requestErr == nil {
-				if store == nil {
-					result.Err = errors.New("AI editor store is unavailable")
-				} else {
-					result = store.Execute(task.Request, task.Done)
-				}
-			}
-			select {
-			case <-task.Done:
-			case task.Reply <- result:
-			}
+			task.execute(store)
 		}
+	}
+}
+
+func (task Task) execute(store Store) {
+	if task.Settled != nil {
+		defer close(task.Settled)
+	}
+	if task.Reply == nil || task.Done == nil {
+		return
+	}
+	select {
+	case <-task.Done:
+		return
+	default:
+	}
+	result := Result{Operation: task.Request.Operation, Path: cleanRequestPath(task.Request.Path), Err: Validate(task.Request)}
+	if result.Err == nil {
+		if store == nil {
+			result.Err = errors.New("AI editor store is unavailable")
+		} else {
+			result = store.Execute(task.Request, task.Done)
+		}
+	}
+	select {
+	case <-task.Done:
+	case task.Reply <- result:
 	}
 }
 
 func (executor *Executor) Submit(task Task) error {
 	if executor == nil || task.Reply == nil || task.Done == nil {
 		return ErrInvalidRequest
+	}
+	select {
+	case <-task.Done:
+		return ErrTaskCanceled
+	default:
 	}
 
 	// A buffered queue can contain a shutdown marker. Submit therefore waits for
@@ -158,10 +189,15 @@ func (executor *Executor) Submit(task Task) error {
 	case <-executor.stop:
 		return errors.New("AI editor executor is stopped")
 	}
+	abandoned := task.Done
+	if task.Settled != nil {
+		// The submitter must know whether the worker received temporary files.
+		abandoned = nil
+	}
 	select {
 	case <-task.accepted:
 		return nil
-	case <-task.Done:
+	case <-abandoned:
 		return ErrTaskCanceled
 	case <-executor.stop:
 		return errors.New("AI editor executor is stopped")
@@ -202,7 +238,7 @@ func Validate(request Request) error {
 			return ErrInvalidRequest
 		}
 	case OperationUploadFile:
-		if cleanRequestFileName(request.FileName) == "" || len(request.FileContent) == 0 {
+		if cleanRequestFileName(request.FileName) == "" || (len(request.FileContent) == 0 && request.StagedFile == nil) {
 			return ErrInvalidRequest
 		}
 	default:

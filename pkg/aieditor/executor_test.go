@@ -85,6 +85,49 @@ func TestExecutorPassesOnlyValidatedRequestToStore(t *testing.T) {
 	}
 }
 
+func TestExecutorSettlesPreparedFilesAfterWorkerFinishes(t *testing.T) {
+	started := make(chan struct{})
+	canceled := make(chan struct{})
+	release := make(chan struct{})
+	executor := NewExecutor(settlingTestStore{started: started, canceled: canceled, release: release}, 1)
+	defer executor.Close()
+	done := make(chan struct{})
+	settled := make(chan struct{})
+	reply := make(chan Result, 1)
+	request := Request{Operation: OperationUpdatePage, Path: "/page", PreparedPage: &PreparedPage{}}
+	if err := executor.Submit(Task{Request: request, Done: done, Reply: reply, Settled: settled}); err != nil {
+		close(release)
+		t.Fatal(err)
+	}
+	<-started
+	close(done)
+	<-canceled
+	select {
+	case <-settled:
+		close(release)
+		t.Fatal("ownership returned while the worker still used the files")
+	default:
+	}
+	close(release)
+	select {
+	case <-settled:
+	case <-time.After(time.Second):
+		t.Fatal("canceled task retained the prepared files")
+	}
+}
+
+type settlingTestStore struct {
+	started, canceled, release chan struct{}
+}
+
+func (store settlingTestStore) Execute(request Request, done <-chan struct{}) Result {
+	close(store.started)
+	<-done
+	close(store.canceled)
+	<-store.release
+	return Result{Err: ErrTaskCanceled}
+}
+
 func TestValidateAcceptsSupportedOperationsAndEnforcesLimits(t *testing.T) {
 	requests := []Request{
 		{Operation: OperationListPages},
@@ -213,7 +256,6 @@ func TestExecutorValidatesTaskChannelsAndNormalizesPaths(t *testing.T) {
 		}
 	}
 }
-
 
 func TestExecutorHandlesMalformedInternalTaskAndLateCancellation(t *testing.T) {
 	storeStarted := make(chan struct{}, 1)

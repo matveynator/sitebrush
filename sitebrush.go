@@ -4341,6 +4341,9 @@ func (a *App) accessLogMiddleware(next http.Handler) http.Handler {
 
 		writer := &statusCapturingResponseWriter{ResponseWriter: w, statusCode: http.StatusOK}
 		next.ServeHTTP(writer, r)
+		if uploadstream.IsFileUploadRequest(r) {
+			uploadstream.Log(r, "handler_response", writer.statusCode)
+		}
 		contentSource := writer.Header().Get("X-Sitebrush-Source")
 		logType := "REQUEST"
 		logColor := colorYellow
@@ -15987,7 +15990,7 @@ func (a *App) saveAIPage(ctx context.Context, domain string, request aieditor.Re
 	if title == "" {
 		title = pagePath
 	}
-	options := pageSaveOptions{expectedVersion: request.ExpectedVersion, operation: request.Operation, draftOnly: request.DraftOnly, pageOnly: request.PageOnly, strictVersion: request.StrictVersion}
+	options := pageSaveOptions{expectedVersion: request.ExpectedVersion, operation: request.Operation, draftOnly: request.DraftOnly, pageOnly: request.PageOnly, strictVersion: request.StrictVersion, prepared: request.PreparedPage}
 	if err := a.persistPageSave(ctx, domain, pagePath, pagePath, title, request.HTML, options); err != nil {
 		return Page{}, err
 	}
@@ -15998,6 +16001,19 @@ func (a *App) saveAIFile(ctx context.Context, domain string, request aieditor.Re
 	fileName := safeRelativeAssetPath(request.FileName)
 	if fileName == "" || strings.Contains(fileName, "..") {
 		return preparedImageReplacementView{}, errors.New("file name is invalid")
+	}
+	if request.StagedFile != nil {
+		if request.ImageWidth == 0 && request.ImageHeight == 0 {
+			return a.saveStagedAIFile(ctx, domain, request)
+		}
+		if request.StagedFile.Size > imageprepare.SourceByteLimit {
+			return preparedImageReplacementView{}, errors.New("attachment exceeds the input limit for image resizing")
+		}
+		var err error
+		request.FileContent, err = a.readFileInsideStorage(request.StagedFile.Path)
+		if err != nil {
+			return preparedImageReplacementView{}, err
+		}
 	}
 	extension := strings.ToLower(path.Ext(fileName))
 	mimeType := http.DetectContentType(request.FileContent)
@@ -16057,6 +16073,25 @@ func (a *App) saveAIFile(ctx context.Context, domain string, request aieditor.Re
 		}
 	}
 	return stored, nil
+}
+
+func (a *App) saveStagedAIFile(ctx context.Context, domain string, request aieditor.Request) (preparedImageReplacementView, error) {
+	file := *request.StagedFile
+	private := request.ProtectedPagePath != ""
+	if private {
+		file.Name = privateAssetPrefix + randomAccessToken() + "/" + file.Name
+	}
+	err := a.commitStagedUploads(ctx, domain, request.Path, []stagedFileUpload{{temporaryPath: file.Path, storedName: file.Name, mimeType: file.MIME, sizeBytes: file.Size}})
+	if err != nil {
+		return preparedImageReplacementView{}, err
+	}
+	if private {
+		if err := a.setFilePasswordAccess(ctx, domain, []string{file.Name}, "page_password", request.ProtectedPagePath); err != nil {
+			cleanupErr := a.removePrivateUpload(contextWithDomain(context.Background(), domain), domain, []string{file.Name})
+			return preparedImageReplacementView{}, errors.Join(err, cleanupErr)
+		}
+	}
+	return preparedImageReplacementView{Preview: preparedImageFileView{URL: "/p/" + file.Name, MIME: file.MIME, Bytes: int(file.Size)}}, nil
 }
 
 func (a *App) publishAI(ctx context.Context, domain string, epochs ...uint64) error {
@@ -16214,6 +16249,18 @@ func (a *App) executeAITask(request aieditor.Request, r *http.Request) (aieditor
 	if epoch, parseErr := strconv.ParseUint(r.Header.Get("X-SiteBrush-Workspace-Epoch"), 10, 64); parseErr == nil && epoch != 0 {
 		request.WorkspaceEpoch = epoch
 	}
+	if err := aieditor.Validate(request); err != nil {
+		return aieditor.Result{}, err
+	}
+	if request.Operation == aieditor.OperationCreatePage || request.Operation == aieditor.OperationUpdatePage {
+		pagePath := cleanPath(request.Path)
+		prepared, err := a.preparePageSave(r, request.Domain, pagePath, pagePath, request.HTML)
+		if err != nil {
+			return aieditor.Result{}, err
+		}
+		request.PreparedPage = prepared
+		defer a.removePreparedPageAssets(prepared)
+	}
 	done := make(chan struct{})
 	finished := make(chan struct{})
 	defer close(finished)
@@ -16226,8 +16273,15 @@ func (a *App) executeAITask(request aieditor.Request, r *http.Request) (aieditor
 		}
 	}()
 	reply := make(chan aieditor.Result, 1)
-	if err := a.aiExecutor.Submit(aieditor.Task{Request: request, Done: done, Reply: reply}); err != nil {
+	var settled chan struct{}
+	if request.PreparedPage != nil || request.StagedFile != nil {
+		settled = make(chan struct{})
+	}
+	if err := a.aiExecutor.Submit(aieditor.Task{Request: request, Done: done, Reply: reply, Settled: settled}); err != nil {
 		return aieditor.Result{}, err
+	}
+	if settled != nil {
+		defer func() { <-settled }()
 	}
 	select {
 	case result := <-reply:
@@ -17603,7 +17657,7 @@ func (a *App) applyAIEditorDraft(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		log.Printf("AI EDITOR draft apply failed domain=%q path=%q err=%s",
 			diagnosticlog.SafeLogValue(a.siteDomain(r.Context(), r)), diagnosticlog.SafeLogValue(request.PagePath), diagnosticlog.SafeLogValue(err.Error()))
-		http.Error(w, "AI page update failed; see server log for details", http.StatusBadRequest)
+		writeAIResult(w, result, err)
 		return
 	}
 
@@ -17831,7 +17885,7 @@ func (a *App) siteMCPRoute(w http.ResponseWriter, r *http.Request) bool {
 		if len(authorizationFields) == 2 && strings.EqualFold(authorizationFields[0], "Bearer") {
 			bearer = authorizationFields[1]
 		}
-		options := sitemcp.Options{PublicHost: r.Host, Domain: domain, Resource: resource, Version: CompileVersion, Bearer: bearer, Manager: a.aiCapabilities, PublicDemo: publicDemo, Download: downloadAIMCPFile, Observe: func(clientName, operation string) {
+		options := sitemcp.Options{PublicHost: r.Host, Domain: domain, Resource: resource, Version: CompileVersion, Bearer: bearer, Manager: a.aiCapabilities, PublicDemo: publicDemo, Observe: func(clientName, operation string) {
 			client := browserstats.AIClient(clientName, r.UserAgent())
 			a.recordAIClientActivity(a.serverOwnerDomain(r.Context()), client, mcpAIAction(operation))
 		}, Invoke: func(boundary context.Context, invocation sitemcp.Invocation) (sitemcp.Result, error) {
@@ -17854,6 +17908,11 @@ func (a *App) siteMCPRoute(w http.ResponseWriter, r *http.Request) bool {
 				return true
 			}
 			options.RegistrationAnalytics = a.serverRegistrationAnalyticsAllowed(r.Context(), domainFromRequest(r), session.Owner)
+		}
+		if uploadstream.IsMCPPost(r) {
+			if err := uploadstream.BoundIdle(w, r); err == nil {
+				defer uploadstream.ClearReadDeadline(w)
+			}
 		}
 		sitemcp.NewHandler(options).ServeHTTP(w, r)
 		return true
@@ -17998,7 +18057,7 @@ func (a *App) registerMCPOAuthMetadataClient(r *http.Request, domain, clientID s
 	if clientID == "https://chatgpt.com/oauth/client.json" {
 		return a.registerMCPOAuthClient(domain, aicapability.OAuthClient{ID: clientID, Name: "ChatGPT", RedirectURIs: []string{"https://chatgpt.com/connector_platform_oauth_redirect"}})
 	}
-	encoded, err := downloadAIMCPFile(r.Context(), clientID, 65536)
+	encoded, err := downloadMCPClientMetadata(r.Context(), clientID)
 	if err != nil {
 		return errors.New("client metadata unavailable")
 	}
@@ -18033,35 +18092,92 @@ func (a *App) registerMCPOAuthClient(domain string, client aicapability.OAuthCli
 	return err
 }
 
-func downloadAIMCPFile(boundary context.Context, address string, maximum int64) ([]byte, error) {
+func openMCPDownload(boundary context.Context, address string, timeout time.Duration) (*http.Response, func(), error) {
 	target, err := url.Parse(address)
 	if err != nil || target.Scheme != "https" || target.Fragment != "" || requirePublicOutboundURL(target) != nil {
-		return nil, errors.New("invalid remote attachment")
+		return nil, nil, errors.New("invalid remote URL")
 	}
 	client := newPublicGrabHTTPClient("", "")
-	defer client.CloseIdleConnections()
+	client.Timeout = timeout
 	// Signed attachment URLs and client metadata stay on their original HTTPS
 	// origin. Neither the capability nor the MCP bearer is forwarded to them.
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	// #nosec G704 -- HTTPS admission rejects private literals and credentials; the existing public-only transport pins validated DNS results.
+	// #nosec G704 -- the public-only transport validates the HTTPS target and disallows redirects.
 	request, err := http.NewRequestWithContext(boundary, http.MethodGet, address, nil)
 	if err != nil {
-		return nil, errors.New("invalid attachment request")
+		return nil, nil, errors.New("invalid remote request")
 	}
-	// #nosec G704 -- the public-only transport rejects private DNS results; redirects are disabled and no SiteBrush credentials are forwarded.
+	// #nosec G704 -- the transport checks DNS results and disallows redirects.
 	response, err := client.Do(request)
 	if err != nil {
-		return nil, errors.New("remote attachment unavailable")
+		client.CloseIdleConnections()
+		return nil, nil, errors.New("remote source unavailable or timed out")
 	}
-	defer response.Body.Close()
-	if response.StatusCode != 200 || response.ContentLength > maximum {
-		return nil, errors.New("remote attachment rejected")
+	return response, func() {
+		response.Body.Close()
+		client.CloseIdleConnections()
+	}, nil
+}
+
+func downloadMCPClientMetadata(boundary context.Context, address string) ([]byte, error) {
+	response, finish, err := openMCPDownload(boundary, address, 20*time.Second)
+	if err != nil {
+		return nil, err
 	}
-	encoded, err := io.ReadAll(io.LimitReader(response.Body, maximum+1))
-	if err != nil || int64(len(encoded)) > maximum {
-		return nil, errors.New("remote attachment exceeds limits")
+	defer finish()
+	if response.StatusCode != http.StatusOK {
+		return nil, errors.New("client metadata rejected")
 	}
-	return encoded, nil
+	return readAllWithLimit(response.Body, 65536)
+}
+
+func (a *App) stageMCPAttachment(boundary context.Context, domain, name, address string) (aieditor.StagedFile, error) {
+	return a.streamMCPAttachment(boundary, domain, name, func(transfer context.Context) (*http.Response, func(), error) {
+		return openMCPDownload(transfer, address, 0)
+	})
+}
+
+func (a *App) streamMCPAttachment(boundary context.Context, domain, name string, open func(context.Context) (*http.Response, func(), error)) (aieditor.StagedFile, error) {
+	maximum, known := a.remainingImportResourceQuota(boundary, domain)
+	if !known || maximum <= 0 {
+		return aieditor.StagedFile{}, errors.New("storage limit reached: no available site storage")
+	}
+	directory, err := a.importStagingDirectory()
+	if err != nil {
+		return aieditor.StagedFile{}, errors.New("cannot prepare attachment storage")
+	}
+	transfer, cancel := context.WithCancel(boundary)
+	defer cancel()
+	const idleTimeout = 45 * time.Second
+	timer := time.AfterFunc(idleTimeout, cancel)
+	defer timer.Stop()
+	response, finish, err := open(transfer)
+	if err != nil {
+		return aieditor.StagedFile{}, err
+	}
+	defer finish()
+	if response.StatusCode != http.StatusOK {
+		return aieditor.StagedFile{}, fmt.Errorf("attachment source returned HTTP %d", response.StatusCode)
+	}
+	timer.Reset(idleTimeout)
+	streamed, err := crawler.StreamImportResource(transfer.Done(), response.Body, directory, response.ContentLength, maximum, func(int64) { timer.Reset(idleTimeout) })
+	if err != nil {
+		switch {
+		case strings.Contains(err.Error(), "storage limit"):
+			return aieditor.StagedFile{}, errors.New("storage limit reached: attachment exceeds available site storage")
+		case errors.Is(err, syscall.ENOSPC):
+			return aieditor.StagedFile{}, errors.New("storage limit reached: server disk is full")
+		case transfer.Err() != nil:
+			return aieditor.StagedFile{}, errors.New("attachment transfer canceled or timed out")
+		default:
+			return aieditor.StagedFile{}, errors.New("attachment transfer was interrupted")
+		}
+	}
+	if streamed.Size == 0 {
+		_ = a.removeInsideStorage(streamed.Path)
+		return aieditor.StagedFile{}, errors.New("attachment is empty")
+	}
+	return aieditor.StagedFile{Path: streamed.Path, Size: streamed.Size, MIME: http.DetectContentType(streamed.FirstBytes), Name: hex.EncodeToString(streamed.SHA256[:]) + strings.ToLower(path.Ext(name))}, nil
 }
 
 // This response adapter calls the shared in-process handler directly: no
@@ -18102,8 +18218,10 @@ func (a *App) invokeMCPAIContent(r *http.Request, domain string, invocation site
 		action = "page"
 		method = http.MethodPost
 	case "upload_file":
-		action = "file"
-		method = http.MethodPost
+		request := invocation.Arguments.EditorRequest()
+		response := &aiOperationResponse{headers: make(http.Header)}
+		a.serveAIFileOperation(response, r, domain, invocation.Capability, invocation.Session, request, invocation.Arguments.File)
+		return sitemcp.DecodeResult(response.status, response.body.Bytes()), nil
 	case "publish", "rollback":
 		method = http.MethodPost
 	}
@@ -18970,8 +19088,8 @@ func (a *App) serveAuthorizedAIContent(w http.ResponseWriter, r *http.Request, d
 		http.Error(w, "revision_id and expected_version are required for rollback", http.StatusBadRequest)
 		return
 	}
-	if operation == "file" && request.ProtectedPagePath != "" && scopedPagePath != "" {
-		http.Error(w, "private upload requires site-wide access", http.StatusForbidden)
+	if operation == "file" {
+		a.serveAIFileOperation(w, r, domain, capability, session, request, nil)
 		return
 	}
 	request.DraftOnly = draftOnly || !containsAIScope(session.Scopes, aicapability.ScopePublish)
@@ -18979,6 +19097,46 @@ func (a *App) serveAuthorizedAIContent(w http.ResponseWriter, r *http.Request, d
 	request.StrictVersion = r.URL.Query().Get("ai") != ""
 	result, resultErr := a.executeAITask(request, r)
 	writeAIResult(w, result, resultErr)
+}
+
+func (a *App) serveAIFileOperation(w http.ResponseWriter, r *http.Request, domain string, capability aicapability.Capability, session aicapability.Session, request aieditor.Request, attachment *sitemcp.FileInput) {
+	if !containsAIScope(session.Scopes, aicapability.ScopeWrite) {
+		http.Error(w, "write scope is required", http.StatusForbidden)
+		return
+	}
+	if strings.TrimSpace(capability.PagePath) != "" {
+		if request.ProtectedPagePath != "" {
+			http.Error(w, "private upload requires site-wide access", http.StatusForbidden)
+			return
+		}
+		request.Path = cleanPath(capability.PagePath)
+	}
+	request.Operation = aieditor.OperationUploadFile
+	if attachment != nil {
+		if request.FileName == "" {
+			request.FileName = "attachment" + crawler.DownloadedResourceExtension("", attachment.MIMEType)
+		}
+		if len(request.FileContent) != 0 || safeRelativeAssetPath(request.FileName) == "" || strings.Contains(request.FileName, "..") {
+			http.Error(w, "invalid attachment file name or source", http.StatusBadRequest)
+			return
+		}
+		epoch := a.workspace.Generation(domain)
+		staged, err := a.stageMCPAttachment(r.Context(), domain, request.FileName, attachment.DownloadURL)
+		if err != nil {
+			status := http.StatusUnprocessableEntity
+			if strings.Contains(err.Error(), "storage limit") {
+				status = http.StatusInsufficientStorage
+			}
+			http.Error(w, err.Error(), status)
+			return
+		}
+		defer a.removeInsideStorage(staged.Path)
+		request.StagedFile = &staged
+		r = r.Clone(r.Context())
+		r.Header.Set("X-SiteBrush-Workspace-Epoch", strconv.FormatUint(epoch, 10))
+	}
+	result, err := a.executeAITask(request, r)
+	writeAIResult(w, result, err)
 }
 
 func containsAIScope(scopes []string, expected string) bool {
@@ -19010,6 +19168,13 @@ func writeAIResult(w http.ResponseWriter, result aieditor.Result, resultErr erro
 		}
 		if strings.Contains(strings.ToLower(resultErr.Error()), "not found") {
 			status = http.StatusNotFound
+		}
+		var resourceErr pageResourceSaveError
+		if errors.As(resultErr, &resourceErr) {
+			status = http.StatusUnprocessableEntity
+		}
+		if strings.Contains(resultErr.Error(), "storage limit") {
+			status = http.StatusInsufficientStorage
 		}
 		http.Error(w, resultErr.Error(), status)
 		return
@@ -23198,48 +23363,31 @@ func (a *App) savePage(w http.ResponseWriter, r *http.Request) {
 		previousPath = cleanPath(r.FormValue("previous_path"))
 	}
 	domain := a.siteDomain(r.Context(), r)
-	saveCtx := contextWithDomain(context.Background(), domain)
+	saveCtx := contextWithDomain(r.Context(), domain)
 	progressToken := strings.TrimSpace(r.FormValue("template_progress_token"))
 	title := strings.TrimSpace(r.FormValue("title"))
 	if title == "" {
 		title = pagePath
 	}
 	html := r.FormValue("html")
-	var previousStoredHTML string
-	_ = a.db.QueryRowContext(saveCtx, `SELECT html FROM pages WHERE domain=? AND path=?`, domain, previousPath).Scan(&previousStoredHTML)
-	if pageContentKind(pagePath, html) == "html" {
-		resolvedBlocks, resolveErr := sitebrushtemplate.ResolveTemplateChanges(previousStoredHTML, html)
-		if resolveErr != nil {
-			sitebrushTemplateProgress.Publish(progressToken, templatePropagationProgressEvent{Stage: "error", Domain: domain, Path: pagePath, Error: resolveErr.Error(), Done: true})
-			sitebrushTemplateProgress.Finish(progressToken)
-			http.Error(w, resolveErr.Error(), http.StatusConflict)
-			return
-		}
-		if normalizedHTML, changed := sitebrushtemplate.ReplaceBlocks(html, resolvedBlocks); changed {
-			html = normalizedHTML
-		}
+	prepared, saveErr := a.preparePageSave(r, domain, previousPath, pagePath, html)
+	defer a.removePreparedPageAssets(prepared)
+	if saveErr == nil {
+		saveErr = a.persistPageSave(saveCtx, domain, previousPath, pagePath, title, html, pageSaveOptions{prepared: prepared})
 	}
-	resourceSpider, localizedHTML := localizeSavedPageExternalResources(r.Context(), domain, pagePath, html, r, a.grabTracker)
-	html = localizedHTML
-	fileDelta := a.estimateImportedFileDelta(domain, resourceSpider)
-	if storageErr := a.applyDomainStorageDelta(saveCtx, domain, 0, 0, 0, fileDelta, 0); storageErr != nil {
-		http.Error(w, storageErr.Error(), http.StatusInsufficientStorage)
-		return
-	}
-	if persistErr := a.persistSpiderAssets(saveCtx, resourceSpider, pagePath); persistErr != nil {
-		_ = a.applyDomainStorageDelta(saveCtx, domain, 0, 0, 0, -fileDelta, 0)
-		http.Error(w, persistErr.Error(), http.StatusBadGateway)
-		return
-	}
-	if saveErr := a.persistFinalPageSave(saveCtx, domain, previousPath, pagePath, title, html); saveErr != nil {
+	if saveErr != nil {
 		sitebrushTemplateProgress.Publish(progressToken, templatePropagationProgressEvent{Stage: "error", Domain: domain, Path: pagePath, Error: saveErr.Error(), Done: true})
 		sitebrushTemplateProgress.Finish(progressToken)
 		status := http.StatusInternalServerError
+		var resourceErr pageResourceSaveError
+		if errors.As(saveErr, &resourceErr) {
+			status = http.StatusUnprocessableEntity
+		}
+		if errors.Is(saveErr, aieditor.ErrVersionConflict) || strings.Contains(saveErr.Error(), "conflicting copies") {
+			status = http.StatusConflict
+		}
 		if strings.Contains(saveErr.Error(), "storage limit") {
 			status = http.StatusInsufficientStorage
-		}
-		if strings.Contains(saveErr.Error(), "conflicting copies") {
-			status = http.StatusConflict
 		}
 		http.Error(w, saveErr.Error(), status)
 		return
@@ -23252,6 +23400,7 @@ func (a *App) savePage(w http.ResponseWriter, r *http.Request) {
 // Page saves build one final document per page inside the database owner's
 // transaction. Template normalization never becomes a separate revision.
 type pageSaveOptions struct {
+	prepared        *aieditor.PreparedPage
 	revisionID      int
 	revisionActive  *bool
 	expectedVersion string
@@ -23294,6 +23443,7 @@ func (a *App) persistPageSave(ctx context.Context, domain, previousPath, pagePat
 		existed bool
 	}
 	backups := []publishedFileBackup{}
+	createdAssets := []string{}
 	publicationChanges := []browserstats.PageChange{}
 	err := a.siteContentTransaction(ctx, func(transaction *sql.Tx) error {
 		if _, err := transaction.Exec(`DELETE FROM site_hidden_assets WHERE domain=? AND tree='page' AND path=?`, domain, pagePath); err != nil {
@@ -23306,6 +23456,7 @@ func (a *App) persistPageSave(ctx context.Context, domain, previousPath, pagePat
 		}
 		previousPages := []savedPage{}
 		previousHTML := ""
+		previousFound := false
 		for pageRows.Next() {
 			var page savedPage
 			if err = pageRows.Scan(&page.path, &page.title, &page.html, &page.published); err != nil {
@@ -23314,6 +23465,7 @@ func (a *App) persistPageSave(ctx context.Context, domain, previousPath, pagePat
 			}
 			if page.path == previousPath {
 				previousHTML = page.html
+				previousFound = true
 			}
 			previousPages = append(previousPages, page)
 		}
@@ -23321,6 +23473,18 @@ func (a *App) persistPageSave(ctx context.Context, domain, previousPath, pagePat
 		pageRows.Close()
 		if err != nil {
 			return err
+		}
+		var filesToCreate []aieditor.PageAsset
+		var fileDelta int64
+		if prepared := options.prepared; prepared != nil {
+			if prepared.Existed != previousFound || prepared.PreviousHTML != previousHTML {
+				return fmt.Errorf("%w: page changed while resources were prepared", aieditor.ErrVersionConflict)
+			}
+			savedHTML = prepared.HTML
+			filesToCreate, fileDelta, err = a.newPreparedPageAssets(domain, prepared.Assets)
+			if err != nil {
+				return err
+			}
 		}
 		pageExists := false
 		for _, previousPage := range previousPages {
@@ -23453,9 +23617,9 @@ func (a *App) persistPageSave(ctx context.Context, domain, previousPath, pagePat
 				staticDelta += int64(len(finalPage.html)) - a.fileSizeInsideStorage(filepath.Join(a.domainStaticDir(domain), staticRelativePathForPage(finalPage.path)))
 			}
 		}
-		totalDelta := pageDelta + publishedDelta + revisionDelta + staticDelta
+		totalDelta := pageDelta + publishedDelta + revisionDelta + staticDelta + fileDelta
 		now := time.Now().UTC().Format(time.RFC3339)
-		result, err := transaction.ExecContext(ctx, `UPDATE domain_storage_usage SET page_bytes=page_bytes+?,published_page_bytes=published_page_bytes+?,revision_bytes=revision_bytes+?,published_static_bytes=published_static_bytes+?,updated_at=? WHERE domain=? AND (?<=0 OR page_bytes+published_page_bytes+revision_bytes+file_bytes+published_static_bytes+COALESCE(import_queue_bytes,0)+COALESCE(analytics_bytes,0)+COALESCE(analytics_reserved_bytes,0)+?<=limit_bytes)`, pageDelta, publishedDelta, revisionDelta, staticDelta, now, domain, totalDelta, totalDelta)
+		result, err := transaction.ExecContext(ctx, `UPDATE domain_storage_usage SET page_bytes=page_bytes+?,published_page_bytes=published_page_bytes+?,revision_bytes=revision_bytes+?,published_static_bytes=published_static_bytes+?,file_bytes=file_bytes+?,updated_at=? WHERE domain=? AND (?<=0 OR page_bytes+published_page_bytes+revision_bytes+file_bytes+published_static_bytes+COALESCE(import_queue_bytes,0)+COALESCE(analytics_bytes,0)+COALESCE(analytics_reserved_bytes,0)+?<=limit_bytes)`, pageDelta, publishedDelta, revisionDelta, staticDelta, fileDelta, now, domain, totalDelta, totalDelta)
 		if err != nil {
 			return err
 		}
@@ -23465,6 +23629,11 @@ func (a *App) persistPageSave(ctx context.Context, domain, previousPath, pagePat
 		}
 		if affected != 1 {
 			return errors.New("storage limit reached: imported pages exceed site quota")
+		}
+		if options.prepared != nil && len(options.prepared.Assets) != 0 {
+			if err := a.installPreparedPageAssets(ctx, transaction, domain, pagePath, now, options.prepared.Assets, filesToCreate, &createdAssets); err != nil {
+				return err
+			}
 		}
 		for _, finalPage := range finalPages {
 			if err = updateOrInsertPage(ctx, transaction, domain, finalPage.path, finalPage.title, finalPage.html, finalPage.published); err != nil {
@@ -23515,6 +23684,9 @@ func (a *App) persistPageSave(ctx context.Context, domain, previousPath, pagePat
 				} else {
 					_ = a.removeInsideStorage(backup.path)
 				}
+			}
+			for _, filename := range createdAssets {
+				_ = a.removeInsideStorage(filename)
 			}
 			return
 		}
@@ -27636,19 +27808,115 @@ func rewriteImportedServiceLinks(pageHTML string, hasFavicon bool, manifestPath 
 	})
 }
 
-func localizeSavedPageExternalResources(ctx context.Context, domain, pagePath, htmlSource string, request *http.Request, tracker *grabProgressTracker) (*pageSpider, string) {
-	pageURL, parseErr := url.Parse(absoluteURLForPath(request, cleanPath(pagePath)))
-	if parseErr != nil {
-		return nil, htmlSource
+type pageResourceSaveError struct {
+	resource, reason string
+}
+
+func (err pageResourceSaveError) Error() string {
+	return fmt.Sprintf("could not localize external resource %s (%s)", err.resource, err.reason)
+}
+
+func (a *App) preparePageSave(r *http.Request, domain, previousPath, pagePath, source string) (*aieditor.PreparedPage, error) {
+	if pageContentKind(pagePath, source) != "html" {
+		return nil, nil
 	}
-	spider := newPageSpider(domain, pageURL, grabResourceMaxDepth, tracker, "", grabSourceOptions{})
-	spider.currentPagePath = cleanPath(pagePath)
+	ctx := contextWithDomain(r.Context(), domain)
+	prepared := &aieditor.PreparedPage{}
+	err := a.db.QueryRowContext(ctx, `SELECT html FROM pages WHERE domain=? AND path=?`, domain, previousPath).Scan(&prepared.PreviousHTML)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	prepared.Existed = err == nil
+	blocks, err := sitebrushtemplate.ResolveTemplateChanges(prepared.PreviousHTML, source)
+	if err != nil {
+		return nil, err
+	}
+	source, _ = sitebrushtemplate.ReplaceBlocks(source, blocks)
+	pageURL, err := url.Parse(absoluteURLForPath(r, pagePath))
+	if err != nil {
+		return nil, err
+	}
+	spider := newPageSpider(domain, pageURL, grabResourceMaxDepth, a.grabTracker, "", grabSourceOptions{})
+	spider.currentPagePath = pagePath
 	spider.setContext(ctx)
 	spider.externalResourcesOnly = true
-	rootResource := &mirroredResource{url: pageURL.String(), content: []byte(htmlSource)}
-	spider.resources[pageURL.String()] = rootResource
-	spider.rewriteNestedResources(rootResource, 0, "text/html")
-	return spider, string(rootResource.content)
+	spider.storage = a
+	prepared.HTML = spider.grabberParser().RewriteTextReferences(source, pageURL.String(), 0)
+	if err := ctx.Err(); err != nil {
+		spider.cleanupStreamedFiles()
+		return nil, err
+	}
+	if spider.pageSaveResourceError != nil {
+		spider.cleanupStreamedFiles()
+		return nil, spider.pageSaveResourceError
+	}
+	for _, resource := range spider.resources {
+		if resource == nil || !resource.persist || resource.assetPath == "" {
+			continue
+		}
+		prepared.Assets = append(prepared.Assets, aieditor.PageAsset{
+			OriginalURL: resource.url, ResolvedURL: resource.resolvedURL,
+			StagedFile: aieditor.StagedFile{Path: resource.tempFilePath, Name: publicAssetReferenceFromPath(resource.assetPath), MIME: resource.contentType, Size: resource.sizeBytes},
+		})
+	}
+	return prepared, nil
+}
+
+func (a *App) removePreparedPageAssets(prepared *aieditor.PreparedPage) {
+	if prepared == nil {
+		return
+	}
+	for _, asset := range prepared.Assets {
+		if asset.Path != "" {
+			_ = a.removeInsideStorage(asset.Path)
+		}
+	}
+}
+
+func (a *App) newPreparedPageAssets(domain string, assets []aieditor.PageAsset) ([]aieditor.PageAsset, int64, error) {
+	var missing []aieditor.PageAsset
+	var size int64
+	seen := make(map[string]bool)
+	for _, asset := range assets {
+		if seen[asset.Name] {
+			continue
+		}
+		seen[asset.Name] = true
+		filename := filepath.Join(a.domainFilesDirForDomain(domain), filepath.FromSlash(asset.Name))
+		info, err := a.statInsideStorage(filename)
+		if errors.Is(err, os.ErrNotExist) {
+			missing = append(missing, asset)
+			size += asset.Size
+		} else if err != nil {
+			return nil, 0, err
+		} else if !info.Mode().IsRegular() || info.Size() != asset.Size {
+			return nil, 0, errors.New("content-hash resource conflicts with an existing file")
+		}
+	}
+	return missing, size, nil
+}
+
+func (a *App) installPreparedPageAssets(ctx context.Context, transaction *sql.Tx, domain, pagePath, now string, assets, missing []aieditor.PageAsset, created *[]string) error {
+	base := a.domainFilesDirForDomain(domain)
+	if err := a.mkdirAllInsideStorage(base, 0o755); err != nil {
+		return err
+	}
+	for _, asset := range missing {
+		filename := filepath.Join(base, filepath.FromSlash(asset.Name))
+		if err := a.writeAtomicStreamedImportAsset(filename, asset.Path); err != nil {
+			return err
+		}
+		*created = append(*created, filename)
+		if err := updateOrInsertFileMetadata(ctx, transaction, domainStorageName(domain), asset.Name, pagePath, asset.Size, asset.MIME, now, "import"); err != nil {
+			return err
+		}
+	}
+	for _, asset := range assets {
+		if err := upsertResourceOrigin(ctx, transaction, domainStorageName(domain), asset.Name, asset.OriginalURL, asset.ResolvedURL); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func previewResourcesFromSpider(spider *pageSpider, excludedURLs map[string]struct{}) []grabResourcePreview {
@@ -43598,7 +43866,14 @@ func (a *App) captchaImage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) filesPage(w http.ResponseWriter, r *http.Request) {
+	streaming := uploadstream.IsFileUploadRequest(r)
+	if streaming {
+		uploadstream.StartTrace(w, r)
+	}
 	if !a.isAdminRequest(r) {
+		if streaming {
+			uploadstream.Log(r, "authorization_required", http.StatusFound)
+		}
 		if !a.hasAdmin(r.Context(), a.siteDomain(r.Context(), r)) {
 			httpsecurity.RedirectLocal(w, r, r.URL.Path+"?register", http.StatusFound)
 			return
@@ -43612,6 +43887,7 @@ func (a *App) filesPage(w http.ResponseWriter, r *http.Request) {
 		contentType, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
 		switch contentType {
 		case "multipart/form-data":
+			uploadstream.Log(r, "authorized", 0)
 			// The ordinary request deadline is too short for large uploads. The
 			// quota bounds the body while the reader bounds connection idle time.
 			if deadlineErr := uploadstream.BoundIdle(w, r); deadlineErr == nil {
@@ -43629,6 +43905,7 @@ func (a *App) filesPage(w http.ResponseWriter, r *http.Request) {
 			}
 			maximumBodyBytes := freeBytes + fileUploadMultipartOverheadBytes
 			if r.ContentLength > maximumBodyBytes {
+				uploadstream.Log(r, "quota", http.StatusRequestEntityTooLarge)
 				http.Error(w, "uploaded files exceed available site storage", http.StatusRequestEntityTooLarge)
 				return
 			}
@@ -44439,39 +44716,37 @@ func (a *App) uploadFilesStream(w http.ResponseWriter, r *http.Request, currentP
 			break
 		}
 		if nextErr != nil {
-			writeFileUploadReadError(w, nextErr)
+			writeFileUploadReadError(w, r, nextErr)
 			return
 		}
 		if partCount >= 1000 {
-			part.Close()
 			http.Error(w, "too many upload fields", http.StatusBadRequest)
 			return
 		}
 		if part.FileName() == "" {
 			fieldContent, readErr := io.ReadAll(io.LimitReader(part, 4097))
-			part.Close()
 			if readErr != nil {
-				writeFileUploadReadError(w, readErr)
+				writeFileUploadReadError(w, r, readErr)
 				return
 			}
 			if len(fieldContent) > 4096 {
 				http.Error(w, "upload field is too large", http.StatusBadRequest)
 				return
 			}
+			part.Close()
 			r.PostForm.Add(part.FormName(), string(fieldContent))
 			continue
 		}
 		if part.FormName() != "upload_files" {
-			part.Close()
 			http.Error(w, "unexpected upload file field", http.StatusBadRequest)
 			return
 		}
 		stagedFile, stageErr := a.stageFileUploadPart(staging.directory, part, buffer)
-		part.Close()
 		if stageErr != nil {
-			writeFileUploadReadError(w, stageErr)
+			writeFileUploadReadError(w, r, stageErr)
 			return
 		}
+		part.Close()
 		stagedFiles = append(stagedFiles, stagedFile)
 	}
 	if r.PostForm.Get("action") != "upload" || len(stagedFiles) == 0 {
@@ -44479,37 +44754,89 @@ func (a *App) uploadFilesStream(w http.ResponseWriter, r *http.Request, currentP
 		return
 	}
 	if !adminMutationSourceAllowed(r) {
+		uploadstream.Log(r, "csrf_rejected", http.StatusForbidden)
 		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	if err := a.commitStagedUploads(r.Context(), siteDomain, currentPath, stagedFiles); err != nil {
+		status := http.StatusInternalServerError
+		message := "failed to save uploaded files"
+		if strings.Contains(err.Error(), "storage limit") || errors.Is(err, syscall.ENOSPC) {
+			status = http.StatusInsufficientStorage
+			message = "uploaded files exceed available storage"
+		}
+		uploadstream.Log(r, "commit_failed", status)
+		http.Error(w, message, status)
 		return
 	}
 	uploadedNames := make([]string, 0, len(stagedFiles))
 	for _, stagedFile := range stagedFiles {
-		targetPath := filepath.Join(baseDir, stagedFile.storedName)
-		if existingFile, statErr := a.statInsideStorage(targetPath); statErr == nil && !existingFile.IsDir() {
-			a.upsertFileMetadata(r.Context(), storageDomain, stagedFile.storedName, currentPath, existingFile.Size(), stagedFile.mimeType, "upload")
-			uploadedNames = append(uploadedNames, stagedFile.storedName)
-			continue
-		}
-		if stagedFile.sizeBytes > 0 {
-			if storageErr := a.applyDomainStorageDelta(r.Context(), siteDomain, 0, 0, 0, stagedFile.sizeBytes, 0); storageErr != nil {
-				http.Error(w, storageErr.Error(), http.StatusInsufficientStorage)
-				return
-			}
-		}
-		if renameErr := a.renameInsideStorage(stagedFile.temporaryPath, targetPath); renameErr != nil {
-			if stagedFile.sizeBytes > 0 {
-				_ = a.applyDomainStorageDelta(r.Context(), siteDomain, 0, 0, 0, -stagedFile.sizeBytes, 0)
-			}
-			http.Error(w, "failed to save uploaded file", http.StatusInternalServerError)
-			return
-		}
-		a.upsertFileMetadata(r.Context(), storageDomain, stagedFile.storedName, currentPath, stagedFile.sizeBytes, stagedFile.mimeType, "upload")
 		uploadedNames = append(uploadedNames, stagedFile.storedName)
 	}
-	if len(uploadedNames) > 0 {
-		a.rebuildDomainStorageUsage(r.Context(), siteDomain)
-	}
+	uploadstream.Log(r, "stored", http.StatusOK)
 	writeUploadedFilesResponse(w, r, currentPath, uploadedNames)
+}
+
+func (a *App) commitStagedUploads(ctx context.Context, domain, currentPath string, uploads []stagedFileUpload) error {
+	ctx = contextWithDomain(ctx, domain)
+	base := a.domainFilesDirForDomain(domain)
+	if err := a.mkdirAllInsideStorage(base, 0o755); err != nil {
+		return err
+	}
+	a.ensureDomainStorageUsageRow(ctx, domain)
+	a.rebuildDomainStorageUsage(ctx, domain)
+	var created []string
+	var fileDelta int64
+	err := a.siteContentTransaction(ctx, func(transaction *sql.Tx) error {
+		now := time.Now().UTC().Format(time.RFC3339)
+		for _, upload := range uploads {
+			target := filepath.Join(base, filepath.FromSlash(upload.storedName))
+			info, err := a.statInsideStorage(target)
+			if errors.Is(err, os.ErrNotExist) {
+				result, err := transaction.ExecContext(ctx, `UPDATE domain_storage_usage SET file_bytes=file_bytes+?,updated_at=? WHERE domain=? AND (?=0 OR page_bytes+published_page_bytes+revision_bytes+file_bytes+published_static_bytes+COALESCE(import_queue_bytes,0)+COALESCE(analytics_bytes,0)+COALESCE(analytics_reserved_bytes,0)+?<=limit_bytes)`, upload.sizeBytes, now, domain, upload.sizeBytes, upload.sizeBytes)
+				if err != nil {
+					return err
+				}
+				count, err := result.RowsAffected()
+				if err != nil {
+					return err
+				}
+				if count != 1 {
+					return errors.New("storage limit reached: upload exceeds site quota")
+				}
+				if err := a.mkdirAllInsideStorage(filepath.Dir(target), 0o755); err != nil {
+					return err
+				}
+				if err := a.renameInsideStorage(upload.temporaryPath, target); err != nil {
+					return err
+				}
+				created = append(created, target)
+				fileDelta += upload.sizeBytes
+			} else if err != nil {
+				return err
+			} else if !info.Mode().IsRegular() || info.Size() != upload.sizeBytes {
+				return errors.New("content-hash upload conflicts with an existing file")
+			}
+			if err := updateOrInsertFileMetadata(ctx, transaction, domainStorageName(domain), upload.storedName, cleanPath(currentPath), upload.sizeBytes, upload.mimeType, now, "upload"); err != nil {
+				return err
+			}
+		}
+		return nil
+	}, func(err error) {
+		if err != nil {
+			for _, target := range created {
+				_ = a.removeInsideStorage(target)
+			}
+		}
+	})
+	if err == nil && fileDelta != 0 {
+		a.logHostingSupportEvent(ctx, "site_size_changed", "updated", "", domain, fmt.Sprintf("storage delta %s", formatFileSize(fileDelta)))
+		a.reportHostingSnapshotAsync(ctx)
+	}
+	if err != nil && strings.Contains(err.Error(), "storage limit") {
+		a.logHostingSupportEvent(ctx, "limit_exceeded", "blocked", "", domain, err.Error())
+	}
+	return err
 }
 
 // A request owns its staging directory until its session channel closes.
@@ -44624,17 +44951,20 @@ func (a *App) stageFileUploadPart(stagingDir string, part *multipart.Part, buffe
 	}, nil
 }
 
-func writeFileUploadReadError(w http.ResponseWriter, err error) {
+func writeFileUploadReadError(w http.ResponseWriter, r *http.Request, err error) {
 	var sizeError *http.MaxBytesError
-	if errors.As(err, &sizeError) {
-		http.Error(w, "uploaded files exceed available site storage", http.StatusRequestEntityTooLarge)
-		return
+	status, message := http.StatusBadRequest, "failed to read uploaded files"
+	var networkError net.Error
+	switch {
+	case errors.As(err, &sizeError):
+		status, message = http.StatusRequestEntityTooLarge, "uploaded files exceed available site storage"
+	case errors.Is(err, syscall.ENOSPC):
+		status, message = http.StatusInsufficientStorage, "server storage is full"
+	case errors.As(err, &networkError) && networkError.Timeout():
+		status, message = http.StatusRequestTimeout, "upload timed out while waiting for data"
 	}
-	if errors.Is(err, syscall.ENOSPC) {
-		http.Error(w, "server storage is full", http.StatusInsufficientStorage)
-		return
-	}
-	http.Error(w, "failed to read uploaded files", http.StatusBadRequest)
+	uploadstream.Log(r, "read_failed", status)
+	http.Error(w, message, status)
 }
 
 func writeUploadedFilesResponse(w http.ResponseWriter, r *http.Request, currentPath string, uploadedNames []string) {
@@ -46639,6 +46969,13 @@ func (a *App) rebuildDomainStorageUsage(ctx context.Context, domain string) {
 	if strings.TrimSpace(domain) == "" {
 		return
 	}
+	a.ensureDomainStorageUsageRow(ctx, domain)
+	var previous domainStorageUsage
+	err := a.db.QueryRowContext(ctx, `SELECT page_bytes,published_page_bytes,revision_bytes,file_bytes,published_static_bytes,COALESCE(import_queue_bytes,0) FROM domain_storage_usage WHERE domain=?`, domain).
+		Scan(&previous.PageBytes, &previous.PublishedPageBytes, &previous.RevisionBytes, &previous.FileBytes, &previous.PublishedStaticBytes, &previous.ImportQueueBytes)
+	if err != nil {
+		return
+	}
 	pageBytes := a.sumHTMLColumnBytes(ctx, `SELECT html FROM pages WHERE domain=?`, domain)
 	publishedPageBytes := a.sumHTMLColumnBytes(ctx, `SELECT html FROM published_pages WHERE domain=?`, domain)
 	revisionBytes := a.sumHTMLColumnBytes(ctx, `SELECT html FROM revisions WHERE domain=?`, domain)
@@ -46658,7 +46995,6 @@ func (a *App) rebuildDomainStorageUsage(ctx context.Context, domain string) {
 	fileBytes += extraBytes
 	var importQueueBytes int64
 	_ = a.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(storage_bytes),0) FROM whole_site_import_pages WHERE domain=?`, domain).Scan(&importQueueBytes)
-	a.ensureDomainStorageUsageRow(ctx, domain)
 	// Retain the last reconciled usage while the analytics worker is unavailable.
 	// Startup or a failed measurement must not release disk quota already in use.
 	if a.analyticsStorage != nil {
@@ -46669,8 +47005,11 @@ func (a *App) rebuildDomainStorageUsage(ctx context.Context, domain string) {
 			log.Printf("analytics usage reconciliation failed domain=%q: %v", domain, result.Err)
 		}
 	}
-	_, _ = a.db.ExecContext(ctx, `UPDATE domain_storage_usage SET page_bytes=?, published_page_bytes=?, revision_bytes=?, file_bytes=?, published_static_bytes=?, import_queue_bytes=?, updated_at=?, limit_bytes=COALESCE(NULLIF(limit_bytes,0),?) WHERE domain=?`,
-		pageBytes, publishedPageBytes, revisionBytes, fileBytes, publishedStaticBytes, importQueueBytes, time.Now().UTC().Format(time.RFC3339), defaultDomainStorageLimitBytes, domain)
+	// The scan runs off-owner. A save or upload may commit before it finishes.
+	// Reconcile only while the recorded component counts still match the start.
+	_, _ = a.db.ExecContext(ctx, `UPDATE domain_storage_usage SET page_bytes=?, published_page_bytes=?, revision_bytes=?, file_bytes=?, published_static_bytes=?, import_queue_bytes=?, updated_at=?, limit_bytes=COALESCE(NULLIF(limit_bytes,0),?) WHERE domain=? AND page_bytes=? AND published_page_bytes=? AND revision_bytes=? AND file_bytes=? AND published_static_bytes=? AND COALESCE(import_queue_bytes,0)=?`,
+		pageBytes, publishedPageBytes, revisionBytes, fileBytes, publishedStaticBytes, importQueueBytes, time.Now().UTC().Format(time.RFC3339), defaultDomainStorageLimitBytes, domain,
+		previous.PageBytes, previous.PublishedPageBytes, previous.RevisionBytes, previous.FileBytes, previous.PublishedStaticBytes, previous.ImportQueueBytes)
 }
 
 func (a *App) sumHTMLColumnBytes(ctx context.Context, query string, domain string) int64 {
@@ -50564,6 +50903,7 @@ type pageSpider struct {
 	selectedResourceURLs      map[string]struct{}
 	existingAssetPaths        map[string]struct{}
 	externalResourcesOnly     bool
+	pageSaveResourceError     error
 	publicAssetBasePath       string
 	documentURLRewriter       func(string) (string, bool)
 	tracker                   *grabProgressTracker
@@ -50823,6 +51163,18 @@ func (spider *pageSpider) fetchResource(rawURL string, baseURL *url.URL, depth i
 	if spider.shouldSkipMirrorResource(normalizedURL) {
 		return nil, errors.New("unsupported resource url")
 	}
+	if spider.externalResourcesOnly {
+		if spider.pageSaveResourceError != nil {
+			return nil, spider.pageSaveResourceError
+		}
+		if !spider.quotaBudgetKnown {
+			spider.quotaBudgetBytes, spider.quotaBudgetKnown = spider.storage.remainingImportResourceQuota(spider.context(), spider.domain)
+			spider.siteLimitBytes = spider.storage.storedDomainStorageUsage(spider.context(), spider.domain).LimitBytes
+			if !spider.quotaBudgetKnown {
+				return nil, errors.New("storage limit reached: site quota is unavailable")
+			}
+		}
+	}
 	persist = persist && spider.shouldPersistResource(normalizedURL)
 	if persist {
 		if spider.currentResourceURL != "" {
@@ -50838,6 +51190,9 @@ func (spider *pageSpider) fetchResource(rawURL string, baseURL *url.URL, depth i
 		}
 	}
 	if existing, found := spider.resources[normalizedURL]; found {
+		if spider.externalResourcesOnly && spider.inFlight[normalizedURL] {
+			return nil, errors.New("cyclic external dependency")
+		}
 		if persist {
 			existing.persist = true
 			if existing.content != nil && existing.assetPath == "" {
@@ -51009,6 +51364,12 @@ func (spider *pageSpider) fetchResource(rawURL string, baseURL *url.URL, depth i
 	} else if persist {
 		resource.assetPath = spider.assetPathFor(body, normalizedURL, resourceContentType)
 	}
+	if spider.externalResourcesOnly && !streamBinary {
+		spider.resources[normalizedURL] = resource
+		spider.rewriteNestedResources(resource, depth+1, resourceContentType)
+		resource.sizeBytes = int64(len(resource.content))
+		resource.assetPath = spider.assetPathFor(resource.content, normalizedURL, resourceContentType)
+	}
 	if err := spider.consumeImportQuota(resource); err != nil {
 		if streamBinary {
 			_ = spider.storage.removeInsideStorage(stream.Path)
@@ -51019,11 +51380,25 @@ func (spider *pageSpider) fetchResource(rawURL string, baseURL *url.URL, depth i
 		spider.publishResourceProgress("error", normalizedURL, 0, 0, response.ContentLength)
 		return nil, err
 	}
+	if spider.externalResourcesOnly && !streamBinary {
+		directory, err := spider.storage.importStagingDirectory()
+		if err != nil {
+			return nil, err
+		}
+		staged, err := crawler.StreamImportResource(spider.context().Done(), bytes.NewReader(resource.content), directory, resource.sizeBytes, resource.sizeBytes, nil)
+		if err != nil {
+			return nil, err
+		}
+		resource.tempFilePath = staged.Path
+		resource.content = nil
+	}
 	spider.resources[normalizedURL] = resource
 	spider.downloadedTotal++
 	spider.clearFailedResource(normalizedURL)
 	spider.publishResourceProgress("downloaded", normalizedURL, 100, actualSize, response.ContentLength)
-	spider.rewriteNestedResources(resource, depth+1, resourceContentType)
+	if !spider.externalResourcesOnly {
+		spider.rewriteNestedResources(resource, depth+1, resourceContentType)
+	}
 	return resource, nil
 }
 
@@ -51482,6 +51857,7 @@ func (a *App) writeAtomicStreamedImportAsset(destination, source string) error {
 
 func (spider *pageSpider) grabberParser() crawler.Parser {
 	return crawler.Parser{
+		SavedPageAssets:                      spider.externalResourcesOnly,
 		NormalizeURL:                         spider.normalizeURLForContext,
 		RewriteResourceReference:             spider.rewriteResourceReferenceForContext,
 		RewriteDocumentResourceReference:     spider.rewriteDocumentResourceReference,
@@ -51531,6 +51907,7 @@ func (spider *pageSpider) rewriteOpenGraphReference(propertyName, rawRef string,
 		}
 		resource, fetchErr := spider.fetchResource(normalizedURL, baseURL, depth, true)
 		if fetchErr != nil || resource == nil || resource.assetPath == "" {
+			spider.notePageResourceFailure(normalizedURL, fetchErr)
 			return rawRef
 		}
 		return spider.absoluteImportedReference(crawler.NormalizeMirroredAssetReference(resource.assetPath))
@@ -51691,7 +52068,7 @@ func (spider *pageSpider) rewriteDocumentResourceReference(rawRef string, baseUR
 		return rawRef
 	}
 	if spider.externalResourcesOnly {
-		return rawRef
+		return spider.rewriteResourceReferenceForContext(rawRef, baseURL, depth, grabReferenceDocument)
 	}
 	if localReference, serviceDocument := spider.importedServiceReference(normalizedURL); serviceDocument {
 		return localReference
@@ -51766,8 +52143,19 @@ func (spider *pageSpider) rewriteResourceReferenceForContext(rawRef string, base
 	if spider.existingSavedAssetReference(rawRef) {
 		return rawRef
 	}
-	normalizedURL, blocked := spider.normalizeURLForContext(rawRef, baseURL, referenceContext)
+	reference := rawRef
+	if spider.externalResourcesOnly && spider.currentResourceURL == "" && referenceContext == grabReferenceDocument {
+		reference = html.UnescapeString(rawRef)
+	}
+	normalizedURL, blocked := spider.normalizeURLForContext(reference, baseURL, referenceContext)
 	if blocked || normalizedURL == "" {
+		if spider.externalResourcesOnly {
+			if parsed, err := url.Parse(strings.TrimSpace(rawRef)); err == nil && parsed.Host != "" &&
+				(parsed.Scheme == "" || strings.EqualFold(parsed.Scheme, "http") || strings.EqualFold(parsed.Scheme, "https")) &&
+				!strings.EqualFold(parsed.Hostname(), spider.pageURL.Hostname()) {
+				spider.notePageResourceFailure(rawRef, errors.New("unsupported or unsafe URL"))
+			}
+		}
 		return rawRef
 	}
 	if spider.externalResourcesOnly && spider.isPageHostURL(normalizedURL) {
@@ -51781,9 +52169,40 @@ func (spider *pageSpider) rewriteResourceReferenceForContext(rawRef string, base
 	}
 	dependency, err := spider.fetchResource(normalizedURL, baseURL, depth, true)
 	if err != nil || dependency == nil || dependency.assetPath == "" {
+		spider.notePageResourceFailure(normalizedURL, err)
 		return normalizedURL
 	}
-	return crawler.NormalizeMirroredAssetReference(dependency.assetPath)
+	localReference := crawler.NormalizeMirroredAssetReference(dependency.assetPath)
+	if spider.externalResourcesOnly {
+		if parsed, parseErr := url.Parse(reference); parseErr == nil && parsed.Fragment != "" {
+			localReference += "#" + parsed.EscapedFragment()
+		}
+	}
+	return localReference
+}
+
+func (spider *pageSpider) notePageResourceFailure(reference string, failure error) {
+	if !spider.externalResourcesOnly || spider.pageSaveResourceError != nil {
+		return
+	}
+	parsed, err := url.Parse(reference)
+	if err != nil {
+		return
+	}
+	reason := "download failed"
+	if failure != nil {
+		reason = crawler.ErrorReason(failure)
+		if strings.Contains(failure.Error(), "storage limit") {
+			reason = "storage limit reached"
+		} else if strings.Contains(failure.Error(), "unsupported") {
+			reason = "unsupported or unsafe URL"
+		} else if strings.Contains(failure.Error(), "cyclic external dependency") {
+			reason = "cyclic external dependency"
+		} else if reason == "error" {
+			reason = "download failed"
+		}
+	}
+	spider.pageSaveResourceError = pageResourceSaveError{resource: parsed.Hostname() + parsed.EscapedPath(), reason: reason}
 }
 
 func (spider *pageSpider) existingSavedAssetReference(rawRef string) bool {
@@ -59840,8 +60259,8 @@ func runManualUpgrade(storagePath, databasePath, port string, debug bool, polici
 	}
 	stop := make(chan struct{})
 	defer close(stop)
-	_, contactErr := appupdate.Exchange(storagePath, appupdate.Request{Action: "status"}, stop)
-	if contactErr != nil {
+	response, err := appupdate.Exchange(storagePath, appupdate.Request{Action: "status"}, stop)
+	if err != nil {
 		recordedArguments, recordedDirectory, runtimeErr := appupdate.InstalledRuntime(storagePath)
 		if runtimeErr != nil {
 			return fmt.Errorf("start the installed SiteBrush normally once before using offline -upgrade; no established supervisor identity: %w", runtimeErr)
@@ -59879,22 +60298,10 @@ func runManualUpgrade(storagePath, databasePath, port string, debug bool, polici
 		if err := appupdate.StartMaintenance(executable, storagePath, arguments, workingDirectory); err != nil {
 			return err
 		}
-		deadline := time.NewTimer(20 * time.Second)
-		defer deadline.Stop()
-		for {
-			if response, err := appupdate.Exchange(storagePath, appupdate.Request{Action: "status"}, stop); err == nil && !response.State.Busy {
-				break
-			}
-			select {
-			case <-deadline.C:
-				return errors.New("local maintenance supervisor is not ready; an operation or artifact cleanup may still be running")
-			case <-time.After(100 * time.Millisecond):
-			}
+		response, err = appupdate.WaitMaintenance(storagePath)
+		if err != nil {
+			return err
 		}
-	}
-	response, err := appupdate.Exchange(storagePath, appupdate.Request{Action: "status"}, stop)
-	if err != nil {
-		return err
 	}
 	if response.State.Busy {
 		return errors.New("a version operation is already running")

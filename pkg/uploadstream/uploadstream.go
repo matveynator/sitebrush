@@ -3,13 +3,17 @@
 package uploadstream
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"io"
+	"log"
 	"mime"
 	"net/http"
 	"time"
 )
 
 const IdleTimeout = 2 * time.Minute
+const TraceHeader = "X-SiteBrush-Upload-ID"
 
 type idleReadCloser struct {
 	io.ReadCloser
@@ -46,4 +50,38 @@ func IsFileUploadRequest(r *http.Request) bool {
 	}
 	contentType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	return err == nil && contentType == "multipart/form-data"
+}
+
+func IsMCPPost(r *http.Request) bool {
+	if r.Method != http.MethodPost || !r.URL.Query().Has("mcp") || r.URL.Query().Get("oauth") != "" {
+		return false
+	}
+	contentType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	return err == nil && contentType == "application/json"
+}
+
+func StartTrace(w http.ResponseWriter, r *http.Request) {
+	id := r.Header.Get(TraceHeader)
+	decoded, err := hex.DecodeString(id)
+	if err != nil || len(decoded) != 16 {
+		var random [16]byte
+		_, _ = rand.Read(random[:])
+		id = hex.EncodeToString(random[:])
+	}
+	r.Header.Set(TraceHeader, id)
+	w.Header().Set(TraceHeader, id)
+	if r.ProtoMajor == 1 {
+		_ = http.NewResponseController(w).EnableFullDuplex()
+	}
+}
+
+func Log(r *http.Request, stage string, status int) {
+	id := r.Header.Get(TraceHeader)
+	if len(id) != 32 {
+		return
+	}
+	if _, err := hex.DecodeString(id); err != nil {
+		return
+	}
+	log.Printf("FILE UPLOAD id=%s stage=%s status=%d content_length=%d", id, stage, status, r.ContentLength)
 }

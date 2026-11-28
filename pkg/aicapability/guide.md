@@ -323,6 +323,13 @@ current version. Preserve alt text, links and the intended display frame unless
 the task changes them. If the element lies inside a shared template, account
 for propagation to its other copies.
 
+In MCP clients that support attachments, prefer the `file` argument for large
+files. SiteBrush streams the attachment within the site's available storage.
+The inline `file_content` argument remains limited to 128 MiB of decoded bytes.
+When saving HTML, SiteBrush automatically stores external page assets under
+`/p/` and rewrites the references. If an asset cannot be stored, fix the reported
+resource or quota issue and retry the save.
+
 Optional image_width, image_height and image_fit use the normal bounded editor
 preparation pipeline. These are display-frame dimensions; a suitable source can
 produce a 2x-density preview. This is preparation within upload_file, not a

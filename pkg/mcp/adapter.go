@@ -81,7 +81,6 @@ type Options struct {
 	PublicDemo            bool
 	RegistrationAnalytics bool
 	Invoke                func(context.Context, Invocation) (Result, error)
-	Download              func(context.Context, string, int64) ([]byte, error)
 	Observe               func(string, string)
 }
 
@@ -152,7 +151,7 @@ func NewHandler(options Options) http.Handler {
 				if hasScope(session.Scopes, aicapability.ScopeAnalytics) {
 					nextActions = append(nextActions, "sitebrush_get_site_report")
 				}
-				return nil, map[string]any{"domain": options.Domain, "resource": options.Resource, "scopes": session.Scopes, "expires": session.Expires, "page_path": capability.PagePath, "task": capability.Task, "publication": "draft_then_publish", "public_demo": options.PublicDemo, "limits": map[string]int64{"max_file_bytes": 128 << 20, "max_request_bytes": 176 << 20, "analytics_max_rows": 50}, "guide_version": aicapability.GuideVersion, "guide_sections": aicapability.GuideSections(), "workflow": "Read state and source; freeze for multi-page work; edit drafts with expected_version; re-read shared templates; publish all pending changes within the requested task.", "next_actions": nextActions}, nil
+				return nil, map[string]any{"domain": options.Domain, "resource": options.Resource, "scopes": session.Scopes, "expires": session.Expires, "page_path": capability.PagePath, "task": capability.Task, "publication": "draft_then_publish", "public_demo": options.PublicDemo, "limits": map[string]int64{"max_file_bytes": 128 << 20, "max_inline_file_bytes": 128 << 20, "max_request_bytes": 176 << 20, "analytics_max_rows": 50}, "attachment_limit": "available site storage", "guide_version": aicapability.GuideVersion, "guide_sections": aicapability.GuideSections(), "workflow": "Read state and source; freeze for multi-page work; edit drafts with expected_version; re-read shared templates; publish all pending changes within the requested task.", "next_actions": nextActions}, nil
 			}
 			if operation == "get_guide" {
 				guide, err := aicapability.Guide(arguments.Section)
@@ -167,28 +166,19 @@ func NewHandler(options Options) http.Handler {
 					if len(arguments.FileContent) != 0 || arguments.File.FileID == "" || arguments.File.DownloadURL == "" {
 						return toolFailure("invalid_request", "Provide exactly one file source.", nil), nil, nil
 					}
-					if options.Download == nil {
-						return toolFailure("unavailable", "File transfer is unavailable.", nil), nil, nil
-					}
-					sessionBoundary, finish := sessionContext(boundary, session.Done)
-					arguments.FileContent, err = options.Download(sessionBoundary, arguments.File.DownloadURL, 128<<20)
-					finish()
-					if err != nil {
-						return toolFailure("upload_failed", "Could not read the attachment safely; attach the file again.", nil), nil, nil
-					}
 					if arguments.FileName == "" {
 						arguments.FileName = arguments.File.FileName
 					}
-					arguments.File = nil
-				}
-				if len(arguments.FileContent) == 0 || len(arguments.FileContent) > 128<<20 {
-					return toolFailure("invalid_request", "File is empty or exceeds the upload limit.", nil), nil, nil
+				} else if len(arguments.FileContent) == 0 || len(arguments.FileContent) > 128<<20 {
+					return toolFailure("invalid_request", "Inline file is empty or exceeds 128 MiB. Use an attachment for larger files.", nil), nil, nil
 				}
 			}
 			if options.Invoke == nil {
 				return nil, nil, errors.New("SiteBrush operation adapter is unavailable")
 			}
-			result, err := options.Invoke(boundary, Invocation{Operation: operation, Arguments: arguments, Session: session, Capability: capability})
+			sessionBoundary, finish := sessionContext(boundary, session.Done)
+			defer finish()
+			result, err := options.Invoke(sessionBoundary, Invocation{Operation: operation, Arguments: arguments, Session: session, Capability: capability})
 			if err != nil {
 				return toolFailure("operation_failed", "SiteBrush could not complete the operation.", nil), nil, nil
 			}
@@ -200,8 +190,17 @@ func NewHandler(options Options) http.Handler {
 				if result.Status == 403 {
 					code = "insufficient_scope"
 				}
+				if result.Status == 422 && operation == "upload_file" {
+					code = "upload_failed"
+				}
+				if result.Status == 422 && (operation == "create_page" || operation == "update_page") {
+					code = "external_resource_unavailable"
+				}
+				if result.Status == 507 {
+					code = "storage_limit"
+				}
 				message := result.Message
-				if result.Status >= 500 {
+				if result.Status >= 500 && result.Status != 507 {
 					message = "SiteBrush operation temporarily unavailable."
 				}
 				return toolFailure(code, message, nil), nil, nil
@@ -307,7 +306,7 @@ func toolDescriptor(operation string) *sdk.Tool {
 		"create_page":           "Create a draft page through the normal editor and shared-template pipeline. Does not publish.",
 		"update_page":           "Update a draft page using the last read expected_version. May propagate shared templates. Re-read on revision_conflict. Does not publish.",
 		"list_files":            "List existing managed site files and their permanent URLs.",
-		"upload_file":           "Upload an immutable file through SiteBrush's normal uploader. Change an image by uploading then updating its page. Accepts base64 bytes or a ChatGPT file attachment. Returns preview and requested full-size descriptors; the top-level URL identifies the preview.",
+		"upload_file":           "Upload an immutable file. Use a ChatGPT attachment for a streamed upload within the site's available storage, or inline base64 for up to 128 MiB. Returns preview and requested full-size descriptors; the top-level URL identifies the preview.",
 		"list_revisions":        "List existing revisions for a page so the owner can choose a rollback target.",
 		"publish":               "Publish ALL pending changes for this site using normal SiteBrush publication, including existing pending drafts. Call only within the owner's authorized task.",
 		"rollback":              "Restore a chosen revision as a draft, guarded by the current expected_version. Publish separately when requested.",

@@ -78,7 +78,7 @@ func Run(options Options, stop <-chan struct{}) error {
 		return fmt.Errorf("another supervisor or conflicting listener owns this installation: %w", err)
 	}
 	defer listener.Close()
-	maintenanceSession, err := ServerSession(options.StoragePath, stop, 60*time.Second)
+	maintenanceSession, err := ServerSession(options.StoragePath, stop, serverSessionReleaseTimeout)
 	if err != nil {
 		return err
 	}
