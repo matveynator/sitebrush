@@ -143,12 +143,18 @@ func TestValidatedMCPDownloadBoundaryMatchesOnlyReviewedCall(t *testing.T) {
 	}
 	lines := strings.Split(string(source), "\n")
 	for index, line := range lines {
-		if !strings.HasPrefix(line, "func downloadAIMCPFile(") {
+		if !strings.HasPrefix(line, "func openMCPDownload(") {
 			continue
 		}
 		callLine := index + 1 + 16
 		if strings.TrimSpace(lines[callLine-1]) != "response, err := client.Do(request)" {
 			t.Fatal("reviewed downloader boundary changed; inspect its CodeQL data flow again")
+		}
+		validation := strings.Join(lines[index:callLine-1], "\n")
+		for _, required := range []string{`target.Scheme != "https"`, "requirePublicOutboundURL(target)", "newPublicGrabHTTPClient", "http.ErrUseLastResponse"} {
+			if !strings.Contains(validation, required) {
+				t.Fatalf("MCP downloader boundary lost %s", required)
+			}
 		}
 		if _, accepted := baselineJustification("go/request-forgery", "sitebrush.go", "", callLine); !accepted {
 			t.Fatal("reviewed public-only transport boundary was not recognized")

@@ -691,14 +691,14 @@
         return {{printf "%q" (index .T "files_upload_failed")}};
       }
     }
-    if (contentType.indexOf('text/html') >= 0) {
-      return {{printf "%q" (index .T "files_upload_failed")}};
-    }
     const responseText = (request.responseText || '').trim();
-    if (responseText !== '' && responseText.length < 240) {
+    if (contentType.indexOf('text/plain') >= 0 && responseText !== '' && responseText.length < 240) {
       return responseText;
     }
-    return {{printf "%q" (index .T "files_upload_failed")}};
+    const statusText = request.statusText ? ' ' + request.statusText : '';
+    const retrySeconds = request.getResponseHeader('Retry-After');
+    return {{printf "%q" (index .T "files_upload_failed")}} + ' HTTP ' + request.status + statusText
+      + (/^[0-9]+$/.test(retrySeconds || '') ? ' (Retry-After: ' + retrySeconds + 's)' : '');
   }
 
   function uploadSelectedFiles(selectedFiles) {
@@ -716,6 +716,12 @@
       }
       const request = new XMLHttpRequest();
       const body = new FormData();
+      const uploadID = window.crypto && typeof window.crypto.randomUUID === 'function'
+        ? window.crypto.randomUUID().replaceAll('-', '') : '';
+      function uploadMessageWithID(message) {
+        const attemptID = request.getResponseHeader('X-SiteBrush-Upload-ID') || uploadID;
+        return attemptID ? message + ' [' + attemptID + ']' : message;
+      }
       body.append('action', 'upload');
       body.append('account_csrf', uploadFormElement.elements.namedItem('account_csrf').value);
       for (const selectedFile of selectedFiles) {
@@ -732,28 +738,33 @@
         uploadProgressTextElement.textContent = {{printf "%q" (index .T "files_upload_progress")}} + ' ' + Math.round(percent) + '%';
       };
       request.onload = function onUploadLoad() {
-        if (request.status >= 200 && request.status < 300) {
-          setUploadPercent(100);
-          uploadProgressTextElement.textContent = {{printf "%q" (index .T "files_done_refreshing")}};
-          let uploadedFiles = [];
+        if (request.status >= 200 && request.status < 300 &&
+            (request.getResponseHeader('Content-Type') || '').includes('application/json')) {
           try {
             const uploadPayload = JSON.parse(request.responseText || '{}');
-            uploadedFiles = Array.isArray(uploadPayload.files) ? uploadPayload.files : [];
+            if (Array.isArray(uploadPayload.files) && uploadPayload.files.length > 0) {
+              setUploadPercent(100);
+              uploadProgressTextElement.textContent = {{printf "%q" (index .T "files_done_refreshing")}};
+              window.location.href = uploadedFileURL(uploadPayload.files);
+              return;
+            }
           } catch (parseError) {
-            uploadedFiles = [];
+            uploadInFlight = false;
+            uploadProgressTextElement.textContent = uploadMessageWithID({{printf "%q" (index .T "files_upload_failed")}});
+            return;
           }
-          window.location.href = uploadedFiles.length > 0 ? uploadedFileURL(uploadedFiles) : window.location.href;
-          return;
         }
         uploadInFlight = false;
-        uploadProgressTextElement.textContent = uploadErrorText(request);
+        uploadProgressTextElement.textContent = uploadMessageWithID(uploadErrorText(request));
       };
       request.onerror = function onUploadError() {
         uploadInFlight = false;
-        uploadProgressTextElement.textContent = {{printf "%q" (index .T "files_upload_connection_lost")}};
+        uploadProgressTextElement.textContent = uploadMessageWithID({{printf "%q" (index .T "files_upload_connection_lost")}});
       };
       request.open('POST', currentFilesPath + '?files');
       request.setRequestHeader('Accept', 'application/json');
+      request.setRequestHeader('X-SiteBrush-CSRF', uploadFormElement.elements.namedItem('account_csrf').value);
+      if (uploadID) request.setRequestHeader('X-SiteBrush-Upload-ID', uploadID);
       request.send(body);
   }
 

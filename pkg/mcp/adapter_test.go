@@ -202,18 +202,10 @@ func TestAdapterRevocationAndScopesPreventExecution(t *testing.T) {
 	}
 }
 
-func TestAdapterAttachmentUsesBytesAndSuppressesDownloadURLs(t *testing.T) {
+func TestAdapterAttachmentPassesSourceAndSuppressesDownloadURLs(t *testing.T) {
 	manager, tokens, resource := adapterGrant(t, aicapability.StandardScopes())
-	transfers := make(chan string, 1)
 	calls := make(chan Invocation, 1)
 	server := httptest.NewServer(NewHandler(Options{Domain: "example.org", Resource: resource, Version: "test", Bearer: tokens.AccessToken, Manager: manager,
-		Download: func(_ context.Context, address string, maximum int64) ([]byte, error) {
-			transfers <- address
-			if maximum != 128<<20 {
-				t.Error("wrong transfer limit")
-			}
-			return []byte("image bytes"), nil
-		},
 		Invoke: func(_ context.Context, invocation Invocation) (Result, error) {
 			calls <- invocation
 			return Result{Status: 200, Payload: map[string]string{"url": "/p/immutable.png"}}, nil
@@ -233,21 +225,20 @@ func TestAdapterAttachmentUsesBytesAndSuppressesDownloadURLs(t *testing.T) {
 		t.Fatal("upload", err)
 	}
 	invocation := <-calls
-	if invocation.Arguments.File != nil || invocation.Arguments.FileName != "photo.png" || string(invocation.Arguments.FileContent) != "image bytes" {
-		t.Fatal("file input was not converted to normal uploader bytes")
+	if invocation.Arguments.File == nil || invocation.Arguments.FileName != "photo.png" || len(invocation.Arguments.FileContent) != 0 {
+		t.Fatal("file source was not forwarded for streaming")
 	}
 	encoded, _ := json.Marshal(result)
 	if strings.Contains(string(encoded), "signature=") || strings.Contains(string(encoded), "file_123") {
 		t.Fatal("private attachment reference leaked in result")
 	}
-	<-transfers
 	attachment["file_content"] = base64.StdEncoding.EncodeToString([]byte("other"))
 	invalid, err := session.CallTool(boundary, &sdk.CallToolParams{Name: "sitebrush_upload_file", Arguments: attachment})
 	if err != nil || !invalid.IsError {
 		t.Fatal("ambiguous upload accepted", err)
 	}
 	select {
-	case <-transfers:
+	case <-calls:
 		t.Fatal("invalid file source initiated network transfer")
 	default:
 	}
@@ -271,14 +262,10 @@ func TestAdapterRevocationInterruptsAttachmentTransfer(t *testing.T) {
 	manager, tokens, resource := adapterGrant(t, aicapability.StandardScopes())
 	started := make(chan struct{})
 	server := httptest.NewServer(NewHandler(Options{Domain: "example.org", Resource: resource, Version: "test", Bearer: tokens.AccessToken, Manager: manager,
-		Download: func(boundary context.Context, _ string, _ int64) ([]byte, error) {
+		Invoke: func(boundary context.Context, _ Invocation) (Result, error) {
 			close(started)
 			<-boundary.Done()
-			return nil, boundary.Err()
-		},
-		Invoke: func(_ context.Context, _ Invocation) (Result, error) {
-			t.Error("revoked transfer reached the uploader")
-			return Result{}, nil
+			return Result{}, boundary.Err()
 		},
 	}))
 	defer func() {

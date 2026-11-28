@@ -2695,6 +2695,80 @@ func TestSitebrushNetChanHandlerDecryptsV2MailPayload(t *testing.T) {
 	}
 }
 
+func TestHostingSnapshotHTTPSFindsRestoredRelayKeyAndDistinguishesMissingKey(t *testing.T) {
+	application, _ := newTestApplication(t)
+	ctx := context.Background()
+	key, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	publicKey := base64.StdEncoding.EncodeToString(key.PublicKey().Bytes())
+	t.Setenv("SITEBRUSH_SERVICE_MAIL_RELAY_PUBLIC_KEY_SITEBRUSH_COM", publicKey)
+	t.Setenv("SITEBRUSH_SERVICE_MAIL_RELAY_PRIVATE_KEY_SITEBRUSH_COM", "")
+	t.Setenv("SITEBRUSH_SERVICE_MAIL_RELAY_PRIVATE_KEY", "")
+	request := signedServiceMailRequestForTest(t, application, serviceMailRequest{CodeKind: "hosting_snapshot", CreatedAt: time.Now().UTC().Format(time.RFC3339), HostingSnapshot: &hostingandsupport.HostingSnapshot{Version: 1, ServerDomain: "edge.example", DiskTotalBytes: 100, DiskFreeBytes: 2, OwnerEmail: "edge@example.com"}})
+	registerServiceMailInstallationForTest(t, application, request)
+	plain, err := json.Marshal(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const endpoint = "https://sitebrush.com/?hosting_snapshot"
+	encrypted, err := serviceMailEncryptPayloadForRelay(endpoint, plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	post := func(payload []byte, expected int) {
+		t.Helper()
+		response := httptest.NewRecorder()
+		application.hostingSnapshotEndpoint(response, httptest.NewRequest(http.MethodPost, endpoint, bytes.NewReader(payload)))
+		if response.Code != expected {
+			t.Fatalf("registry status=%d expected=%d body=%q", response.Code, expected, response.Body.String())
+		}
+	}
+	post(encrypted, http.StatusServiceUnavailable)
+	if response := application.handleSitebrushNetChanPayload(ctx, encrypted); response.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("NetChan key failure: %+v", response)
+	}
+	restored, err := application.writeSitebrushComPrivateKeyFile(base64.StdEncoding.EncodeToString(key.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := application.withServerControlDatabaseWrite(ctx, "test-restored-relay-key", func(database *sql.DB) error {
+		_, err := (hostingandsupport.Store{DB: database}).SaveSitebrushComKey(ctx, publicKey, filepath.Join(t.TempDir(), "old-storage", "relay-x25519.private"))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	application.hostingDiskAlertWake = make(chan struct{}, 1)
+	post(encrypted, http.StatusOK)
+	if len(application.hostingDiskAlertWake) != 1 {
+		t.Fatal("registry did not schedule the disk alert after accepting the snapshot")
+	}
+	application.checkPersistedHostingDiskAlerts(ctx)
+	select {
+	case job := <-application.emailDelivery:
+		if job.Message.To != "edge@example.com" {
+			t.Fatalf("unexpected persisted snapshot recipient: %q", job.Message.To)
+		}
+	default:
+		t.Fatal("disk alert worker could not read the acknowledged snapshot")
+	}
+	var malformed serviceMailEncryptedEnvelope
+	if err := json.Unmarshal(encrypted, &malformed); err != nil {
+		t.Fatal(err)
+	}
+	malformed.Nonce = ""
+	invalid, err := json.Marshal(malformed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	post(invalid, http.StatusBadRequest)
+	if err := os.WriteFile(restored, []byte("unreadable key encoding"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	post(encrypted, http.StatusServiceUnavailable)
+}
+
 func TestSystemMailRouteUsesLocalSMTPOnlyAfterAddressAndSPFAreReady(t *testing.T) {
 	application, _ := newTestApplication(t)
 	controlDatabase, err := openServerControlDatabaseForTest(context.Background(), application)
@@ -9797,6 +9871,194 @@ func TestSavePageImportsExternalImageAndKeepsLocalReferences(t *testing.T) {
 	}
 	if string(storedImage) != "image-bytes" {
 		t.Fatalf("stored external image = %q", storedImage)
+	}
+}
+
+func externalPageResourcesFixture(t *testing.T) (string, map[string]fakeGrabResponse) {
+	t.Helper()
+	const origin = "https://assets.example"
+	const photo = "https://f4.bcbits.com/img/a1580296409_10.jpg"
+	resources := map[string]fakeGrabResponse{
+		photo:                                {contentType: "image/jpeg", body: "\xff\xd8\xfftest"},
+		origin + "/retina.jpg":               {contentType: "image/jpeg", body: "\xff\xd8\xffretina"},
+		origin + "/main.css":                 {contentType: "text/css", body: `@font-face{font-family:test;src:url("font.woff2")}`},
+		origin + "/font.woff2":               {contentType: "font/woff2", body: "wOF2-test"},
+		origin + "/app.js":                   {contentType: "application/javascript", body: "console.log('fixture');"},
+		origin + "/sound.mp3":                {contentType: "audio/mpeg", body: "ID3-fixture"},
+		origin + "/poster.jpg?size=full&v=1": {contentType: "image/jpeg", body: "\xff\xd8\xffposter"},
+		origin + "/clip.mp4":                 {contentType: "video/mp4", body: "\x00\x00\x00\x18ftypmp42fixture"},
+		origin + "/manual.pdf":               {contentType: "application/pdf", body: "%PDF-1.4 fixture"},
+	}
+	previousClient := newGrabHTTPClient
+	newGrabHTTPClient = func() *http.Client {
+		return &http.Client{Transport: fakeGrabTransport{responses: resources}}
+	}
+	t.Cleanup(func() { newGrabHTTPClient = previousClient })
+	source := `<html><head><link rel="stylesheet" href="` + origin + `/main.css"><script src="` + origin + `/app.js"></script></head><body>` +
+		`<img src="` + photo + `" srcset="` + origin + `/retina.jpg 2x"><audio src="` + origin + `/sound.mp3"></audio>` +
+		`<video src="` + origin + `/clip.mp4#t=1" poster="` + origin + `/poster.jpg?size=full&amp;v=1"></video>` +
+		`<a download href="` + origin + `/manual.pdf">PDF</a><a href="https://outside.example/about">About</a></body></html>`
+	return source, resources
+}
+
+func assertLocalizedPageResources(t *testing.T, application *App, pagePath string, resources map[string]fakeGrabResponse, published bool) {
+	t.Helper()
+	request := httptest.NewRequest(http.MethodGet, "http://localhost"+pagePath+"?files", nil)
+	ctx := contextWithDomain(request.Context(), "localhost")
+	page, err := application.findPage(ctx, "localhost", pagePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, err := application.listManagedFiles(ctx, request, pagePath)
+	if err != nil || len(files) != len(resources) || !strings.Contains(page.HTML, "https://outside.example/about") {
+		t.Fatalf("incorrect localized page and file associations: files=%+v err=%v, html=%q", files, err, page.HTML)
+	}
+	for sourceURL, resource := range resources {
+		if strings.Contains(page.HTML, sourceURL) {
+			t.Fatalf("saved page still references %s", sourceURL)
+		}
+		var name string
+		for _, file := range files {
+			if slices.Contains(file.OriginalURIs, sourceURL) {
+				name = file.Name
+				break
+			}
+		}
+		if name == "" || filepath.Ext(name) == "" {
+			t.Fatalf("missing hashed file for %s", sourceURL)
+		}
+		payload, readErr := application.readFileInsideStorage(filepath.Join(application.domainFilesDirForDomain("localhost"), name))
+		digest := sha256.Sum256(payload)
+		if readErr != nil || !strings.HasPrefix(name, hex.EncodeToString(digest[:])+".") {
+			t.Fatalf("bad stored file %s: %v", name, readErr)
+		}
+		if filepath.Ext(name) == ".css" {
+			if !strings.Contains(string(payload), "/p/") || strings.Contains(string(payload), `url("font.woff2")`) {
+				t.Fatalf("stylesheet dependency was not rewritten: %s", payload)
+			}
+		} else if string(payload) != resource.body {
+			t.Fatalf("bad file body for %s", sourceURL)
+		}
+		if published {
+			response := httptest.NewRecorder()
+			application.servePublicAsset(response, httptest.NewRequest(http.MethodGet, "http://localhost/p/"+name, nil))
+			if response.Code != http.StatusOK || response.Body.String() != string(payload) {
+				t.Fatalf("/p/%s status=%d body=%q", name, response.Code, response.Body.String())
+			}
+		}
+	}
+}
+
+func TestPageSaveLocalizesResourcesThroughEditorAndAIApply(t *testing.T) {
+	source, resources := externalPageResourcesFixture(t)
+	application, database := newTestApplication(t)
+	application.aiExecutor = aieditor.NewExecutor(&appAIStore{application: application}, 4)
+	t.Cleanup(application.aiExecutor.Close)
+	if _, err := database.Exec(`INSERT INTO users(domain,email,password,is_admin) VALUES(?,?,?,1)`, "localhost", "admin@example.com", "test"); err != nil {
+		t.Fatal(err)
+	}
+	cookie := newAdminSessionCookie(t, application, "admin@example.com")
+	send := func(selector, contentType, body string, expected int) {
+		t.Helper()
+		request := httptest.NewRequest(http.MethodPost, "http://localhost/?"+selector, strings.NewReader(body))
+		request.Header.Set("Content-Type", contentType)
+		request.Header.Set("Origin", "http://localhost")
+		request.AddCookie(cookie)
+		response := httptest.NewRecorder()
+		application.route(response, request)
+		if response.Code != expected {
+			t.Fatalf("%s status=%d body=%q", selector, response.Code, response.Body.String())
+		}
+	}
+	form := url.Values{"path": {"/manual"}, "title": {"Manual"}, "html": {source}}
+	send("save", "application/x-www-form-urlencoded", form.Encode(), http.StatusFound)
+	assertLocalizedPageResources(t, application, "/manual", resources, true)
+	form.Set("path", "/assistant")
+	form.Set("html", "<p>Before</p>")
+	send("save", "application/x-www-form-urlencoded", form.Encode(), http.StatusFound)
+	encoded, err := json.Marshal(aiEditorApplyRequest{PagePath: "/assistant", Title: "Assistant", HTML: source})
+	if err != nil {
+		t.Fatal(err)
+	}
+	send("ai_apply", "application/json", string(encoded), http.StatusOK)
+	assertLocalizedPageResources(t, application, "/assistant", resources, true)
+	t.Run("canceled source fetch", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		originalClient := newGrabHTTPClient
+		newGrabHTTPClient = func() *http.Client { return &http.Client{Transport: cancelingGrabTransport{cancel: cancel}} }
+		defer func() { newGrabHTTPClient = originalClient }()
+		request := httptest.NewRequestWithContext(ctx, http.MethodPost, "http://localhost/?save", nil)
+		prepared, err := application.preparePageSave(request, "localhost", "/assistant", "/assistant", source)
+		if prepared != nil || !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled resource save: %+v, %v", prepared, err)
+		}
+		assertLocalizedPageResources(t, application, "/assistant", resources, true)
+	})
+	resources["https://assets.example/before-failure.jpg"] = fakeGrabResponse{contentType: "image/jpeg", body: "\xff\xd8\xffbefore-failure"}
+	form.Set("html", `<img src="https://assets.example/before-failure.jpg"><img src="https://assets.example/missing.jpg?signature=secret">`)
+	send("save", "application/x-www-form-urlencoded", form.Encode(), http.StatusUnprocessableEntity)
+	delete(resources, "https://assets.example/before-failure.jpg")
+	assertLocalizedPageResources(t, application, "/assistant", resources, true)
+	if err := application.initializeRegistrationQuota(context.Background(), "localhost", 1); err != nil {
+		t.Fatal(err)
+	}
+	resources["https://assets.example/new.jpg"] = fakeGrabResponse{contentType: "image/jpeg", body: "\xff\xd8\xffnew"}
+	form.Set("html", `<img src="https://assets.example/new.jpg">`)
+	send("save", "application/x-www-form-urlencoded", form.Encode(), http.StatusInsufficientStorage)
+	delete(resources, "https://assets.example/new.jpg")
+	assertLocalizedPageResources(t, application, "/assistant", resources, true)
+	staging, err := application.importStagingDirectory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if files, err := os.ReadDir(staging); err != nil || len(files) != 0 {
+		t.Fatalf("temporary files survived failed saves: %v %v", files, err)
+	}
+}
+
+func TestMCPAttachmentStreamsIntoManagedStorage(t *testing.T) {
+	application, _ := newTestApplication(t)
+	ctx := contextWithDomain(context.Background(), "localhost")
+	const address = "https://files.example/file?signature=secret"
+	payload := strings.Repeat("attachment fixture\n", 256*1024)
+	open := func(ctx context.Context) (*http.Response, func(), error) {
+		request := httptest.NewRequestWithContext(ctx, http.MethodGet, address, nil)
+		response := fakeGrabResponse{contentType: "text/plain", body: payload}.httpResponse(request)
+		return response, func() { response.Body.Close() }, nil
+	}
+	if err := application.initializeRegistrationQuota(ctx, "localhost", int64(len(payload)-1)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := application.streamMCPAttachment(ctx, "localhost", "file.txt", open); err == nil || !strings.Contains(err.Error(), "storage limit") || strings.Contains(err.Error(), "signature") {
+		t.Fatalf("attachment quota failure: %v", err)
+	}
+	if err := application.initializeRegistrationQuota(ctx, "localhost", int64(len(payload)+1024)); err != nil {
+		t.Fatal(err)
+	}
+	truncated := func(ctx context.Context) (*http.Response, func(), error) {
+		request := httptest.NewRequestWithContext(ctx, http.MethodGet, address, nil)
+		response := fakeGrabResponse{body: "partial"}.httpResponse(request)
+		response.ContentLength++
+		return response, func() { response.Body.Close() }, nil
+	}
+	if _, err := application.streamMCPAttachment(ctx, "localhost", "file.txt", truncated); err == nil || !strings.Contains(err.Error(), "interrupted") {
+		t.Fatalf("truncated attachment: %v", err)
+	}
+	staged, err := application.streamMCPAttachment(ctx, "localhost", "file.txt", open)
+	if err != nil || staged.Size != int64(len(payload)) {
+		t.Fatalf("staged attachment: %+v, %v", staged, err)
+	}
+	result, err := application.saveAIFile(ctx, "localhost", aieditor.Request{Operation: aieditor.OperationUploadFile, Path: "/docs", FileName: "file.txt", StagedFile: &staged}, nil)
+	if err != nil || result.Preview.URL != "/p/"+staged.Name {
+		t.Fatalf("attachment storage: %+v, %v", result, err)
+	}
+	stored, err := application.readFileInsideStorage(filepath.Join(application.domainFilesDirForDomain("localhost"), staged.Name))
+	if err != nil || string(stored) != payload {
+		t.Fatalf("attachment byte mismatch: %v", err)
+	}
+	if _, err := os.Stat(staged.Path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("staged attachment survived commit: %v", err)
 	}
 }
 
@@ -20397,6 +20659,52 @@ func TestHostingSnapshotNetChanListenerReceivesMalformedPayload(t *testing.T) {
 	}
 }
 
+func TestHostingSnapshotRegistryAcknowledgmentSurvivesStalledClose(t *testing.T) {
+	closed := make(chan struct{})
+	started := make(chan struct{})
+	finishRegistryContact(nil, nil, func() error {
+		close(started)
+		<-closed
+		return net.ErrClosed
+	}, func() error {
+		close(closed)
+		return nil
+	})
+	<-started
+	select {
+	case <-closed:
+	default:
+		t.Fatal("stalled contact was not aborted")
+	}
+	if !isHostingNetChanNonTLSPeer(fmt.Errorf("listener: %w", tls.RecordHeaderError{Msg: "first record does not look like a TLS handshake"})) ||
+		isHostingNetChanNonTLSPeer(errors.New("TLS peer identity rejected")) {
+		t.Fatal("only the non-TLS record should be aggregated")
+	}
+}
+
+func TestHostingSnapshotNetChanReportsActualReplyTimeout(t *testing.T) {
+	listener, err := listenTestSitebrushNetChan(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	go func() {
+		connection, ok := <-listener.Channels
+		if !ok {
+			return
+		}
+		defer connection.Abort()
+		<-connection.Receive
+		<-connection.Done
+	}()
+	stop := make(chan struct{})
+	defer close(stop)
+	deliveries := startHostingSnapshotNetChanDeliveryWorker(stop, nil)
+	if err := submitHostingSnapshotNetChanDelivery(stop, deliveries, listener.Address, []byte(`{}`)); err == nil || !strings.Contains(err.Error(), "delivery timed out") {
+		t.Fatalf("missing application reply: %v", err)
+	}
+}
+
 func TestHostingSnapshotNetChanDeliverySkipsTaskWithClosedSession(t *testing.T) {
 	listener, err := listenTestSitebrushNetChan(t)
 	if err != nil {
@@ -25033,6 +25341,99 @@ func TestSecurityBoundaryFileUploadStreamsContentWithoutOriginalName(t *testing.
 	}
 	if strings.Contains(response.Body.String(), "secret-name") {
 		t.Fatalf("SECURITY: original upload filename leaked into public stored name: %q", response.Body.String())
+	}
+}
+
+func TestFileManagerUploadThroughPublicProxyAndBackend(t *testing.T) {
+	application, database := newTestApplication(t)
+	if _, err := database.Exec(`INSERT INTO users(domain,email,password,is_admin) VALUES(?,?,?,1)`, "localhost", "admin@example.com", "test"); err != nil {
+		t.Fatal(err)
+	}
+	cookie := newAdminSessionCookie(t, application, "admin@example.com")
+	stop := make(chan struct{})
+	defer close(stop)
+	const readTimeout = 350 * time.Millisecond
+	backend := httptest.NewUnstartedServer(publicsite.RestoreRequest(http.HandlerFunc(application.route), "upload-test"))
+	backend.Config.ReadTimeout = readTimeout
+	backend.Start()
+	defer backend.Close()
+	front := publicsite.NewFront("upload-test", func(http.ResponseWriter, *http.Request, bool) bool { return false }, stop)
+	if err := front.Set(strings.TrimPrefix(backend.URL, "http://"), false); err != nil {
+		t.Fatal(err)
+	}
+	for _, protocol := range []string{"http1", "http2"} {
+		t.Run(protocol, func(t *testing.T) {
+			public := httptest.NewUnstartedServer(front)
+			public.EnableHTTP2 = protocol == "http2"
+			public.Config.ReadTimeout = readTimeout
+			public.StartTLS()
+			defer public.Close()
+			upload := func(complete bool) *httptest.ResponseRecorder {
+				t.Helper()
+				body, stream := io.Pipe()
+				defer body.Close()
+				form := multipart.NewWriter(stream)
+				request, err := http.NewRequest(http.MethodPost, public.URL+"/docs?files", body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				request.Host = "localhost"
+				request.Header.Set("Content-Type", form.FormDataContentType())
+				request.Header.Set("Origin", "https://localhost")
+				request.Header.Set("Accept", "application/json")
+				request.AddCookie(cookie)
+				writeDone := make(chan error, 1)
+				go func() {
+					var writeErr error
+					defer func() { _ = stream.CloseWithError(writeErr); writeDone <- writeErr }()
+					if writeErr = form.WriteField("action", "upload"); writeErr != nil {
+						return
+					}
+					part, partErr := form.CreateFormFile("upload_files", protocol+".txt")
+					if partErr != nil {
+						writeErr = partErr
+						return
+					}
+					for chunk := 0; chunk < 9; chunk++ {
+						if _, writeErr = io.WriteString(part, protocol+" upload fixture"); writeErr != nil {
+							return
+						}
+						time.Sleep(65 * time.Millisecond)
+					}
+					if complete {
+						writeErr = form.Close()
+					}
+				}()
+				client := public.Client()
+				client.Timeout = 6 * time.Second
+				response, err := client.Do(request)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer response.Body.Close()
+				if public.EnableHTTP2 != (response.ProtoMajor == 2) || response.Header.Get("X-SiteBrush-Upload-ID") == "" {
+					t.Fatalf("unexpected transport %s, headers=%v", response.Proto, response.Header)
+				}
+				recorded := httptest.NewRecorder()
+				recorded.WriteHeader(response.StatusCode)
+				if _, err := io.Copy(recorded, response.Body); err != nil {
+					t.Fatal(err)
+				}
+				if err := <-writeDone; err != nil {
+					t.Fatal(err)
+				}
+				return recorded
+			}
+			failed := upload(false)
+			if failed.Code != http.StatusBadRequest {
+				t.Fatalf("truncated upload = %d %q", failed.Code, failed.Body.String())
+			}
+			success := upload(true)
+			expected := sha256.Sum256([]byte(strings.Repeat(protocol+" upload fixture", 9)))
+			if success.Code != http.StatusOK || !strings.Contains(success.Body.String(), "/p/"+hex.EncodeToString(expected[:])+".txt") {
+				t.Fatalf("retry = %d %q", success.Code, success.Body.String())
+			}
+		})
 	}
 }
 
@@ -29963,7 +30364,7 @@ func TestMCPPublicTransportSecurityAndCredentialRedaction(t *testing.T) {
 		}
 	}
 	for _, address := range []string{"file:///etc/passwd", "http://files.example/image", "https://localhost/image", "https://127.0.0.1/image", "https://[::1]/image", "https://169.254.169.254/metadata", "https://user:secret@files.example/image", "https://files.example/image#private"} {
-		if _, err := downloadAIMCPFile(context.Background(), address, 1024); err == nil {
+		if _, err := application.stageMCPAttachment(context.Background(), "localhost", "test.png", address); err == nil {
 			t.Fatalf("unsafe attachment URL accepted: %s", address)
 		}
 	}
@@ -30341,6 +30742,7 @@ func TestMCPApprovalBrowserRedirect(t *testing.T) {
 }
 
 func TestMCPRemoteOAuthAndExistingSiteOperations(t *testing.T) {
+	assetHTML, resources := externalPageResourcesFixture(t)
 	application := newPartitionedTestApplication(t)
 	application.analyticsStorage = siteAnalyticsRepository{application: application}
 	fixtureContext := contextWithSiteDatabaseCreation(contextWithDomain(context.Background(), "localhost"))
@@ -30488,7 +30890,8 @@ func TestMCPRemoteOAuthAndExistingSiteOperations(t *testing.T) {
 		t.Fatal("access bootstrap missing site identity")
 	}
 	call("list_pages", map[string]any{})
-	call("create_page", map[string]any{"path": "/mcp-test", "title": "MCP test", "html": "<html><body>Original version</body></html>"})
+	call("create_page", map[string]any{"path": "/mcp-test", "title": "MCP test", "html": strings.Replace(assetHTML, "<body>", "<body>Original version", 1)})
+	assertLocalizedPageResources(t, application, "/mcp-test", resources, false)
 	var publishedCount int
 	if err := application.db.QueryRowContext(fixtureContext, `SELECT COUNT(1) FROM published_pages WHERE domain=? AND path=?`, "localhost", "/mcp-test").Scan(&publishedCount); err != nil || publishedCount != 0 {
 		t.Fatal("create_page published without publish operation", err)
@@ -30500,7 +30903,7 @@ func TestMCPRemoteOAuthAndExistingSiteOperations(t *testing.T) {
 	imageBytes, _ := base64.StdEncoding.DecodeString("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l9sAAAAASUVORK5CYII=")
 	uploaded := call("upload_file", map[string]any{"path": "/mcp-test", "file_name": "photo.png", "file_content": base64.StdEncoding.EncodeToString(imageBytes)})["result"].(map[string]any)["payload"].(map[string]any)
 	fileURL := uploaded["url"].(string)
-	updatedHTML := `<html><body>Improved version<img src="` + fileURL + `"></body></html>`
+	updatedHTML := strings.Replace(assetHTML, "<body>", `<body>Improved version<img src="`+fileURL+`">`, 1)
 	call("update_page", map[string]any{"path": "/mcp-test", "title": "MCP test", "html": updatedHTML, "expected_version": first["version"]})
 	beforeStatus, beforeHeaders, publicBeforePublish := send("GET", origin+"/mcp-test/", "", "", false)
 	if !strings.Contains(string(publicBeforePublish), "Original version") || strings.Contains(string(publicBeforePublish), "Improved version") {
@@ -31157,6 +31560,13 @@ func TestHostingSnapshotsSkipOrphanedSiteDatabase(t *testing.T) {
 	if err := os.WriteFile(orphanPath, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	brokenOrphan := filepath.Join(filepath.Dir(orphanPath), stableSiteID("www.google.com"))
+	if err := os.MkdirAll(brokenOrphan, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(brokenOrphan, "content.db"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	rows, err := application.listSiteQuotaRows(context.Background())
 	if err != nil || len(rows) != 1 || rows[0].Domain != domain {
 		t.Fatalf("active site rows=%+v error=%v", rows, err)
@@ -31177,6 +31587,30 @@ func TestHostingSnapshotsSkipOrphanedSiteDatabase(t *testing.T) {
 	}
 	if _, err := application.listSiteQuotaRows(context.Background()); !errors.Is(err, errSiteDatabaseMissing) {
 		t.Fatalf("registered site with a missing database was hidden: %v", err)
+	}
+}
+
+func TestSecurityAnalyticsResolvesDNSVerifiedSystemWWW(t *testing.T) {
+	application := newPartitionedTestApplication(t)
+	const owner = "sitebrush.ru"
+	const alias = "www.sitebrush.ru"
+	if err := application.createManagedSite(context.Background(), owner, "owner@example.org", "test", 8<<20); err != nil {
+		t.Fatal(err)
+	}
+	if err := application.createManagedSite(context.Background(), "www.independent.example", "other@example.org", "test", 8<<20); err != nil {
+		t.Fatal(err)
+	}
+	setupBillingOwnerForTest(t, application, owner, "owner@example.org", false).Close()
+	ctx := contextWithDomain(context.Background(), owner)
+	application.upsertDomainAutomaticSSLSetting(ctx, DomainAutomaticSSLSetting{Domain: alias, Enabled: true, LastCheckedAt: time.Now().UTC().Format(time.RFC3339)})
+	resolutions := make(map[string]analyticsDomainResolution)
+	for input, expected := range map[string]string{alias: owner, "www.unknown.example": "", "www.independent.example": "www.independent.example"} {
+		if resolved := application.resolveAnalyticsDomain(input, resolutions); resolved != expected {
+			t.Fatalf("resolve %q = %q, want %q", input, resolved, expected)
+		}
+	}
+	if _, err := os.Stat(siteDatabaseFile(siteDatabaseRootPath(application.serverControlDBPath()), alias)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("analytics alias acquired a site database: %v", err)
 	}
 }
 
@@ -32590,6 +33024,23 @@ func TestHostingSnapshotReportLogAggregatesRetriesAndRecovery(t *testing.T) {
 	}
 	if message := reportLog.record(now.Add(7*time.Minute), nil); message != "" {
 		t.Fatal("restored synchronization was reported twice", message)
+	}
+}
+
+func TestHostingSnapshotMailFailureHasSeparateDiagnostics(t *testing.T) {
+	application, _ := newTestApplication(t)
+	logs := make(chan mailmonitor.LogMessage, 1)
+	application.mailSummaryLogs = logs
+	application.syncHostingSnapshotMailMonitor(context.Background(), func(_ []byte) error {
+		return errors.New("journal transport unavailable")
+	})
+	select {
+	case message := <-logs:
+		if message.Key != "registry:mail-journal" || !strings.Contains(message.Text, "journal transport unavailable") {
+			t.Fatalf("unexpected journal diagnostic: %+v", message)
+		}
+	default:
+		t.Fatal("mail failure was not recorded separately")
 	}
 }
 

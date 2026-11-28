@@ -197,6 +197,10 @@ func (front *Front) Set(address string, paused bool) error {
 	return err
 }
 func (front *Front) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if uploadstream.IsFileUploadRequest(r) {
+		uploadstream.StartTrace(w, r)
+		uploadstream.Log(r, "received", 0)
+	}
 	front.handler.ServeHTTP(w, r)
 }
 
@@ -227,7 +231,7 @@ func (front *Front) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	if uploadstream.IsFileUploadRequest(r) {
+	if uploadstream.IsFileUploadRequest(r) || uploadstream.IsMCPPost(r) {
 		if err := uploadstream.BoundIdle(w, r); err == nil {
 			defer uploadstream.ClearReadDeadline(w)
 		}
@@ -285,6 +289,9 @@ func newProxy(front *Front) *httputil.ReverseProxy {
 		}
 		request.Out.Header.Set(SchemeHeader, scheme)
 	}, ModifyResponse: func(response *http.Response) error {
+		if response.Request != nil && uploadstream.IsFileUploadRequest(response.Request) {
+			uploadstream.Log(response.Request, "proxied_response", response.StatusCode)
+		}
 		response.Header.Del("Server")
 		if response.Request != nil {
 			if software, _ := response.Request.Context().Value(proxyServerHeaderKey{}).(string); software == "SiteBrush" {
@@ -293,6 +300,9 @@ func newProxy(front *Front) *httputil.ReverseProxy {
 		}
 		return nil
 	}, ErrorHandler: func(writer http.ResponseWriter, request *http.Request, proxyError error) {
+		if uploadstream.IsFileUploadRequest(request) {
+			uploadstream.Log(request, "proxy_error", http.StatusServiceUnavailable)
+		}
 		if !front.public(writer, request, true) {
 			http.Error(writer, "temporarily unavailable", http.StatusServiceUnavailable)
 		}

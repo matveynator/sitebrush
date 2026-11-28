@@ -29,6 +29,7 @@ const (
 // the relevant Rewrite* method or adding a narrow helper next to the rule it
 // supports.
 type Parser struct {
+	SavedPageAssets                      bool
 	NormalizeURL                         func(rawRef string, baseURL *url.URL, referenceContext ReferenceContext) (string, bool)
 	RewriteResourceReference             func(rawRef string, baseURL *url.URL, depth int, referenceContext ReferenceContext) string
 	RewriteDocumentResourceReference     func(rawRef string, baseURL *url.URL, depth int) string
@@ -39,11 +40,11 @@ type Parser struct {
 }
 
 var (
-	htmlResourcePattern            = regexp.MustCompile(`(?is)<(a|area|link|script|img|source|video|audio|iframe|embed|object|form)\b[^>]*?\s(href|xlink:href|src|poster|data|action)\s*=\s*["']([^"']+)["'][^>]*>`)
+	htmlResourcePattern            = regexp.MustCompile(`(?is)<(a|area|link|script|img|source|track|video|audio|image|use|iframe|embed|object|form)\b[^>]*?\s(href|xlink:href|src|poster|data|action)\s*=\s*["']([^"']+)["'][^>]*>`)
 	htmlTagPattern                 = regexp.MustCompile(`(?is)<[a-z][^>]*>`)
 	htmlLazyResourcePattern        = regexp.MustCompile(`(?is)\b(data-src|data-original|data-original-src|data-lazy-src|data-bg|data-background-image)\s*=\s*["']([^"']+)["']`)
 	htmlImageAltPattern            = regexp.MustCompile(`(?is)<img\b[^>]*\balt\s*=\s*["']([^"']+)["'][^>]*>`)
-	htmlSrcSetPattern              = regexp.MustCompile(`(?is)\b(srcset|data-srcset|data-lazy-srcset)\s*=\s*["']([^"']+)["']`)
+	htmlSrcSetPattern              = regexp.MustCompile(`(?is)\b(srcset|imagesrcset|data-srcset|data-lazy-srcset)\s*=\s*["']([^"']+)["']`)
 	htmlInlineScriptPattern        = regexp.MustCompile(`(?is)<script\b([^>]*)>(.*?)</script\s*>`)
 	htmlScriptSrcPattern           = regexp.MustCompile(`(?is)(?:^|\s)src\s*=`)
 	cssURLPattern                  = regexp.MustCompile(`(?is)url\(\s*['"]?([^'")]+)['"]?\s*\)`)
@@ -104,6 +105,22 @@ func (parser Parser) RewriteTextReferences(source, baseRawURL string, depth int)
 		}
 		tagName := strings.ToLower(strings.TrimSpace(parts[1]))
 		attributeName := strings.ToLower(strings.TrimSpace(parts[2]))
+		if parser.SavedPageAssets && tagName == "video" {
+			return htmlAttributePattern.ReplaceAllStringFunc(match, func(attribute string) string {
+				fields := htmlAttributePattern.FindStringSubmatch(attribute)
+				if !strings.EqualFold(fields[1], "src") && !strings.EqualFold(fields[1], "poster") {
+					return attribute
+				}
+				reference := fields[2] + fields[3]
+				if reference == "" {
+					return attribute
+				}
+				return strings.Replace(attribute, reference, rewriteSingle(reference), 1)
+			})
+		}
+		if parser.SavedPageAssets && tagName == "link" && nonAssetLink(match) {
+			return preserveReference(match, parts[3])
+		}
 		if tagName == "link" && attributeName == "href" && isManifestLinkTag(match) {
 			manifestReference := parser.rewriteDataManifestReference(parts[3], baseURL)
 			if manifestReference != parts[3] {
@@ -131,6 +148,9 @@ func (parser Parser) RewriteTextReferences(source, baseRawURL string, depth int)
 			return preserveReference(match, parts[3])
 		}
 		if isEmbeddedDocumentAttribute(tagName, attributeName) {
+			if parser.SavedPageAssets && !blocked && HasAllowedResourceExtension(normalizedURL) && !IsWholeSitePageURLString(normalizedURL) {
+				return strings.Replace(match, parts[3], rewriteSingle(parts[3]), 1)
+			}
 			if !blocked && parser.ShouldBlankEmbeddedDocumentReference != nil && parser.ShouldBlankEmbeddedDocumentReference(tagName, normalizedURL) {
 				return strings.Replace(match, parts[3], "about:blank", 1)
 			}
@@ -160,6 +180,31 @@ func (parser Parser) RewriteTextReferences(source, baseRawURL string, depth int)
 		rewritten = strings.ReplaceAll(rewritten, placeholder, originalReference)
 	}
 	return rewritten
+}
+
+func nonAssetLink(tag string) bool {
+	for _, attribute := range htmlAttributePattern.FindAllStringSubmatch(tag, -1) {
+		if !strings.EqualFold(attribute[1], "rel") {
+			continue
+		}
+		relations := strings.Fields(strings.ToLower(attribute[2] + attribute[3]))
+		for _, relation := range relations {
+			if relation == "stylesheet" {
+				return false
+			}
+		}
+		for _, relation := range relations {
+			switch relation {
+			case "canonical", "alternate", "dns-prefetch", "preconnect", "preload", "prefetch":
+				// Preloads that explicitly identify a file are still resources.
+				if relation == "preload" || relation == "prefetch" {
+					return strings.Contains(strings.ToLower(tag), `as="document"`) || strings.Contains(strings.ToLower(tag), `as='document'`)
+				}
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func isLiveSiteBrushAssetReference(rawReference string) bool {

@@ -618,6 +618,10 @@ func TestRuntimePreservesActualPortAndWorkingDirectory(t *testing.T) {
 func TestStoppedInstallationRemainsStoppedAfterUpgrade(t *testing.T) {
 	root := newFixtureInstallation(t)
 	startFixtureSupervisor(t, root, "stopped")
+	response, err := WaitMaintenance(root)
+	if err != nil || response.State.Busy || response.State.Current.Version != "1" {
+		t.Fatalf("offline supervisor readiness: %+v, %v", response.State, err)
+	}
 	checked := checkedFixture(t, root)
 	fixtureExchange(t, root, "upgrade", checked.ManifestHash)
 	state := awaitFixture(t, root)
