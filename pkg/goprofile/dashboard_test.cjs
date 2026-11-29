@@ -2,6 +2,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
+const {webcrypto} = require('node:crypto');
 const source = fs.readFileSync(path.join(__dirname, '../../web/static/server_profiler.js'), 'utf8');
 
 function fixture(options = {}) {
@@ -30,6 +31,10 @@ function fixture(options = {}) {
     if (!nodes.has(selector)) nodes.set(selector, new Element('div'));
     return nodes.get(selector);
   }
+  const durationInput = element('[data-profiler-duration]');
+  durationInput.valueAsNumber = 30;
+  durationInput.reportValidity = () => Number.isInteger(durationInput.valueAsNumber) &&
+    durationInput.valueAsNumber >= 1 && durationInput.valueAsNumber <= 600;
   const tabs = ['functions', 'graph', 'code', 'memory', 'stages', 'network', 'goroutines'].map(view => {
     const button = new Element('button');
     button.dataset.view = view;
@@ -62,7 +67,7 @@ function fixture(options = {}) {
         groups: [{kind: 'application', self: 20}, {kind: 'runtime', self: 80}],
         runtime:{samples:[{elapsedMS:0,counts:{'/sched/goroutines:goroutines':42,'/sched/goroutines/runnable:goroutines':3}}],scheduler:{p95MS:0.25}}
       };
-      const response = {protocol:1, role: command.role, runID: command.runID || 'fixture-run', busy: false, reports: [report]};
+      const response = {protocol:1, role: command.role, runID: command.runID || 'fixture-run', durationSeconds: command.durationSeconds || 30, busy: false, reports: [report]};
       if (command.action === 'capabilities') response.targets = options.targets || ['application', 'public'];
       if (command.action === 'export') response.text = 'Report for ' + command.role;
       if (options.publicUnavailable && command.role === 'public') {response.error = 'Public contact unavailable'; response.reports = [];}
@@ -97,7 +102,7 @@ function fixture(options = {}) {
     window, WebSocket: Socket, location: {protocol: 'https:', host: 'owner.example'},
     document: {querySelector: () => root, createElement: tag => new Element(tag)},
     navigator: {clipboard: {writeText: async text => {if(options.copyDenied)throw new Error('Denied');copied.push(text);}}},
-    console
+    crypto: webcrypto, console
   });
   async function settle() {
     for (let iteration = 0; iteration < 10; iteration++) {
@@ -131,9 +136,12 @@ function fixture(options = {}) {
     const restored = panel.sockets.filter(socket => !previous.includes(socket));
     assert.ok(restored.length >= 2, 'Restoration reconnects both roles');
     assert.ok(restored.flatMap(socket => socket.commands).some(command => command.action === 'report'), 'Restoration refreshes its new viewing session');
-    panel.nodes.get('[data-profiler-start]').onclick();
+    await panel.nodes.get('[data-profiler-start]').onclick();
     await panel.settle();
-    assert.equal(restored.flatMap(socket => socket.commands).filter(command => command.action === 'start').length, 2, 'Recording remains usable after restoration');
+    const starts = restored.flatMap(socket => socket.commands).filter(command => command.action === 'start');
+    assert.equal(starts.length, 2, 'Recording remains usable after restoration');
+    assert.ok(starts.every(command => command.durationSeconds === 30));
+    assert.equal(starts[0].runID, starts[1].runID, 'Both processes share the default recording ID');
     panel.nodes.get('[data-profiler-close]').onclick();
     await new Promise(resolve => setImmediate(resolve));
     assert.ok(restored.every(socket => socket.readyState === 3), 'Closing the dialog terminates viewing contacts for server cleanup');
@@ -144,6 +152,24 @@ function fixture(options = {}) {
     await panel.settle();
     assert.equal(panel.sockets.length, contacts, 'Repeated pageshow does not create another poller');
   }
+  const longRecording = fixture();
+  await longRecording.settle();
+  const durationInput = longRecording.nodes.get('[data-profiler-duration]');
+  const start = longRecording.nodes.get('[data-profiler-start]').onclick;
+  function startCommands() {
+    return longRecording.sockets.flatMap(socket => socket.commands).filter(command => command.action === 'start');
+  }
+  durationInput.valueAsNumber = 601;
+  durationInput.oninput();
+  await start();
+  assert.equal(startCommands().length, 0, 'An out-of-range duration does not start a recording');
+  durationInput.valueAsNumber = 600;
+  durationInput.oninput();
+  await start();
+  assert.deepEqual(startCommands().map(command => command.durationSeconds), [600, 600]);
+  assert.equal(startCommands()[0].runID, startCommands()[1].runID);
+  longRecording.nodes.get('[data-profiler-close]').onclick();
+
   const tablePanel = fixture();
   await tablePanel.settle();
   assert.ok(tablePanel.findButton('Собственное CPU'), 'Full statistics load without expanding another panel');
@@ -224,6 +250,6 @@ function fixture(options = {}) {
   const partial = fixture({publicUnavailable:true});
   await partial.settle();
   await partial.nodes.get('[data-profiler-copy]').onclick();
-  assert.ok(partial.copied[0].includes('Данные отсутствуют: Public contact unavailable'),'Expected unreachable process remains an explicit partial report');
+  assert.ok(partial.copied[0].includes('Частичный отчёт') && partial.copied[0].includes('Ошибка: Public contact unavailable'), 'Expected unreachable process remains an explicit partial report');
   console.log('Profiler dashboard lifecycle, overview, export and function navigation scenarios passed');
 })().catch(error => {console.error(error); process.exitCode = 1;});

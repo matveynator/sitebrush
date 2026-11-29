@@ -3,6 +3,7 @@ package diagnosticlog
 import (
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestSafeLogValueRemovesLogEntryDelimiters(t *testing.T) {
@@ -24,5 +25,13 @@ func TestSQLSummaryCompactsAndBoundsQueries(t *testing.T) {
 	}
 	if got := SafeLogValue("\x00\x01\n\r"); got != "-" {
 		t.Fatalf("control-only log value=%q", got)
+	}
+}
+
+func TestBoundedLineFitsServiceJournalPipe(t *testing.T) {
+	message := "first\r\nsecond " + strings.Repeat("ошибка", 100)
+	line := BoundedLine(message)
+	if len(line) > 480 || !utf8.ValidString(line) || !strings.HasPrefix(line, "first | second ") || !strings.HasSuffix(line, "…") || strings.ContainsAny(line, "\r\n") {
+		t.Fatalf("invalid journal record of %d bytes", len(line))
 	}
 }

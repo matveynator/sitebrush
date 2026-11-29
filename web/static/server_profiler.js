@@ -2,12 +2,13 @@
  'use strict';
  const root = document.querySelector('[data-profiler]');
  if (!root) return;
+ const defaultDurationSeconds=30;
  const model = {
-  role:'application', roleSelected:false, targets:[], selectedRun:'', overviewParts:{}, overviewKey:'', exportText:'', exportKey:'', exportRevision:0, copyStatus:'', copyFallback:false, view:'functions', page:0, search:'', selected:'', focus:0,
+  role:'application', roleSelected:false, targets:[], selectedRun:'', overviewParts:{}, overviewKey:'', exportText:'', exportKey:'', exportRevision:0, exportPartial:false, copyStatus:'', copyFallback:false, view:'functions', page:0, search:'', selected:'', focus:0,
   sort:'total', ascending:false, kind:'', minimum:0, unit:'percent',
   expanded:0, detail:null, detailPending:false, detailError:'',
   detailsRevision:0, reportRevision:0, states:{}, report:null, more:false,
-  error:'', pendingRoles:{}, stopped:true, refreshing:false,
+  error:'', durationSeconds:defaultDurationSeconds, recordings:new Map(), pendingRoles:{}, stopped:true, refreshing:false,
   pollTimer:null, searchTimer:null, generation:0, cancelPendingRoles:{}
  };
  const sockets = {};
@@ -54,7 +55,7 @@
   const deadline=window.setTimeout(function closeUnanswered() {
    if(socket)socket.close();
    fail('Истекло время ожидания профилировщика');
-  },role==='public'?30000:10000);
+  },role==='public'?40000:10000);
   model.cancelPendingRoles[role]=function abandonJob(){fail('Связь со страницей приостановлена');};
   function send() {
    if(settled||generation!==model.generation)return;
@@ -69,7 +70,7 @@
     model.pendingRoles[role]=false;
     try {
      const response=JSON.parse(event.data);
-     model.states[job.role]=response;
+     if(job.command.action==='status'||job.command.action==='start')model.states[job.role]=response;
      job.resolve(response);
     } catch(error) {
      job.reject(error);
@@ -121,17 +122,50 @@
   if(model.targets.length===1)return 'Сайт и приложение в одном процессе';
   return 'Приложение: вход, редактор и база';
  }
+ function recordingPending(runID) {
+  const recording=model.recordings.get(runID);
+  return Boolean(recording&&model.targets.some(function pending(role){return recording[role].pending;}));
+ }
+ function trackRecording(role,state) {
+  for(const [runID,recording] of model.recordings) {
+   const part=recording[role];
+   if(!part.pending||!part.deadline)continue;
+   if(state.error) {
+    if(Date.now()>=part.deadline) {
+     part.pending=false;
+     part.error=state.error;
+    }
+   } else if(!state.busy||state.runID!==runID) {
+    part.pending=false;
+    if(!(state.reports||[]).some(function matches(report){return report.runID===runID;}))part.error='Запись прервана или больше недоступна';
+   }
+  }
+ }
+ function recordingError(role) {
+  const report=measurementPart(role);
+  if(report)return report.error||'';
+  const recording=model.recordings.get(model.selectedRun);
+  return (recording&&recording[role].error)||(model.states[role]||{}).error||'Запись недоступна';
+ }
  function measurementKey() {
-  return model.selectedRun+model.targets.map(function part(role) {
-   const record=measurementPart(role);
-   return role+':'+(record?record.id:'missing')+':'+((model.states[role]||{}).error||'');
-  }).join('|');
+  return JSON.stringify([model.selectedRun,...model.targets.map(function part(role) {
+   const report=measurementPart(role);
+   return [role,report&&report.id,recordingError(role)];
+  })]);
  }
  function updateMeasurements() {
   if(model.stopped)return;
   const records=availableMeasurements();
-  const capturing=model.targets.some(function active(role){const state=model.states[role]||{};return state.busy&&state.runID===model.selectedRun;});
+  const capturing=recordingPending(model.selectedRun);
+  for(const runID of model.recordings.keys()) {
+   if(runID!==model.selectedRun&&!recordingPending(runID)&&!records.some(function retained(record){return record.id===runID;}))model.recordings.delete(runID);
+  }
   if(!records.some(function selected(record){return record.id===model.selectedRun;})&&!capturing) {
+   const recording=model.recordings.get(model.selectedRun);
+   if(recording) {
+    const errors=model.targets.map(function reason(role){return recording[role].error?processLabel(role)+': '+recording[role].error:'';}).filter(Boolean);
+    if(errors.length)model.error=errors.join(' · ');
+   }
    model.selectedRun=records.length?records[0].id:'';
    resetDetails();
   }
@@ -159,10 +193,18 @@
      state.reports=[];
      state.incompatible=true;
     }
+    trackRecording(role,state);
     updateMeasurements();
    }).catch(function unavailable(error) {
     if(model.stopped||generation!==model.generation)return;
     model.states[role]={role:role,error:error.message,reports:[]};
+    for(const recording of model.recordings.values()) {
+     const part=recording[role];
+     if(part.pending&&part.deadline) {
+      part.pending=false;
+      part.error=error.message;
+     }
+    }
     updateMeasurements();
    });
   })).catch(function failedRefresh(error){if(generation===model.generation)reportError(error);}).finally(function nextRefresh() {
@@ -222,7 +264,10 @@
   return summary;
  }
  function prepareExport() {
-  if(!model.selectedRun||model.stopped)return;
+  if(!model.selectedRun||model.stopped||recordingPending(model.selectedRun))return;
+  if(model.targets.some(function awaitingOverview(role) {
+   return measurementPart(role)&&!model.overviewParts[role];
+  }))return;
   const key=measurementKey();
   if(model.exportKey===key)return;
   model.exportKey=key;
@@ -239,13 +284,24 @@
    'Результаты ab и nginx не измеряются этим отчётом; для сравнения приложите их отдельно.',
    'Это выборочные измерения CPU и памяти; наблюдения не доказывают причин задержек.'
   ];
-  Promise.all(model.targets.map(function exportProcess(role) {
-   const record=measurementPart(role);
-   if(!record)return Promise.resolve('## '+processLabel(role)+'\nДанные отсутствуют: '+((model.states[role]||{}).error||'результат не получен или ещё готовится')+'\n');
-   return request(role,{action:'export',id:record.id}).then(function exported(response){return response.text||'## '+processLabel(role)+'\nОшибка: '+(response.error||'нет текста')+'\n';}).catch(function unavailable(error){return '## '+processLabel(role)+'\nДанные отсутствуют: '+error.message+'\n';});
+  Promise.all(model.targets.map(async function exportProcess(role) {
+   const report=measurementPart(role);
+   let error=recordingError(role);
+   if(report&&!error) {
+    try {
+     const response=await request(role,{action:'export',id:report.id});
+     if(response.text)return {text:response.text};
+     error=response.error||'Текст отчёта недоступен';
+    } catch(problem) {
+     error=problem.message;
+    }
+   }
+   return {error:error,text:'## '+processLabel(role)+'\nОшибка: '+error+'\n'};
   })).then(function exported(parts) {
    if(model.stopped||generation!==model.generation||revision!==model.exportRevision||key!==measurementKey())return;
-   model.exportText=intro.join('\n')+'\n\n'+parts.join('\n\n');
+   model.exportPartial=parts.some(function failed(part){return Boolean(part.error);});
+   if(model.exportPartial)intro.splice(1,0,'Частичный отчёт. Причины указаны в разделах процессов.');
+   model.exportText=intro.join('\n')+'\n\n'+parts.map(function section(part){return part.text;}).join('\n\n');
    render();
   }).catch(function failedExport(error) {
    if(generation!==model.generation||revision!==model.exportRevision)return;
@@ -614,7 +670,7 @@
   const heading=document.createElement('strong');
   heading.textContent='Найдите, на что уходит время сервера';
   empty.appendChild(heading);
-  appendParagraph(empty,'Запустите запись на 30 секунд и создайте нагрузку внешним ab. Затем откройте самые затратные функции и их связи.');
+  appendParagraph(empty,'Запустите запись и создайте нагрузку внешним ab. Затем откройте самые затратные функции и их связи.');
   content.appendChild(empty);
  }
  function renderOverview(summary) {
@@ -696,18 +752,27 @@
    history.appendChild(choice);
   });
   const busy=model.targets.map(function state(role){return model.states[role]||{};}).filter(function capturing(state){return state.busy;});
-  const elapsed=busy.length?Math.min(30,Math.max(0,Math.floor((Date.now()-Date.parse(busy[0].started))/1000))):0;
-  element('[data-profiler-progress]').value=elapsed;
+  const pending=recordingPending(model.selectedRun);
+  const remaining=busy.reduce(function longest(maximum,state) {
+   const duration=state.durationSeconds||defaultDurationSeconds;
+   const elapsed=Math.max(0,Math.floor((Date.now()-Date.parse(state.started))/1000));
+   return Math.max(maximum,duration-elapsed);
+  },0);
+  const duration=busy.reduce(function longest(maximum,state){return Math.max(maximum,state.durationSeconds||defaultDurationSeconds);},0)||model.durationSeconds||defaultDurationSeconds;
+  element('[data-profiler-progress]').max=duration;
+  element('[data-profiler-progress]').value=duration-remaining;
   element('[data-profiler-progress]').hidden=!busy.length;
-  element('[data-profiler-status]').textContent=busy.length?'Записываем работу сервера… осталось '+(30-elapsed)+' с.':'Готов к записи';
+  element('[data-profiler-status]').textContent=remaining?'Записываем работу сервера… осталось '+remaining+' с.':(busy.length||pending?'Ждём результаты записи…':'Готов к записи');
   const processErrors=model.targets.map(function failed(role){const state=model.states[role]||{};return state.error?processLabel(role)+': '+state.error:'';}).filter(Boolean);
   const error=model.error||processErrors.join('; ');
   element('[data-profiler-error]').textContent=error;
   element('[data-profiler-error]').hidden=!error;
-  element('[data-profiler-start]').disabled=model.stopped||!model.targets.length||Boolean(busy.length);
+  element('[data-profiler-duration]').disabled=pending||Boolean(busy.length);
+  element('[data-profiler-start]').disabled=model.stopped||!model.targets.length||pending||Boolean(busy.length)||!model.targets.every(function known(role){return Boolean(model.states[role]);});
   element('[data-profiler-cancel]').disabled=!busy.length;
   element('[data-profiler-delete]').disabled=!model.selectedRun||Boolean(busy.length);
-  element('[data-profiler-copy]').disabled=!model.exportText||Boolean(busy.length);
+  element('[data-profiler-copy]').disabled=!model.exportText||pending;
+  element('[data-profiler-copy]').textContent=model.exportText&&model.exportPartial?'Скопировать частичный отчёт':'Скопировать отчёт для ИИ';
   element('[data-profiler-copy-status]').textContent=model.copyStatus||(!busy.length&&model.selectedRun&&!model.exportText?'Готовим текстовый отчёт…':'');
   element('[data-profiler-copy-fallback]').hidden=!model.copyFallback;
   element('[data-profiler-copy-text]').value=model.exportText;
@@ -752,21 +817,49 @@
   element('[data-profiler-back]').disabled=model.page===0;
   element('[data-profiler-next]').disabled=!model.more;
  }
- element('[data-profiler-start]').onclick=function start() {
+ const durationInput=element('[data-profiler-duration]');
+ durationInput.oninput=function durationChanged() {
+  model.durationSeconds=durationInput.valueAsNumber;
+ };
+ element('[data-profiler-start]').onclick=async function start() {
+  if(!durationInput.reportValidity())return;
+  const durationSeconds=model.durationSeconds;
+  const publicState=model.states.public;
+  if(publicState&&!publicState.error&&!publicState.durationSeconds&&durationSeconds!==defaultDurationSeconds) {
+   reportError(new Error('Для выбора длительности записи публичного процесса нужен полный перезапуск службы после обновления.'));
+   return;
+  }
+  const runID=Array.from(crypto.getRandomValues(new Uint8Array(16)),function byte(number){return number.toString(16).padStart(2,'0');}).join('');
+  const generation=model.generation;
+  const recording=Object.fromEntries(model.targets.map(function process(role){return [role,{pending:true,deadline:0,error:''}];}));
+  model.recordings.set(runID,recording);
   model.error='';
   model.copyStatus='';
   model.exportText='';
-  request('application',{action:'start'}).then(function applicationStarted(state) {
-   if(state.error)throw new Error(state.error);
-   model.selectedRun=state.runID;
-   if(model.targets.includes('public')) {
-    if((model.states.public||{}).incompatible)return {error:'Для записи отдачи файлов нужен полный перезапуск службы после обновления.'};
-    return request('public',{action:'start',runID:state.runID});
+  model.exportRevision++;
+  model.selectedRun=runID;
+  render();
+  await Promise.all(model.targets.map(async function startProcess(role) {
+   const part=recording[role];
+   try {
+    if((model.states[role]||{}).incompatible)throw new Error('Нужен полный перезапуск службы после обновления.');
+    const state=await request(role,{action:'start',runID:runID,durationSeconds:durationSeconds});
+    if(state.error)throw new Error(state.error);
+    if(state.runID!==runID||(state.durationSeconds||defaultDurationSeconds)!==durationSeconds) {
+     await request(role,{action:'cancel'});
+     throw new Error('Процесс не подтвердил запрошенный замер.');
+    }
+    part.deadline=Date.now()+durationSeconds*1000+40000;
+    trackRecording(role,state);
+   } catch(error) {
+    part.pending=false;
+    part.error=error.message;
    }
-  }).then(function started(state) {
-   if(state&&state.error)model.error='Запись части сервера недоступна: '+state.error;
-   return refresh();
-  }).catch(reportError);
+  }));
+  if(model.stopped||generation!==model.generation)return;
+  model.error=model.targets.map(function failure(role){return recording[role].error?processLabel(role)+': '+recording[role].error:'';}).filter(Boolean).join(' · ');
+  updateMeasurements();
+  refresh();
  };
  element('[data-profiler-cancel]').onclick=function cancel() {
   Promise.all(model.targets.map(function stop(role){return request(role,{action:'cancel'});})).then(refresh).catch(reportError);
@@ -854,6 +947,7 @@
   resetDetails();
   model.overviewParts={};model.overviewKey='';model.exportText='';model.exportKey='';model.exportRevision++;model.copyFallback=false;model.report=null;
   model.selectedRun='';model.selected='';model.states={};
+  model.recordings.clear();
   element('[data-profiler-copy-text]').value='';
   element('[data-profiler-overview]').replaceChildren();
   element('[data-profiler-content]').replaceChildren();

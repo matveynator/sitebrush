@@ -18,23 +18,27 @@ import (
 	"github.com/matveynator/sitebrush/v2/pkg/requesttiming"
 )
 
+const DefaultDurationSeconds = 30
+const MaximumDurationSeconds = 600
+
 const retention = 10 * time.Minute
 const storageLimit = 32 << 20
 const profileLimit = 8 << 20
 
 type Command struct {
-	RunID     string  `json:"runID,omitempty"`
-	Function  int     `json:"function,omitempty"`
-	Sort      string  `json:"sort,omitempty"`
-	Ascending bool    `json:"ascending,omitempty"`
-	Kind      string  `json:"kind,omitempty"`
-	Minimum   float64 `json:"minimum,omitempty"`
-	Viewer    string  `json:"viewer,omitempty"`
-	Action    string  `json:"action"`
-	ID        string  `json:"id,omitempty"`
-	Page      int     `json:"page,omitempty"`
-	View      string  `json:"view,omitempty"`
-	Search    string  `json:"search,omitempty"`
+	DurationSeconds int     `json:"durationSeconds,omitempty"`
+	RunID           string  `json:"runID,omitempty"`
+	Function        int     `json:"function,omitempty"`
+	Sort            string  `json:"sort,omitempty"`
+	Ascending       bool    `json:"ascending,omitempty"`
+	Kind            string  `json:"kind,omitempty"`
+	Minimum         float64 `json:"minimum,omitempty"`
+	Viewer          string  `json:"viewer,omitempty"`
+	Action          string  `json:"action"`
+	ID              string  `json:"id,omitempty"`
+	Page            int     `json:"page,omitempty"`
+	View            string  `json:"view,omitempty"`
+	Search          string  `json:"search,omitempty"`
 }
 type Function struct {
 	ID      int    `json:"id"`
@@ -61,6 +65,7 @@ type Stage struct {
 	P99MS  float64 `json:"p99MS"`
 }
 type Report struct {
+	DurationSeconds  int                       `json:"durationSeconds,omitempty"`
 	Runtime          *RuntimeReport            `json:"runtime,omitempty"`
 	RunID            string                    `json:"runID"`
 	System           string                    `json:"system"`
@@ -97,18 +102,19 @@ type Report struct {
 	Error            string                    `json:"error,omitempty"`
 }
 type State struct {
-	Protocol int       `json:"protocol"`
-	RunID    string    `json:"runID,omitempty"`
-	Targets  []string  `json:"targets,omitempty"`
-	Text     string    `json:"text,omitempty"`
-	Role     string    `json:"role"`
-	Busy     bool      `json:"busy"`
-	Started  time.Time `json:"started"`
-	Reports  []Report  `json:"reports"`
-	Report   *Report   `json:"report,omitempty"`
-	More     bool      `json:"more"`
-	Error    string    `json:"error,omitempty"`
-	Evicted  bool      `json:"evicted"`
+	DurationSeconds int       `json:"durationSeconds,omitempty"`
+	Protocol        int       `json:"protocol"`
+	RunID           string    `json:"runID,omitempty"`
+	Targets         []string  `json:"targets,omitempty"`
+	Text            string    `json:"text,omitempty"`
+	Role            string    `json:"role"`
+	Busy            bool      `json:"busy"`
+	Started         time.Time `json:"started"`
+	Reports         []Report  `json:"reports"`
+	Report          *Report   `json:"report,omitempty"`
+	More            bool      `json:"more"`
+	Error           string    `json:"error,omitempty"`
+	Evicted         bool      `json:"evicted"`
 }
 type task struct {
 	command   Command
@@ -222,6 +228,7 @@ func (session *Session) run(role, version string, stop <-chan struct{}) {
 	var capturingViewer string
 	var capturingRun string
 	var started time.Time
+	durationSeconds := DefaultDurationSeconds
 	var timings *requesttiming.Collector
 	evicted := false
 	timer := time.NewTicker(time.Second)
@@ -280,6 +287,14 @@ func (session *Session) run(role, version string, stop <-chan struct{}) {
 					state.Error = "Unknown profiler command"
 				}
 			case "start":
+				requestedSeconds := request.command.DurationSeconds
+				if requestedSeconds == 0 {
+					requestedSeconds = DefaultDurationSeconds
+				}
+				if requestedSeconds < 1 || requestedSeconds > MaximumDurationSeconds {
+					state.Error = "Recording duration must be between 1 and 600 seconds"
+					break
+				}
 				// A fallback contact may retry a command whose reply was lost.
 				// The viewer and run identify the same recording across transports.
 				if request.command.RunID != "" && capturingRun == request.command.RunID && capturingViewer == request.command.Viewer {
@@ -302,13 +317,14 @@ func (session *Session) run(role, version string, stop <-chan struct{}) {
 				records, removed = reserveArtifacts(records, 2*profileLimit)
 				evicted = evicted || removed
 				started = time.Now()
+				durationSeconds = requestedSeconds
 				capturingViewer = request.command.Viewer
 				capturingRun = request.command.RunID
 				if capturingRun == "" {
 					capturingRun = fmt.Sprintf("%d-%d", os.Getpid(), started.UnixNano())
 				}
 				cancel = make(chan struct{})
-				go collect(directory, role, version, capturingRun, started, timings, cancel, stop, completed)
+				go collect(directory, role, version, capturingRun, started, durationSeconds, timings, cancel, stop, completed)
 				state.Busy = true
 				state.Started = started
 			case "cancel":
@@ -354,7 +370,10 @@ func (session *Session) run(role, version string, stop <-chan struct{}) {
 			}
 			cleanupDirectory()
 			state.Busy = cancel != nil
-			state.RunID = capturingRun
+			if capturingViewer == request.command.Viewer {
+				state.RunID = capturingRun
+			}
+			state.DurationSeconds = durationSeconds
 			state.Evicted = evicted
 			for index := len(records) - 1; index >= 0; index-- {
 				if records[index].viewer == request.command.Viewer {
@@ -382,14 +401,19 @@ func (session *Session) run(role, version string, stop <-chan struct{}) {
 type limitedWriter struct {
 	target    io.Writer
 	remaining int64
+	err       error
 }
 
 func (writer *limitedWriter) Write(payload []byte) (int, error) {
 	if int64(len(payload)) > writer.remaining {
-		return 0, errors.New("profile size limit exceeded")
+		writer.err = errors.New("profile size limit exceeded")
+		return 0, writer.err
 	}
 	count, err := writer.target.Write(payload)
 	writer.remaining -= int64(count)
+	if err != nil {
+		writer.err = err
+	}
 	return count, err
 }
 func parseProfile(file *os.File) (*profile.Profile, error) {
@@ -410,8 +434,8 @@ func parseProfile(file *os.File) (*profile.Profile, error) {
 	}
 	return profile.ParseUncompressed(decoded)
 }
-func collect(directory, role, version, runID string, started time.Time, timings *requesttiming.Collector, cancel, stop <-chan struct{}, completed chan<- capture) {
-	report := Report{RunID: runID, System: runtime.GOOS, Architecture: runtime.GOARCH, GoVersion: runtime.Version(), User: processUser(), ID: fmt.Sprintf("%d-%d", os.Getpid(), started.UnixNano()), Role: role, PID: os.Getpid(), Version: version, Started: started}
+func collect(directory, role, version, runID string, started time.Time, durationSeconds int, timings *requesttiming.Collector, cancel, stop <-chan struct{}, completed chan<- capture) {
+	report := Report{RunID: runID, DurationSeconds: durationSeconds, System: runtime.GOOS, Architecture: runtime.GOARCH, GoVersion: runtime.Version(), User: processUser(), ID: fmt.Sprintf("%d-%d", os.Getpid(), started.UnixNano()), Role: role, PID: os.Getpid(), Version: version, Started: started}
 	record := artifact{}
 	defer func() {
 		report.Finished = time.Now()
@@ -470,19 +494,21 @@ func collect(directory, role, version, runID string, started time.Time, timings 
 	}
 	report.Started = time.Now()
 	report.Runtime.Samples = append(report.Runtime.Samples, sampler.sample(report.Started))
-	if err = pprof.StartCPUProfile(&limitedWriter{target: raw, remaining: profileLimit}); err != nil {
+	cpuOutput := &limitedWriter{target: raw, remaining: profileLimit}
+	if err = pprof.StartCPUProfile(cpuOutput); err != nil {
 		report.Error = err.Error()
 		return
 	}
-	timer := time.NewTimer(30 * time.Second)
-	sampling := time.NewTicker(time.Second)
+	duration := time.Duration(durationSeconds) * time.Second
+	timer := time.NewTimer(duration)
+	sampling := time.NewTicker(max(time.Second, duration/30))
 recording:
 	for {
 		select {
 		case <-timer.C:
 			break recording
 		case <-sampling.C:
-			if len(report.Runtime.Samples) < 31 {
+			if len(report.Runtime.Samples) < 30 {
 				report.Runtime.Samples = append(report.Runtime.Samples, sampler.sample(report.Started))
 			}
 		case <-cancel:
@@ -504,6 +530,9 @@ recording:
 		timingsReady = snapshotErr == nil
 	}
 	pprof.StopCPUProfile()
+	if report.Error == "" && cpuOutput.err != nil {
+		report.Error = cpuOutput.err.Error()
+	}
 	if info, statErr := raw.Stat(); statErr == nil {
 		record.size = info.Size()
 	}

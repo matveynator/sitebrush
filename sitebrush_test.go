@@ -39054,7 +39054,7 @@ func TestPublicPolicyOnlyMarksAcceptedHeartbeatsQuiet(t *testing.T) {
 		request := httptest.NewRequest(http.MethodPost, publicPolicyContactPath, bytes.NewReader(encoded))
 		request.RemoteAddr = "127.0.0.1:12345"
 		request.Header.Set(publicsite.InternalHeader, test.secret)
-		request = request.WithContext(context.WithValue(request.Context(), publicPolicyHeartbeatKey{}, &quiet))
+		request = request.WithContext(context.WithValue(request.Context(), quietPublicContactKey{}, &quiet))
 		response := httptest.NewRecorder()
 		if !handle(response, request) || response.Code != test.status || quiet != test.quiet {
 			t.Fatalf("%+v: status=%d quiet=%t", test, response.Code, quiet)
@@ -39095,5 +39095,85 @@ func TestAnnouncementWaitsForDiscoveredCentralKey(t *testing.T) {
 	case <-first:
 	default:
 		t.Fatal("discovery was bypassed")
+	}
+}
+
+func TestPublicProfilerReturnsToNetChanAfterCooldown(t *testing.T) {
+	fallbackCalls := make(chan struct{}, 3)
+	application, _, _ := newPublicProfilerFallbackFixture(t, func([]byte) ([]byte, error) {
+		fallbackCalls <- struct{}{}
+		return []byte(`{"role":"public"}`), nil
+	})
+	var transport publicProfilerTransport
+	command := goprofile.Command{Action: "status"}
+	state := application.publicProfilerCommand(command, nil, unavailablePublicProfilerContact, &transport)
+	if state.Error != "" || transport.retryAt.IsZero() {
+		t.Fatal(state, transport.retryAt)
+	}
+	contact := func(appupdate.Request, <-chan struct{}) (appupdate.Response, error) {
+		return appupdate.Response{Detail: `{"role":"public","durationSeconds":600}`}, nil
+	}
+	state = application.publicProfilerCommand(command, nil, contact, &transport)
+	if state.Error != "" || state.DurationSeconds != 0 || len(fallbackCalls) != 2 {
+		t.Fatal("cooldown did not prefer loopback", state, len(fallbackCalls))
+	}
+	transport.retryAt = time.Now().Add(-time.Second)
+	state = application.publicProfilerCommand(command, nil, contact, &transport)
+	if state.Error != "" || state.DurationSeconds != 600 || !transport.retryAt.IsZero() || len(fallbackCalls) != 2 {
+		t.Fatal("NetChan did not recover", state, transport.retryAt)
+	}
+}
+
+func TestProfilerExportWaitsForBothProcesses(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node is unavailable")
+	}
+	command := exec.Command("node", "-e", `
+const assert = require('node:assert/strict');
+const script = require('node:fs').readFileSync('web/static/server_profiler.js', 'utf8');
+const extract = (first, next) => {
+ const start = script.indexOf(' function ' + first + '(');
+ assert.notEqual(start, -1);
+ const end = script.indexOf(' function ' + next + '(', start);
+ assert.ok(end > start);
+ return script.slice(start, end);
+};
+const run = new Function('model', 'measurementPart', 'request', 'render',
+ extract('recordingPending', 'updateMeasurements') +
+ extract('prepareExport', 'tabularView') +
+ 'function processLabel(role){return role;} function overviewReport(){return {};} function duration(){return 0;} function formatBytes(){return 0;}' +
+ 'return {prepareExport,trackRecording};');
+async function check(failure) {
+ const reports = {application:{id:'app',runID:'run'}};
+ const model = {
+  selectedRun:'run', targets:['application','public'], generation:0, exportRevision:0,
+  recordings:new Map([['run',{application:{pending:false},public:{pending:true,deadline:1}}]]),
+  states:{}, overviewParts:{application:{}}
+ };
+ const exports = [];
+ const {prepareExport,trackRecording} = run(model, role => reports[role], (role, command) => {
+  exports.push(role);
+  return Promise.resolve({text:command.id});
+ }, () => {});
+ prepareExport();
+ assert.deepEqual(exports, []);
+ if (failure) {
+  trackRecording('public', {error:'contact failed'});
+ } else {
+  reports.public = {id:'edge',runID:'run'};
+  trackRecording('public', {busy:false,reports:[reports.public]});
+  prepareExport();
+  assert.deepEqual(exports, []);
+  model.overviewParts.public = {};
+ }
+ prepareExport();
+ await new Promise(resolve => setImmediate(resolve));
+ assert.equal(model.exportPartial, failure);
+ assert.deepEqual(exports, failure ? ['application'] : ['application','public']);
+ assert.ok(model.exportText.includes(failure ? 'contact failed' : 'edge'));
+}
+check(false).then(() => check(true)).catch(error => { console.error(error); process.exitCode=1; });`)
+	if output, err := command.CombinedOutput(); err != nil {
+		t.Fatalf("profiler browser export: %v\n%s", err, output)
 	}
 }

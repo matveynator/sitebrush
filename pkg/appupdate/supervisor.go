@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/matveynator/netchan/v2"
+	"github.com/matveynator/sitebrush/v2/pkg/diagnosticlog"
 )
 
 type Options struct {
@@ -39,7 +40,7 @@ type Options struct {
 	PublicThrottle     func([]byte) ([]byte, error)
 	PublicObservations func([]byte) ([]byte, error)
 	PublicPolicy       func([]byte) ([]byte, error)
-	PublicProfiler     func([]byte) ([]byte, error)
+	PublicProfiler     func([]byte, <-chan struct{}) ([]byte, error)
 	PublicCertificate  func(string) error
 	Environment        []string
 	shutdown           <-chan struct{}
@@ -157,13 +158,21 @@ func Run(options Options, stop <-chan struct{}) error {
 				case <-stop:
 					return
 				case job := <-profilerRequests:
-					encoded, err := options.PublicProfiler([]byte(job.Detail))
+					select {
+					case <-job.abandoned:
+						continue
+					case <-stop:
+						return
+					default:
+					}
+					encoded, err := options.PublicProfiler([]byte(job.Detail), job.abandoned)
 					result := Response{Detail: string(encoded)}
 					if err != nil {
 						result.Error = err.Error()
 					}
 					select {
 					case job.Reply <- result:
+					case <-job.abandoned:
 					case <-stop:
 						return
 					}
@@ -173,7 +182,7 @@ func Run(options Options, stop <-chan struct{}) error {
 	}
 	requests := make(chan Request, 16)
 	sessions := make(chan struct{}, 16)
-	go acceptContacts(listener, requests, sessions, stop)
+	go acceptContacts(listener, requests, sessions, stop, options.Output)
 	progress := make(chan transition)
 	finished := make(chan State, 1)
 	state.Busy = true
@@ -251,10 +260,6 @@ func Run(options Options, stop <-chan struct{}) error {
 		case <-idle.C:
 			if options.Stopped && !state.Busy && !checking && time.Since(lastContact) > time.Minute {
 				return nil
-			}
-		case err := <-listener.Errors:
-			if options.Output != nil {
-				fmt.Fprintf(options.Output, "update transport: %v\n", err)
 			}
 		case checked := <-checks:
 			checking = false
@@ -607,13 +612,49 @@ func settleOperation(store *os.Root, state State, progress chan<- transition, st
 	return state
 }
 
-func acceptContacts(listener *netchan.Listener[wireRequest], requests chan<- Request, sessions chan struct{}, stop <-chan struct{}) {
+func acceptContacts(listener *netchan.Listener[wireRequest], requests chan<- Request, sessions chan struct{}, stop <-chan struct{}, output io.Writer) {
+	listenerErrors := listener.Errors
+	diagnostics := make(chan string, 1)
+	defer close(diagnostics)
+	if output != nil {
+		go func() {
+			for line := range diagnostics {
+				fmt.Fprintln(output, line)
+			}
+		}()
+	}
+	var nextDiagnostic time.Time
+	var suppressed int
+	logContact := func(stage string, err error) {
+		if output == nil {
+			return
+		}
+		now := time.Now()
+		if now.Before(nextDiagnostic) {
+			suppressed++
+			return
+		}
+		line := diagnosticlog.BoundedLine(fmt.Sprintf("update transport stage=%s address=%q suppressed=%d error=%s", stage, listener.Address, suppressed, err))
+		select {
+		case diagnostics <- line:
+			suppressed = 0
+			nextDiagnostic = now.Add(30 * time.Second)
+		default:
+			suppressed++
+		}
+	}
 	for {
 		select {
 		case <-stop:
 			return
 		case <-listener.Done:
 			return
+		case err, open := <-listenerErrors:
+			if !open {
+				listenerErrors = nil
+			} else if err != nil {
+				logContact("accept", err)
+			}
 		case connection, open := <-listener.Channels:
 			if !open {
 				return
@@ -653,7 +694,7 @@ func acceptContacts(listener *netchan.Listener[wireRequest], requests chan<- Req
 							if message.Protocol != Protocol {
 								return
 							}
-							request := Request{Action: message.Action, ManifestHash: message.ManifestHash, Detail: message.Detail}
+							request := Request{Action: message.Action, ManifestHash: message.ManifestHash, Detail: message.Detail, abandoned: connection.Done}
 							if message.Child != nil {
 								if request.Action != "attach" || bridgeDone != nil {
 									return
@@ -696,6 +737,7 @@ func acceptContacts(listener *netchan.Listener[wireRequest], requests chan<- Req
 					}
 				}()
 			default:
+				logContact("admission", errors.New("supervisor contact limit reached"))
 				_ = connection.Abort()
 			}
 		}

@@ -236,6 +236,8 @@ type App struct {
 	publicCatalog         *publicsite.Catalog
 	requestTimings        *requesttiming.Collector
 	profiler              *goprofile.Session
+	publicProfiler        chan<- publicProfilerTask
+	publicProfilerDone    <-chan struct{}
 	publicPublication     chan publicPublicationTask
 	publicPublicationDone <-chan struct{}
 	publicBoundary        bool
@@ -4170,6 +4172,8 @@ type authIPFailure struct {
 type statusCapturingResponseWriter struct {
 	http.ResponseWriter
 	statusCode   int
+	webSocket    bool
+	upgradedAt   time.Time
 	bytesWritten int64
 	writeFailed  bool
 }
@@ -4184,7 +4188,12 @@ func (writer *statusCapturingResponseWriter) Hijack() (net.Conn, *bufio.ReadWrit
 	if !ok {
 		return nil, nil, errors.New("hijack is not supported")
 	}
-	return hijacker.Hijack()
+	connection, buffered, err := hijacker.Hijack()
+	if err == nil && writer.webSocket {
+		writer.statusCode = http.StatusSwitchingProtocols
+		writer.upgradedAt = time.Now()
+	}
+	return connection, buffered, err
 }
 
 func (writer *statusCapturingResponseWriter) Unwrap() http.ResponseWriter {
@@ -4312,13 +4321,13 @@ func (a *App) accessLogMiddleware(next http.Handler) http.Handler {
 			defer close(done)
 		}
 
-		var quietHeartbeat bool
-		if !a.debug && r.URL.Path == publicPolicyContactPath && r.Method == http.MethodPost && requestRemoteIsLoopback(r) {
-			r = r.WithContext(context.WithValue(r.Context(), publicPolicyHeartbeatKey{}, &quietHeartbeat))
+		var quietContact bool
+		if !a.debug && (r.URL.Path == publicPolicyContactPath || r.URL.Path == publicProfilerContactPath) && r.Method == http.MethodPost && requestRemoteIsLoopback(r) {
+			r = r.WithContext(context.WithValue(r.Context(), quietPublicContactKey{}, &quietContact))
 		}
-		writer := &statusCapturingResponseWriter{ResponseWriter: w, statusCode: http.StatusOK}
+		writer := &statusCapturingResponseWriter{ResponseWriter: w, statusCode: http.StatusOK, webSocket: strings.EqualFold(r.Header.Get("Upgrade"), "websocket")}
 		next.ServeHTTP(writer, r)
-		if quietHeartbeat && writer.statusCode == http.StatusNoContent {
+		if quietContact && (writer.statusCode == http.StatusNoContent || writer.statusCode == http.StatusOK) {
 			return
 		}
 		if uploadstream.IsFileUploadRequest(r) {
@@ -4340,6 +4349,11 @@ func (a *App) accessLogMiddleware(next http.Handler) http.Handler {
 			logColor = colorGreen
 		}
 		if logType == "STATIC" && !hasSitebrushSessionCookie(r) {
+			return
+		}
+		if !writer.upgradedAt.IsZero() {
+			log.Print(diagnosticlog.BoundedLine(fmt.Sprintf("REQUEST [%s] method=%s path=%s query=%s status=101 remote=%s upgrade_duration=%s session_duration=%s",
+				requestDomain, requestMethod, requestPath, requestQuery, requestRemoteAddress, writer.upgradedAt.Sub(startedAt), time.Since(writer.upgradedAt))))
 			return
 		}
 		duration := time.Since(startedAt)
@@ -10786,6 +10800,9 @@ func runSitebrushServer(ctx context.Context, config serverRunConfig) error {
 	application.aiImports = aiimport.New(application.runAIImport)
 	application.workspace = sitefreeze.NewGate(ctx.Done())
 	application.publicProxy = config.PublicProxy
+	if application.publicProxy && profilerSession != nil {
+		application.startPublicProfilerContact(ctx.Done())
+	}
 	defer application.aiImports.Close()
 	application.analyticsMemoryLimit = analyticsConfiguredMemoryLimit()
 	securityExchange := func(request appupdate.Request) (appupdate.Response, error) {
@@ -11163,7 +11180,7 @@ func runSitebrushServer(ctx context.Context, config serverRunConfig) error {
 			} else {
 				application.automaticSSL = automaticSSL
 				httpHandler = certificateManager.HTTPHandler(appHandler)
-				application.logProblemEvent("AUTOCERT enabled: HTTP challenge on port 80, HTTPS TLS listener on port 443, certificate cache=%s", certificateCacheDir)
+				log.Printf("AUTOCERT enabled: HTTP challenge on port 80, HTTPS TLS listener on port 443, certificate cache=%s", certificateCacheDir)
 				if tlsListener != nil {
 					go application.serveTLSWithAutoCert(ctx, tlsListener, application.autoCertTLSConfig(fallbackCertificate), appHandler)
 				}
@@ -11329,7 +11346,7 @@ func startRequestTimingCounters(enabled bool, stop <-chan struct{}, role string)
 					if counter.Count == 0 {
 						continue
 					}
-					log.Printf("REQUEST TIMING role=%s interval_start=%s interval_end=%s stage=%s count=%d statuses=%s mean=%s p50_upper=%s p95_upper=%s p99_upper=%s max=%s incomplete=%t dropped_minimum=%d", role, report.Started.Format(time.RFC3339Nano), report.Finished.Format(time.RFC3339Nano), counter.Stage, counter.Count, counter.StatusSummary(), time.Duration(counter.TotalNS/counter.Count), counter.PercentileUpperBound(50), counter.PercentileUpperBound(95), counter.PercentileUpperBound(99), time.Duration(counter.MaxNS), report.Incomplete, report.DroppedMinimum)
+					log.Print(diagnosticlog.BoundedLine(fmt.Sprintf("REQUEST TIMING role=%s interval_start=%s interval_end=%s stage=%s count=%d statuses=%.100s mean=%s p50_upper=%s p95_upper=%s p99_upper=%s max=%s incomplete=%t dropped_minimum=%d", role, report.Started.Format(time.RFC3339Nano), report.Finished.Format(time.RFC3339Nano), counter.Stage, counter.Count, counter.StatusSummary(), time.Duration(counter.TotalNS/counter.Count), counter.PercentileUpperBound(50), counter.PercentileUpperBound(95), counter.PercentileUpperBound(99), time.Duration(counter.MaxNS), report.Incomplete, report.DroppedMinimum)))
 				}
 			}
 		}
@@ -11502,7 +11519,7 @@ func (a *App) runStartupPreload(ctx context.Context, siteDatabaseRootDir string)
 	}
 	if a.publicPolicyReady == nil {
 		if err := a.refreshAllPublicPolicies(); err != nil {
-			log.Printf("PUBLIC startup policy refresh failed: %v", err)
+			log.Printf("PUBLIC startup policy refresh failed: %.240q", diagnosticlog.SafeLogValue(err.Error()))
 		}
 	} else {
 		go a.refreshStartupPublicPolicies(ctx)
@@ -11512,6 +11529,7 @@ func (a *App) runStartupPreload(ctx context.Context, siteDatabaseRootDir string)
 }
 
 func (a *App) refreshStartupPublicPolicies(ctx context.Context) {
+	startedAt := time.Now()
 	retry := time.NewTicker(5 * time.Second)
 	defer retry.Stop()
 	ready := false
@@ -11527,13 +11545,13 @@ func (a *App) refreshStartupPublicPolicies(ctx context.Context) {
 		}
 		if !ready && published {
 			close(a.publicPolicyReady)
-			log.Printf("PUBLIC policy snapshot ready; requesting public boundary enable")
+			log.Printf("PUBLIC policy snapshot ready duration=%s; requesting public boundary enable", time.Since(startedAt))
 			ready = true
 		}
 		if err == nil {
 			return
 		}
-		log.Printf("PUBLIC startup policy refresh failed: %v", err)
+		log.Printf("PUBLIC startup policy refresh failed: %.240q", diagnosticlog.SafeLogValue(err.Error()))
 		retryDomains = failed
 		select {
 		case <-retry.C:
@@ -59968,7 +59986,7 @@ func runSupervisedSitebrush(ctx context.Context, config serverRunConfig) error {
 	if err != nil {
 		return err
 	}
-	return appupdate.Run(appupdate.Options{Catalog: &catalog, PublicState: front.Set, PublicSecurity: front.Security, PublicThrottle: front.Throttle, PublicPolicy: front.Policy, PublicProfiler: front.Profiler, PublicObservations: front.PullObservations, PublicCertificate: front.Certificate, Environment: []string{"SITEBRUSH_PUBLIC_POLICY_CHANNEL=1", "SITEBRUSH_PUBLIC_CONTACT=" + secret, "SITEBRUSH_PUBLIC_HTTP_PORT=" + strconv.Itoa(front.HTTPPort), "SITEBRUSH_PUBLIC_HTTPS_PORT=" + strconv.Itoa(front.HTTPSPort)}, StoragePath: storagePath, Executable: executable, Version: CompileVersion, Compatibility: appupdate.CurrentCompatibility(), Arguments: arguments, PublicKey: publicKey, Output: os.Stdout}, ctx.Done())
+	return appupdate.Run(appupdate.Options{Catalog: &catalog, PublicState: front.Set, PublicSecurity: front.Security, PublicThrottle: front.Throttle, PublicPolicy: front.Policy, PublicProfiler: front.ProfilerSession, PublicObservations: front.PullObservations, PublicCertificate: front.Certificate, Environment: []string{"SITEBRUSH_PUBLIC_POLICY_CHANNEL=1", "SITEBRUSH_PUBLIC_CONTACT=" + secret, "SITEBRUSH_PUBLIC_HTTP_PORT=" + strconv.Itoa(front.HTTPPort), "SITEBRUSH_PUBLIC_HTTPS_PORT=" + strconv.Itoa(front.HTTPSPort)}, StoragePath: storagePath, Executable: executable, Version: CompileVersion, Compatibility: appupdate.CurrentCompatibility(), Arguments: arguments, PublicKey: publicKey, Output: os.Stdout}, ctx.Done())
 }
 
 func runManualUpgrade(storagePath, databasePath, port string, debug bool, policies ...appupdate.BackupPolicy) error {
@@ -63073,7 +63091,7 @@ func (a *App) exchangePublicLoopback(endpoint string, encoded []byte, stop <-cha
 			// Snapshot preparation scales with publication size, not HTTP latency.
 			deadline = 2 * time.Minute
 		}
-	case "/.well-known/sitebrush-public-profiler":
+	case publicProfilerContactPath:
 		expectedStatus = http.StatusOK
 		deadline = 10 * time.Second
 	default:
@@ -63530,6 +63548,7 @@ func newPublicHTTPFront(application *App, secret string, stop <-chan struct{}) *
 		publicsite.ApplyServerHeader(w.Header(), lookup)
 		if !lookup.Found {
 			if lookup.Known {
+				requesttiming.Route(r, requesttiming.PolicyUnavailable)
 				w.Header().Set("Retry-After", "2")
 				http.Error(w, "site policy is unavailable", http.StatusServiceUnavailable)
 			} else {
@@ -63833,12 +63852,13 @@ func startPublicSiteBoundary(ctx context.Context, storagePath string, config ser
 }
 
 const publicPolicyContactPath = "/.well-known/sitebrush-public-policy"
+const publicProfilerContactPath = "/.well-known/sitebrush-public-profiler"
 
-type publicPolicyHeartbeatKey struct{}
+type quietPublicContactKey struct{}
 
 func localPublicPolicyGuest(front *publicsite.Front, secret string, next func(http.ResponseWriter, *http.Request) bool) func(http.ResponseWriter, *http.Request) bool {
 	return func(w http.ResponseWriter, r *http.Request) bool {
-		if r.URL.Path != publicPolicyContactPath && r.URL.Path != "/.well-known/sitebrush-public-profiler" {
+		if r.URL.Path != publicPolicyContactPath && r.URL.Path != publicProfilerContactPath {
 			return next(w, r)
 		}
 		if secret == "" || !requestRemoteIsLoopback(r) || subtle.ConstantTimeCompare([]byte(r.Header.Get(publicsite.InternalHeader)), []byte(secret)) != 1 {
@@ -63855,7 +63875,7 @@ func localPublicPolicyGuest(front *publicsite.Front, secret string, next func(ht
 			return true
 		}
 		contact := front.Policy
-		profiling := r.URL.Path == "/.well-known/sitebrush-public-profiler"
+		profiling := r.URL.Path == publicProfilerContactPath
 		if profiling {
 			contact = front.Profiler
 		}
@@ -63884,11 +63904,16 @@ func localPublicPolicyGuest(front *publicsite.Front, secret string, next func(ht
 			w.Header().Set("Cache-Control", "no-store")
 			w.Header().Set("Content-Length", strconv.Itoa(len(reply)))
 			if _, writeErr := w.Write(reply); writeErr != nil {
-				log.Printf("PUBLIC profiler loopback response failed: %v", writeErr)
+				log.Printf("PUBLIC profiler loopback response failed: %s", diagnosticlog.SafeLogValue(writeErr.Error()))
+			} else if quiet, ok := r.Context().Value(quietPublicContactKey{}).(*bool); ok {
+				var command struct{ Action string }
+				var state struct{ Role, Error string }
+				*quiet = json.Unmarshal(encoded, &command) == nil && command.Action == "status" &&
+					json.Unmarshal(reply, &state) == nil && state.Role == "public" && state.Error == ""
 			}
 			return true
 		}
-		if quiet, ok := r.Context().Value(publicPolicyHeartbeatKey{}).(*bool); ok {
+		if quiet, ok := r.Context().Value(quietPublicContactKey{}).(*bool); ok {
 			var change publicsite.Change
 			*quiet = json.Unmarshal(encoded, &change) == nil && change.Action == "enable"
 		}
@@ -66924,25 +66949,100 @@ func callIgniteServer(ctx context.Context, client *http.Client, serverDomain, op
 	return decoded, nil
 }
 
+type publicProfilerTask struct {
+	command goprofile.Command
+	stop    <-chan struct{}
+	reply   chan<- goprofile.State
+}
+
+type publicProfilerTransport struct {
+	retryAt time.Time
+}
+
+func (a *App) startPublicProfilerContact(stop <-chan struct{}) {
+	requests := make(chan publicProfilerTask, 8)
+	done := make(chan struct{})
+	a.publicProfiler, a.publicProfilerDone = requests, done
+	go func() {
+		defer close(done)
+		var transport publicProfilerTransport
+		for {
+			select {
+			case <-stop:
+				return
+			case job := <-requests:
+				select {
+				case <-job.stop:
+					continue
+				case <-stop:
+					return
+				default:
+				}
+				session, finished := make(chan struct{}), make(chan struct{})
+				go func() {
+					defer close(session)
+					select {
+					case <-job.stop:
+					case <-stop:
+					case <-finished:
+					}
+				}()
+				state := a.publicProfilerCommand(job.command, session, func(request appupdate.Request, abandoned <-chan struct{}) (appupdate.Response, error) {
+					return appupdate.Exchange(a.storagePath, request, abandoned)
+				}, &transport)
+				close(finished)
+				<-session
+				select {
+				case job.reply <- state:
+				case <-job.stop:
+				case <-stop:
+					return
+				}
+			}
+		}
+	}()
+}
+
 // The website boundary authenticates commands; process owners retain all capture state.
 func (a *App) profilerCommand(role string, command goprofile.Command, stop <-chan struct{}) goprofile.State {
 	if role == "application" {
 		return a.profiler.Exchange(command, stop)
 	}
-	if role != "public" || !a.publicProxy {
+	if role != "public" || a.publicProfiler == nil {
 		return goprofile.State{Error: "Process unavailable"}
 	}
-	contact := func(request appupdate.Request, session <-chan struct{}) (appupdate.Response, error) {
-		return appupdate.Exchange(a.storagePath, request, session, func(event appupdate.ContactEvent) {
-			if event.Error != nil || event.Stage == "abort" {
-				log.Printf("PROFILER public NetChan action=%q client_pid=%d stage=%q address=%q error_type=%T error=%v", command.Action, os.Getpid(), event.Stage, event.Address, event.Error, event.Error)
-			}
-		})
+	reply := make(chan goprofile.State, 1)
+	job := publicProfilerTask{command: command, stop: stop, reply: reply}
+	if command.Action == "release" {
+		// Closing a viewer must release its capture even if the queue was full.
+		select {
+		case a.publicProfiler <- job:
+		case <-stop:
+			return goprofile.State{Error: "Profiler contact stopped"}
+		case <-a.publicProfilerDone:
+			return goprofile.State{Error: "Profiler contact stopped"}
+		}
+	} else {
+		select {
+		case a.publicProfiler <- job:
+		case <-stop:
+			return goprofile.State{Error: "Profiler contact stopped"}
+		case <-a.publicProfilerDone:
+			return goprofile.State{Error: "Profiler contact stopped"}
+		default:
+			return goprofile.State{Error: "Profiler contact queue is full"}
+		}
 	}
-	return a.publicProfilerCommand(command, stop, contact)
+	select {
+	case state := <-reply:
+		return state
+	case <-stop:
+	case <-a.publicProfilerDone:
+	}
+	return goprofile.State{Error: "Profiler contact stopped"}
 }
 
-func (a *App) publicProfilerCommand(command goprofile.Command, stop <-chan struct{}, contact func(appupdate.Request, <-chan struct{}) (appupdate.Response, error)) goprofile.State {
+func (a *App) publicProfilerCommand(command goprofile.Command, stop <-chan struct{}, contact func(appupdate.Request, <-chan struct{}) (appupdate.Response, error), preferences ...*publicProfilerTransport) goprofile.State {
 	select {
 	case <-stop:
 		return goprofile.State{Error: "Profiler contact stopped"}
@@ -66958,22 +67058,45 @@ func (a *App) publicProfilerCommand(command goprofile.Command, stop <-chan struc
 	if len(encoded) > 4096 {
 		return goprofile.State{Error: "Profiler command too large"}
 	}
-	response, err := contact(appupdate.Request{Action: "public_profiler", Detail: string(encoded)}, stop)
-	if err != nil {
+	transport := &publicProfilerTransport{}
+	if len(preferences) != 0 {
+		transport = preferences[0]
+	}
+	usedFallback := !transport.retryAt.IsZero()
+	probe := !usedFallback || !time.Now().Before(transport.retryAt)
+	var response appupdate.Response
+	if probe {
+		response, err = contact(appupdate.Request{Action: "public_profiler", Detail: string(encoded)}, stop)
 		select {
 		case <-stop:
 			return goprofile.State{Error: "Profiler contact stopped"}
 		default:
 		}
 		if !appupdate.IsContactTransportFailure(err) {
-			log.Printf("PROFILER public contact rejected action=%q error_type=%T error=%v", command.Action, err, err)
-			return goprofile.State{Error: err.Error()}
+			transport.retryAt = time.Time{}
+			if err != nil {
+				return goprofile.State{Error: err.Error()}
+			}
+			if usedFallback {
+				log.Print("PROFILER public NetChan contact restored")
+			}
+		} else {
+			transport.retryAt = time.Now().Add(30 * time.Second)
+			if !usedFallback {
+				log.Print(diagnosticlog.BoundedLine("PROFILER public transport switched to authenticated loopback fallback: " + err.Error()))
+			}
 		}
-		log.Printf("PROFILER public transport unavailable action=%q; using authenticated loopback fallback: %v", command.Action, err)
-		reply, fallbackErr := a.exchangePublicLoopback("/.well-known/sitebrush-public-profiler", encoded, stop)
+	}
+	if !transport.retryAt.IsZero() {
+		reply, fallbackErr := a.exchangePublicLoopback(publicProfilerContactPath, encoded, stop)
 		if fallbackErr != nil {
-			log.Printf("PROFILER public loopback failed action=%q: %v", command.Action, fallbackErr)
-			return goprofile.State{Error: fmt.Sprintf("public profiler: %v; local fallback: %v", err, fallbackErr)}
+			if probe {
+				log.Printf("PROFILER public loopback failed action=%q error=%.250q", command.Action, diagnosticlog.SafeLogValue(fallbackErr.Error()))
+			}
+			if err != nil {
+				return goprofile.State{Error: fmt.Sprintf("public profiler: %v; local fallback: %v", err, fallbackErr)}
+			}
+			return goprofile.State{Error: fallbackErr.Error()}
 		}
 		response = appupdate.Response{Detail: string(reply)}
 	}
@@ -67003,14 +67126,19 @@ func (a *App) serverProfilerSocket(w http.ResponseWriter, r *http.Request) {
 		defer connection.Close()
 		connection.MaxPayloadBytes = 4096
 		viewer := randomAccessToken()
-		role := ""
+		role, activeRun := "", ""
+		var captureDeadline time.Time
 		defer func() {
 			if role != "" {
 				a.profilerCommand(role, goprofile.Command{Action: "release", Viewer: viewer}, a.publicPublicationDone)
 			}
 		}()
 		for {
-			connection.SetReadDeadline(time.Now().Add(45 * time.Second))
+			deadline := time.Now().Add(90 * time.Second)
+			if captureDeadline.After(deadline) {
+				deadline = captureDeadline
+			}
+			connection.SetReadDeadline(deadline)
 			var command struct {
 				goprofile.Command
 				Role string `json:"role"`
@@ -67046,6 +67174,17 @@ func (a *App) serverProfilerSocket(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			state := a.profilerCommand(role, command.Command, r.Context().Done())
+			if state.Error == "" && command.Action == "start" && state.Busy && state.RunID == command.RunID {
+				activeRun = state.RunID
+				duration := state.DurationSeconds
+				if duration == 0 {
+					duration = goprofile.DefaultDurationSeconds
+				}
+				captureDeadline = state.Started.Add(time.Duration(duration+90) * time.Second)
+			} else if state.Error == "" && activeRun == state.RunID && !state.Busy {
+				activeRun = ""
+				captureDeadline = time.Time{}
+			}
 			connection.SetWriteDeadline(time.Now().Add(10 * time.Second))
 			if websocket.JSON.Send(connection, state) != nil {
 				return

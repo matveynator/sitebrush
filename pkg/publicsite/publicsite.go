@@ -216,6 +216,7 @@ func (front *Front) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !state.Paused && !state.PolicyReady && !installationHost(r.Host) && !strings.HasPrefix(r.URL.Path, "/.well-known/acme-challenge/") {
+		requesttiming.Route(r, requesttiming.PolicyLoading)
 		w.Header().Set("Retry-After", "2")
 		http.Error(w, "site policy is loading", http.StatusServiceUnavailable)
 		return
@@ -237,12 +238,10 @@ func (front *Front) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	r = r.WithContext(context.WithValue(r.Context(), proxyServerHeaderKey{}, w.Header().Get("Server")))
-	target := &url.URL{Scheme: "http", Host: state.Address}
+	target := &proxyTarget{url: url.URL{Scheme: "http", Host: state.Address}, started: requesttiming.Start(r)}
 	r = r.WithContext(context.WithValue(r.Context(), proxyTargetKey{}, target))
-	started = requesttiming.Start(r)
 	requesttiming.Route(r, requesttiming.ProxyApplication)
 	front.backend.ServeHTTP(w, r)
-	requesttiming.Finish(r, requesttiming.ProxyBackend, started)
 }
 
 func installationHost(host string) bool {
@@ -254,7 +253,22 @@ func installationHost(host string) bool {
 }
 
 type proxyTargetKey struct{}
+type proxyTarget struct {
+	url     url.URL
+	started time.Time
+}
 type proxyServerHeaderKey struct{}
+
+// ReverseProxy may report an upgrade error after ModifyResponse has already
+// observed the backend headers. Both callbacks run on the request's handler.
+func finishProxyBackendTiming(request *http.Request) {
+	target, ok := request.Context().Value(proxyTargetKey{}).(*proxyTarget)
+	if !ok || target.started.IsZero() {
+		return
+	}
+	requesttiming.Finish(request, requesttiming.ProxyBackend, target.started)
+	target.started = time.Time{}
+}
 
 // net/http owns transport synchronization. The selected address still comes
 // exclusively from the Front.State owner and remains local to this request.
@@ -265,8 +279,8 @@ func newProxy(front *Front) *httputil.ReverseProxy {
 		IdleConnTimeout: 90 * time.Second,
 	}
 	return &httputil.ReverseProxy{Transport: transport, Rewrite: func(request *httputil.ProxyRequest) {
-		target := request.In.Context().Value(proxyTargetKey{}).(*url.URL)
-		request.SetURL(target)
+		target := request.In.Context().Value(proxyTargetKey{}).(*proxyTarget)
+		request.SetURL(&target.url)
 		request.Out.Host = request.In.Host
 		request.Out.Header.Del("Forwarded")
 		request.Out.Header.Del("X-Forwarded-For")
@@ -289,8 +303,11 @@ func newProxy(front *Front) *httputil.ReverseProxy {
 		}
 		request.Out.Header.Set(SchemeHeader, scheme)
 	}, ModifyResponse: func(response *http.Response) error {
-		if response.Request != nil && uploadstream.IsFileUploadRequest(response.Request) {
-			uploadstream.Log(response.Request, "proxied_response", response.StatusCode)
+		if response.Request != nil {
+			finishProxyBackendTiming(response.Request)
+			if uploadstream.IsFileUploadRequest(response.Request) {
+				uploadstream.Log(response.Request, "proxied_response", response.StatusCode)
+			}
 		}
 		response.Header.Del("Server")
 		if response.Request != nil {
@@ -300,6 +317,7 @@ func newProxy(front *Front) *httputil.ReverseProxy {
 		}
 		return nil
 	}, ErrorHandler: func(writer http.ResponseWriter, request *http.Request, proxyError error) {
+		finishProxyBackendTiming(request)
 		if uploadstream.IsFileUploadRequest(request) {
 			uploadstream.Log(request, "proxy_error", http.StatusServiceUnavailable)
 		}
