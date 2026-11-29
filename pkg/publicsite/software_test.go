@@ -61,7 +61,7 @@ func TestProxyBackendTimingExcludesWebSocketLifetime(t *testing.T) {
 	proxy := newProxy(front)
 	collector := requesttiming.New(stop)
 	server := httptest.NewServer(collector.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		target := proxyTarget{url: url.URL{Scheme: "http", Host: backend.Listener.Addr().String()}, started: requesttiming.Start(r)}
+		target := &proxyTarget{url: url.URL{Scheme: "http", Host: backend.Listener.Addr().String()}, started: requesttiming.Start(r)}
 		proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), proxyTargetKey{}, target)))
 	})))
 	defer server.Close()
@@ -92,4 +92,65 @@ func TestProxyBackendTimingExcludesWebSocketLifetime(t *testing.T) {
 		return
 	}
 	t.Fatal("WebSocket session was not measured")
+}
+
+type proxyTimingTransport func(*http.Request) (*http.Response, error)
+
+func (transport proxyTimingTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	return transport(request)
+}
+
+func TestProxyBackendTimingIncludesFailedRequestsOnce(t *testing.T) {
+	for _, scenario := range []struct {
+		name      string
+		transport proxyTimingTransport
+	}{
+		{"transport timeout", func(*http.Request) (*http.Response, error) {
+			return nil, context.DeadlineExceeded
+		}},
+		{"upgrade rejected after backend headers", func(request *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusSwitchingProtocols,
+				Header:     http.Header{"Connection": {"Upgrade"}, "Upgrade": {"other"}},
+				Body:       http.NoBody,
+				Request:    request,
+			}, nil
+		}},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			stop := make(chan struct{})
+			defer close(stop)
+			collector := requesttiming.New(stop)
+			front := &Front{public: func(_ http.ResponseWriter, request *http.Request, _ bool) bool {
+				target := request.Context().Value(proxyTargetKey{}).(*proxyTarget)
+				if !target.started.IsZero() {
+					t.Error("backend timing was still active during fallback")
+				}
+				return false
+			}}
+			proxy := newProxy(front)
+			proxy.Transport = scenario.transport
+			handler := collector.Middleware(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+				target := &proxyTarget{url: url.URL{Scheme: "http", Host: "backend.test"}, started: requesttiming.Start(request)}
+				proxy.ServeHTTP(writer, request.WithContext(context.WithValue(request.Context(), proxyTargetKey{}, target)))
+			}))
+			request := httptest.NewRequest(http.MethodGet, "http://example.test/", nil)
+			request.Header.Set("Connection", "Upgrade")
+			request.Header.Set("Upgrade", "websocket")
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, request)
+			if response.Code != http.StatusServiceUnavailable {
+				t.Fatalf("failed proxy request returned status %d", response.Code)
+			}
+			report, err := collector.Snapshot(stop)
+			if err != nil {
+				t.Fatal(err)
+			}
+			backend := report.Stages[requesttiming.ProxyBackend]
+			if backend.Count != 1 || backend.Statuses[http.StatusServiceUnavailable] != 1 || backend.TotalNS <= 0 {
+				t.Fatalf("missing failed backend observation: count=%d duration=%s statuses=%s",
+					backend.Count, time.Duration(backend.TotalNS), backend.StatusSummary())
+			}
+		})
+	}
 }
