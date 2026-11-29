@@ -10307,9 +10307,6 @@ func main() {
 	updateTargetVersion := flag.String("update-target-version", "", "internal expected compiled release identity")
 	versionMode := flag.Bool("version", false, "print version and exit")
 	debugMode := flag.Bool("debug", false, "enable verbose HTTP and database diagnostic logs")
-	// Older service commands may still pass these flags during startup.
-	flag.String("public-ram-cache-mib", "", "obsolete")
-	flag.String("public-static-mode", "", "obsolete")
 	requestTimings := flag.Bool("request-timings", false, "collect asynchronous request stage timings and log counters every 30 seconds")
 	profiler := flag.Bool("profiler", false, "enable owner load-test recording at /?server-settings; 30-second reports are kept temporarily and deleted after viewing; status goes to console or --logfile")
 	legacyStoragePath := flag.String("storage-path", "", "")
