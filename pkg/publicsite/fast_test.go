@@ -2,6 +2,7 @@ package publicsite
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -126,6 +127,50 @@ func TestMemoryCatalogTrustRevocationAndBarrier(t *testing.T) {
 	}
 }
 
+func TestPublishedFileCanFinishAfterItsRootsRetire(t *testing.T) {
+	root := t.TempDir()
+	stop := make(chan struct{})
+	defer close(stop)
+	const domain = "site.test"
+	const body = "published content"
+	staticDirectory := filepath.Join(root, "storage", "static", domain)
+	if err := os.MkdirAll(staticDirectory, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(staticDirectory, "page.html"), []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Write(root, Policy{Domain: domain}); err != nil {
+		t.Fatal(err)
+	}
+	catalog := NewCatalog(root, stop, RuntimeOptions{Root: root, StorageName: func(domain string) string { return domain }})
+	if err := catalog.SetMemory(true); err != nil {
+		t.Fatal(err)
+	}
+	decision := catalog.Lookup(Lookup{Host: domain, Path: "/page.html"})
+	file, err := catalog.OpenPublished(decision, "page.html", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	if err := catalog.Reload(domain); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-decision.generation.released:
+	default:
+		t.Fatal("open stream still holds a retired root")
+	}
+	if rejected, err := catalog.OpenPublished(decision, "page.html", ""); err == nil {
+		rejected.Close()
+		t.Fatal("retired policy admitted a new file")
+	}
+	served, err := io.ReadAll(file)
+	if err != nil || string(served) != body {
+		t.Fatalf("admitted file returned %q: %v", served, err)
+	}
+}
+
 func TestHTMLStreamsConditionalAndRangeResponses(t *testing.T) {
 	filename := filepath.Join(t.TempDir(), "page.html")
 	original := "<html><body>" + strings.Repeat("published ", 3000) + "</body></html>"
@@ -149,12 +194,12 @@ func TestHTMLStreamsConditionalAndRangeResponses(t *testing.T) {
 	for _, method := range []string{"GET", "HEAD"} {
 		request := httptest.NewRequest(method, "http://site.test/", nil)
 		request.Header.Set("If-None-Match", response.Header().Get("ETag"))
-		cached := httptest.NewRecorder()
-		if err := HTML(cached, request, file, script, "test"); err != nil {
+		notModified := httptest.NewRecorder()
+		if err := HTML(notModified, request, file, script, "test"); err != nil {
 			t.Fatal(err)
 		}
-		if cached.Code != http.StatusNotModified || cached.Body.Len() != 0 {
-			t.Fatal("conditional response", cached.Code)
+		if notModified.Code != http.StatusNotModified || notModified.Body.Len() != 0 {
+			t.Fatal("conditional response", notModified.Code)
 		}
 	}
 	request := httptest.NewRequest("GET", "http://site.test/", nil)

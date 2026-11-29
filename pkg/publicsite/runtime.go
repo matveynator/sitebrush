@@ -68,23 +68,6 @@ type publicGeneration struct {
 	released chan struct{}
 }
 
-// PublishedFile pins its roots until Close. Generic OpenFile callers need the
-// root only through Open: the resulting os.File owns an independent descriptor.
-type PublishedFile struct {
-	File *os.File
-
-	generation *publicGeneration
-}
-
-func (file *PublishedFile) Close() error {
-	err := file.File.Close()
-	if file.generation != nil {
-		file.generation.release()
-		file.generation = nil
-	}
-	return err
-}
-
 func (generation *publicGeneration) acquire() bool {
 	for {
 		readers := generation.readers.Load()
@@ -107,11 +90,10 @@ func (generation *publicGeneration) retire() {
 	if generation.readers.Add(retiredGeneration) == retiredGeneration {
 		close(generation.released)
 	}
-	// Slow visitors retain only their own generation. Descriptor closure never
-	// runs on the response path and never waits in the publication owner's loop.
+	// Close roots after in-flight opens release their references. An admitted
+	// file owns its descriptor and can continue streaming independently.
 	go func() {
 		<-generation.released
-
 		for _, root := range generation.roots {
 			root.Close()
 		}
@@ -225,40 +207,20 @@ func (runtime *PublicRuntime) admits(domain string, generation *publicGeneration
 	return snapshot != nil && snapshot.roots[domain] == generation && !snapshot.blocked[domain]
 }
 
-func (catalog *Catalog) OpenPublished(decision Decision, relative, version string) (*PublishedFile, error) {
-	generation := decision.generation
-	if generation == nil || !generation.acquire() {
-		return nil, errors.New("public publication is unavailable")
-	}
+func (catalog *Catalog) OpenPublished(decision Decision, relative, version string) (*os.File, error) {
 	directory := "static"
 	if version != "" {
 		decoded, err := hex.DecodeString(version)
 		if err != nil || len(decoded) != 32 || version != strings.ToLower(version) {
-			generation.release()
 			return nil, errors.New("invalid published version")
 		}
 		directory, relative = "versions", version
 	}
-	root := generation.roots[directory]
-	if root == nil {
-		generation.release()
+	file, err := catalog.OpenFile(decision.Domain, directory, relative, decision)
+	if MissingSource(err) {
 		return nil, os.ErrNotExist
 	}
-	file, err := root.Open(relative)
-	if err != nil {
-		generation.release()
-		if MissingSource(err) {
-			return nil, os.ErrNotExist
-		}
-		return nil, err
-	}
-	if !catalog.runtime.admits(decision.Domain, generation) {
-		file.Close()
-		generation.release()
-		return nil, errors.New("public publication changed while opening its file")
-	}
-
-	return &PublishedFile{File: file, generation: generation}, nil
+	return file, err
 }
 
 // Preparation runs in the caller's publication session, before transferring
