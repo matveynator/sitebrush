@@ -30010,10 +30010,13 @@ func (a *App) collectHostingAndSupportPanelSnapshot(ctx context.Context, control
 			protectedEmails = append(protectedEmails, append(append([]string(nil), site.AdminEmails...), site.OwnerEmail)...)
 		}
 	}
-	if purgeErr := a.withServerControlDatabaseWrite(ctx, "purge-demo-billing", func(database *sql.DB) error {
-		return (hostingandsupport.Store{DB: database}).PurgeDemoBilling(ctx, demoDomains, demoEmails, protectedEmails)
-	}); purgeErr != nil {
-		return hostingAndSupportPanelSnapshot{}, purgeErr
+	// Demo cleanup needs the complete inventory to protect real customers.
+	if len(unavailable) == 0 {
+		if purgeErr := a.withServerControlDatabaseWrite(ctx, "purge-demo-billing", func(database *sql.DB) error {
+			return (hostingandsupport.Store{DB: database}).PurgeDemoBilling(ctx, demoDomains, demoEmails, protectedEmails)
+		}); purgeErr != nil {
+			return hostingAndSupportPanelSnapshot{}, purgeErr
+		}
 	}
 	hostingAndSupportAttachApprovedSiteRequests(siteRows, approvedSiteRequestsByDomain)
 	_, localDiskTotalBytes, localDiskAvailable := diskusage.DiskSpace(a.storageRootDir())
@@ -45368,26 +45371,13 @@ func (a *App) confirmUnavailableHostingSites(ctx context.Context, domains []stri
 	if len(domains) == 0 {
 		return nil, nil
 	}
+	var previousPayload string
 	known := make(map[string]bool)
 	err := a.withServerControlDatabaseRead(ctx, "confirmed-unavailable-hosting-sites", func(database *sql.DB) error {
 		if record, found := (hostingandsupport.Store{DB: database}).PanelSnapshot(ctx); found {
-			var previous struct {
-				Sites            []hostingandsupport.Site
-				UnavailableSites []string
-			}
-			if json.Unmarshal([]byte(record.PayloadJSON), &previous) == nil {
-				for _, site := range previous.Sites {
-					known[site.Domain] = true
-				}
-				for _, domain := range previous.UnavailableSites {
-					known[domain] = true
-				}
-			}
+			previousPayload = record.PayloadJSON
 		}
 		for _, domain := range domains {
-			if known[domain] {
-				continue
-			}
 			var found int
 			if err := database.QueryRowContext(ctx, `SELECT COUNT(*) FROM domain_registration_claims WHERE domain=? AND kind='registration' AND token=''`, domain).Scan(&found); err != nil {
 				return err
@@ -45399,13 +45389,43 @@ func (a *App) confirmUnavailableHostingSites(ctx context.Context, domains []stri
 	if err != nil {
 		return nil, err
 	}
+	var previous struct {
+		Sites            []hostingandsupport.Site
+		UnavailableSites []string
+	}
+	if previousPayload != "" && json.Unmarshal([]byte(previousPayload), &previous) == nil {
+		for _, site := range previous.Sites {
+			known[site.Domain] = true
+		}
+		for _, domain := range previous.UnavailableSites {
+			known[domain] = true
+		}
+	}
 	var confirmed []string
 	for _, domain := range domains {
-		if known[domain] {
+		if known[domain] || a.unavailableSiteMayHaveAdministrator(ctx, domain) {
 			confirmed = append(confirmed, domain)
 		}
 	}
 	return confirmed, nil
+}
+
+// The account partition can still establish ownership when the content owner
+// cannot be opened. An unreadable account partition leaves billing incomplete.
+func (a *App) unavailableSiteMayHaveAdministrator(ctx context.Context, domain string) bool {
+	root := siteDatabaseRootPath(a.serverControlDBPath())
+	filename, err := a.existingPathInsideStorageSubtree(root, filepath.Join(root, stableSiteID(domain), "control.db"))
+	if err != nil {
+		return !errors.Is(err, os.ErrNotExist)
+	}
+	database, err := openSiteDatabaseReadHandle(filename)
+	if err != nil {
+		return true
+	}
+	defer database.Close()
+	var present int
+	err = database.QueryRowContext(ctx, `SELECT 1 FROM users WHERE domain=? AND is_admin=1 AND TRIM(COALESCE(email,''))<>'' AND TRIM(COALESCE(password,''))<>'' LIMIT 1`, domain).Scan(&present)
+	return !errors.Is(err, sql.ErrNoRows)
 }
 
 func (a *App) siteQuotaRegistryCandidates(ctx context.Context, controlDatabase *sql.DB) ([]siteQuotaDatabaseCandidate, error) {

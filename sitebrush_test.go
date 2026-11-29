@@ -31621,6 +31621,94 @@ func TestHostingSnapshotsSkipOrphanedSiteDatabase(t *testing.T) {
 	}
 }
 
+func TestAutomaticBillingWaitsForMissingSiteBeforeFirstPanelSnapshot(t *testing.T) {
+	application := newPartitionedTestApplication(t)
+	application.emailDelivery = make(chan mailout.DeliveryJob, 2)
+	ctx := context.Background()
+	const healthy = "healthy.example.org"
+	const unavailable = "unavailable.example.org"
+	const email = "customer@example.org"
+	for _, domain := range []string{healthy, unavailable} {
+		if err := application.createManagedSite(ctx, domain, email, "password", 8<<20); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := application.withServerControlDatabaseWrite(ctx, "set-up-billing", func(database *sql.DB) error {
+		store := hostingandsupport.Store{DB: database}
+		if _, err := store.SaveServerExpensePolicy(ctx, expenses.ServerPolicy{
+			InstallationID: "local", Mode: expenses.ModeActual, ActualMonthlyExpenseMinor: 100, Currency: "EUR",
+		}); err != nil {
+			return err
+		}
+		customer, err := store.EnsureBillingCustomer(ctx, email, nil)
+		if err != nil {
+			return err
+		}
+		return store.SaveBillingCustomerSchedule(ctx, customer.ID, 23, 7, "UTC")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := application.siteDatabaseRouter.ForgetDomain(ctx, unavailable); err != nil {
+		t.Fatal(err)
+	}
+	filename := filepath.Join(siteDatabaseRootPath(application.serverControlDBPath()), stableSiteID(unavailable), "content.db")
+	if err := os.Rename(filename, filename+".offline"); err != nil {
+		t.Fatal(err)
+	}
+	partial, err := application.collectHostingAndSupportPanelSnapshot(ctx, nil)
+	if err != nil || !slices.Equal(partial.UnavailableSites, []string{unavailable}) || len(partial.Sites) != 1 || partial.Sites[0].Domain != healthy {
+		t.Fatalf("partial panel sites=%v unavailable=%v err=%v", len(partial.Sites), partial.UnavailableSites, err)
+	}
+	invoiceDate := time.Date(2026, 11, 23, 10, 0, 0, 0, time.UTC)
+	runBilling := func(snapshot hostingAndSupportPanelSnapshot, now time.Time) []hostingandsupport.Invoice {
+		t.Helper()
+		var invoices []hostingandsupport.Invoice
+		if err := application.withServerControlDatabaseWrite(ctx, "run-automatic-billing", func(database *sql.DB) error {
+			store := hostingandsupport.Store{DB: database}
+			application.runAutomaticBillingOnce(ctx, store, snapshot, now)
+			var err error
+			invoices, err = store.InvoiceSnapshot(ctx)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return invoices
+	}
+	if invoices := runBilling(partial, invoiceDate); len(invoices) != 0 {
+		t.Fatalf("partial snapshot reserved the invoice cycle: %v", invoices)
+	}
+	if err := os.Rename(filename+".offline", filename); err != nil {
+		t.Fatal(err)
+	}
+	// Reattach the restored partition after explicitly closing it for the test.
+	siteContext := contextWithSiteDatabaseCreation(contextWithDomain(ctx, unavailable))
+	var adminCount int
+	if err := application.db.QueryRowContext(siteContext, `SELECT COUNT(1) FROM users WHERE domain=? AND is_admin=1`, unavailable).Scan(&adminCount); err != nil || adminCount != 1 {
+		t.Fatalf("restored account count=%d err=%v", adminCount, err)
+	}
+	complete, err := application.collectHostingAndSupportPanelSnapshot(ctx, nil)
+	if err != nil || len(complete.UnavailableSites) != 0 || len(complete.Sites) != 2 {
+		t.Fatalf("restored panel sites=%v unavailable=%v err=%v", len(complete.Sites), complete.UnavailableSites, err)
+	}
+	for attempt := 1; attempt <= 2; attempt++ {
+		invoices := runBilling(complete, invoiceDate.Add(time.Duration(attempt)*time.Hour))
+		if len(invoices) != 1 || len(invoices[0].Lines) != 2 || invoices[0].CustomerEmail != email {
+			t.Fatalf("want one invoice with both sites: %v", invoices)
+		}
+		var domains []string
+		for _, line := range invoices[0].Lines {
+			if line.TotalAmountMinor <= 0 {
+				t.Fatalf("site %q was not charged: %+v", line.Domain, line)
+			}
+			domains = append(domains, line.Domain)
+		}
+		slices.Sort(domains)
+		if !slices.Equal(domains, []string{healthy, unavailable}) {
+			t.Fatalf("invoice domains = %v", domains)
+		}
+	}
+}
+
 func TestDeleteTemporarySiteClearsPartitionedRegistry(t *testing.T) {
 	application := newPartitionedTestApplication(t)
 	ctx := context.Background()
