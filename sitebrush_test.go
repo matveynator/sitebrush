@@ -1006,9 +1006,6 @@ func TestPageContentKindRecognizesHTMLPagesWithServerAndUnknownExtensions(t *tes
 	if contentKind := pageContentKind("/manual.download", "plain file body"); contentKind != "file" {
 		t.Fatalf("plain file content kind = %q, want file", contentKind)
 	}
-	if pagePath := pagePathFromStaticRelativePath("pohody_po_kavkazu.php"); pagePath != "/pohody_po_kavkazu.php" {
-		t.Fatalf("preloaded PHP page path = %q, want original extension", pagePath)
-	}
 }
 
 func TestPublishedStaticHTMLUsesBrowserContentTypeRegardlessOfPageExtension(t *testing.T) {
@@ -3001,6 +2998,31 @@ func TestHostingSnapshotEndpointAcceptsRegisteredSignedInstallation(t *testing.T
 	if statusCode != http.StatusOK || status != "stored" {
 		t.Fatalf("status = %d %q, want stored", statusCode, status)
 	}
+
+	partial := request
+	snapshot := *request.HostingSnapshot
+	snapshot.UnavailableSites = []string{"uncreated.example.com"}
+	partial.HostingSnapshot = &snapshot
+	if err := application.signServiceMailRequest(context.Background(), &partial); err != nil {
+		t.Fatal(err)
+	}
+	if _, code := application.handleHostingSnapshotRequest(context.Background(), partial, "203.0.113.10"); code != http.StatusBadRequest {
+		t.Fatalf("full snapshot accepted a partial payload: %d", code)
+	}
+	partial.CodeKind = hostingSnapshotKind(&snapshot)
+	if err := application.signServiceMailRequest(context.Background(), &partial); err != nil {
+		t.Fatal(err)
+	}
+	if status, code := application.handleHostingSnapshotRequest(context.Background(), partial, "203.0.113.10"); code != http.StatusOK || status != "stored" {
+		t.Fatalf("partial HTTPS snapshot = %d %q", code, status)
+	}
+	encoded, err := json.Marshal(partial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response := application.handleSitebrushNetChanPayload(context.Background(), encoded); response.StatusCode != http.StatusOK {
+		t.Fatalf("partial NetChan snapshot = %+v", response)
+	}
 }
 
 func TestHostingSnapshotServerStatusLabels(t *testing.T) {
@@ -4217,6 +4239,13 @@ func TestAutomaticBillingCreatesInvoicesForClientAndServerOwner(t *testing.T) {
 	application.runAutomaticBillingOnce(context.Background(), store, snapshotWithoutCost, time.Date(2026, 7, 23, 11, 0, 0, 0, time.UTC))
 	if invoicesWithoutCost := store.Invoices(context.Background(), 10); len(invoicesWithoutCost) != 0 {
 		t.Fatalf("invoices without server cost = %d, want 0", len(invoicesWithoutCost))
+	}
+	partial := snapshot
+	partial.UnavailableSites = []string{"bonus.example.com"}
+	partial.Sites = slices.Delete(slices.Clone(snapshot.Sites), 1, 2)
+	application.runAutomaticBillingOnce(context.Background(), store, partial, time.Date(2026, 7, 23, 11, 30, 0, 0, time.UTC))
+	if partialInvoices := store.Invoices(context.Background(), 10); len(partialInvoices) != 0 {
+		t.Fatalf("partial site inventory committed invoice cycles: %#v", partialInvoices)
 	}
 	application.runAutomaticBillingOnce(context.Background(), store, snapshot, time.Date(2026, 7, 23, 12, 0, 0, 0, time.UTC))
 	invoices := store.Invoices(context.Background(), 10)
@@ -20996,7 +21025,6 @@ func BenchmarkAnalyticsStatic(b *testing.B) {
 					app.analyticsShutdownRequested = stop.Done()
 					defer cancel()
 					if cacheMode == "warm" {
-						app.guestStaticHTMLCache = startGuestStaticHTMLCacheWorker(stop, 8<<20)
 					}
 					database := stalledAnalyticsSQL{entered: make(chan struct{}, 1), release: make(chan struct{})}
 					if mode == "worker" || mode == "stalled" {
@@ -27176,18 +27204,6 @@ func TestConversionStealthCollectsPublicVisitsAndProtectsConfiguration(t *testin
 	if err := os.WriteFile(filepath.Join(application.domainStaticDir("example.org"), "index.html"), []byte(`<html><body>Public page</body></html>`), 0644); err != nil {
 		t.Fatal(err)
 	}
-	cacheContext, stopCache := context.WithCancel(context.Background())
-	defer stopCache()
-	application.guestStaticHTMLCache = startGuestStaticHTMLCacheWorker(cacheContext, 1<<20)
-	staticPath := filepath.Join(application.domainStaticDir("example.org"), "index.html")
-	fileInfo, err := os.Stat(staticPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	menuHTML, err := application.cachedVisitorHTMLFromContent(staticPath, []byte(`<html><body>Public page</body></html>`), "/", "example.org", "", fileInfo, false)
-	if err != nil || !strings.Contains(string(menuHTML), "SiteBrushContextMenu") {
-		t.Fatal("normal guest cache did not contain its menu", err)
-	}
 	visit := httptest.NewRequest(http.MethodGet, "https://example.org/", nil)
 	visit.RemoteAddr = "192.0.2.2:1234"
 	response := httptest.NewRecorder()
@@ -29761,7 +29777,7 @@ func TestUpdateDevelopmentBuildNeverContactsStaleSupervisor(t *testing.T) {
 			t.Fatalf("development queued %s: %d %v", table, count, err)
 		}
 	}
-	status, err := application.announcementLiveStatus()
+	status, err := application.announcementLiveStatus(nil)
 	if err != nil || status.Enabled || status.Version != CompileVersion {
 		t.Fatalf("development announcement status: %+v %v", status, err)
 	}
@@ -31252,7 +31268,7 @@ func TestConfirmedDomainReservationSurvivesTLSWaitAndRestart(t *testing.T) {
 	if !slices.Contains(candidates, domain) {
 		t.Fatalf("restart loses certificate job: %v", candidates)
 	}
-	rows, err := application.hostingAndSupportSiteRows(ctx, nil, nil, nil, nil, "sitebrush.ru", "", "sitebrush.ru")
+	rows, err := application.hostingAndSupportSiteRows(ctx, nil, nil, nil, nil, "sitebrush.ru", "", "sitebrush.ru", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -31444,7 +31460,7 @@ func TestExpiredUnfinishedRegistrationOffersNewConfirmation(t *testing.T) {
 	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `name="email"`) {
 		t.Fatalf("owner cannot request fresh confirmation: %d %s", response.Code, response.Body.String())
 	}
-	rows, err := application.hostingAndSupportSiteRows(ctx, nil, nil, nil, nil, "sitebrush.ru", "", "sitebrush.ru")
+	rows, err := application.hostingAndSupportSiteRows(ctx, nil, nil, nil, nil, "sitebrush.ru", "", "sitebrush.ru", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -31585,8 +31601,131 @@ func TestHostingSnapshotsSkipOrphanedSiteDatabase(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := application.listSiteQuotaRows(context.Background()); !errors.Is(err, errSiteDatabaseMissing) {
-		t.Fatalf("registered site with a missing database was hidden: %v", err)
+	panel, err = application.collectHostingAndSupportPanelSnapshot(context.Background(), nil)
+	if err != nil || len(panel.Sites) != 1 || len(panel.UnavailableSites) != 0 {
+		t.Fatalf("unconfirmed binding affected the panel: sites=%+v unavailable=%v error=%v", panel.Sites, panel.UnavailableSites, err)
+	}
+	registry, err = application.buildHostingSnapshot(context.Background())
+	if err != nil || len(registry.Sites) != 1 || !slices.Equal(registry.UnavailableSites, []string{"33.rtmrom77.ru"}) {
+		t.Fatalf("registry sites=%+v unavailable=%v error=%v", registry.Sites, registry.UnavailableSites, err)
+	}
+	if err := application.withServerControlDatabaseWrite(context.Background(), "confirm-unavailable-site", func(database *sql.DB) error {
+		_, err := database.Exec(`INSERT INTO domain_registration_claims(domain,token,kind,confirmed_at) VALUES(?, '', 'registration', ?)`, "33.rtmrom77.ru", time.Now().UTC().Format(time.RFC3339))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	panel, err = application.collectHostingAndSupportPanelSnapshot(context.Background(), nil)
+	if err != nil || !slices.Equal(panel.UnavailableSites, []string{"33.rtmrom77.ru"}) {
+		t.Fatalf("confirmed site availability was lost: %v %v", panel.UnavailableSites, err)
+	}
+}
+
+func TestAutomaticBillingWaitsForMissingSiteBeforeFirstPanelSnapshot(t *testing.T) {
+	application := newPartitionedTestApplication(t)
+	application.emailDelivery = make(chan mailout.DeliveryJob, 2)
+	ctx := context.Background()
+	const healthy = "healthy.example.org"
+	const unavailable = "unavailable.example.org"
+	const email = "customer@example.org"
+	for _, domain := range []string{healthy, unavailable} {
+		if err := application.createManagedSite(ctx, domain, email, "password", 8<<20); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := application.withServerControlDatabaseWrite(ctx, "set-up-billing", func(database *sql.DB) error {
+		store := hostingandsupport.Store{DB: database}
+		if _, err := store.SaveServerExpensePolicy(ctx, expenses.ServerPolicy{
+			InstallationID: "local", Mode: expenses.ModeActual, ActualMonthlyExpenseMinor: 100, Currency: "EUR",
+		}); err != nil {
+			return err
+		}
+		customer, err := store.EnsureBillingCustomer(ctx, email, nil)
+		if err != nil {
+			return err
+		}
+		return store.SaveBillingCustomerSchedule(ctx, customer.ID, 23, 7, "UTC")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := application.siteDatabaseRouter.ForgetDomain(ctx, unavailable); err != nil {
+		t.Fatal(err)
+	}
+	filename := filepath.Join(siteDatabaseRootPath(application.serverControlDBPath()), stableSiteID(unavailable), "content.db")
+	if err := os.Rename(filename, filename+".offline"); err != nil {
+		t.Fatal(err)
+	}
+	partial, err := application.collectHostingAndSupportPanelSnapshot(ctx, nil)
+	if err != nil || !slices.Equal(partial.UnavailableSites, []string{unavailable}) || len(partial.Sites) != 1 || partial.Sites[0].Domain != healthy {
+		t.Fatalf("partial panel sites=%v unavailable=%v err=%v", len(partial.Sites), partial.UnavailableSites, err)
+	}
+	invoiceDate := time.Date(2026, 11, 23, 10, 0, 0, 0, time.UTC)
+	runBilling := func(snapshot hostingAndSupportPanelSnapshot, now time.Time) []hostingandsupport.Invoice {
+		t.Helper()
+		var invoices []hostingandsupport.Invoice
+		if err := application.withServerControlDatabaseWrite(ctx, "run-automatic-billing", func(database *sql.DB) error {
+			store := hostingandsupport.Store{DB: database}
+			application.runAutomaticBillingOnce(ctx, store, snapshot, now)
+			var err error
+			invoices, err = store.InvoiceSnapshot(ctx)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return invoices
+	}
+	if invoices := runBilling(partial, invoiceDate); len(invoices) != 0 {
+		t.Fatalf("partial snapshot reserved the invoice cycle: %v", invoices)
+	}
+	if err := os.Rename(filename+".offline", filename); err != nil {
+		t.Fatal(err)
+	}
+	// Reattach the restored partition after explicitly closing it for the test.
+	siteContext := contextWithSiteDatabaseCreation(contextWithDomain(ctx, unavailable))
+	var adminCount int
+	if err := application.db.QueryRowContext(siteContext, `SELECT COUNT(1) FROM users WHERE domain=? AND is_admin=1`, unavailable).Scan(&adminCount); err != nil || adminCount != 1 {
+		t.Fatalf("restored account count=%d err=%v", adminCount, err)
+	}
+	complete, err := application.collectHostingAndSupportPanelSnapshot(ctx, nil)
+	if err != nil || len(complete.UnavailableSites) != 0 || len(complete.Sites) != 2 {
+		t.Fatalf("restored panel sites=%v unavailable=%v err=%v", len(complete.Sites), complete.UnavailableSites, err)
+	}
+	for attempt := 1; attempt <= 2; attempt++ {
+		invoices := runBilling(complete, invoiceDate.Add(time.Duration(attempt)*time.Hour))
+		if len(invoices) != 1 || len(invoices[0].Lines) != 2 || invoices[0].CustomerEmail != email {
+			t.Fatalf("want one invoice with both sites: %v", invoices)
+		}
+		var domains []string
+		for _, line := range invoices[0].Lines {
+			if line.TotalAmountMinor <= 0 {
+				t.Fatalf("site %q was not charged: %+v", line.Domain, line)
+			}
+			domains = append(domains, line.Domain)
+		}
+		slices.Sort(domains)
+		if !slices.Equal(domains, []string{healthy, unavailable}) {
+			t.Fatalf("invoice domains = %v", domains)
+		}
+	}
+}
+
+func TestDeleteTemporarySiteClearsPartitionedRegistry(t *testing.T) {
+	application := newPartitionedTestApplication(t)
+	ctx := context.Background()
+	const domain = "temporary.example.org"
+	if err := application.createManagedSite(ctx, domain, "owner@example.org", "test", 8<<20); err != nil {
+		t.Fatal(err)
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		if err := application.deleteDemoManagedSiteWithoutBackup(ctx, domain); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var count int
+	if err := application.withServerControlDatabaseRead(ctx, "check-temporary-site-registry", func(db *sql.DB) error {
+		return db.QueryRow(`SELECT COUNT(*) FROM site_registry WHERE domain=?`, domain).Scan(&count)
+	}); err != nil || count != 0 {
+		t.Fatalf("deleted site has %d technical bindings: %v", count, err)
 	}
 }
 
@@ -35179,7 +35318,6 @@ func BenchmarkPublicPublished(b *testing.B) {
 	application := &App{storagePath: b.TempDir(), publicStreamer: publicsite.NewStreamer()}
 	application.storageRealRoot = application.storagePath
 	application.publicCatalog = publicsite.NewCatalog(application.storagePath, stop.Done())
-	application.guestStaticHTMLCache = startGuestStaticHTMLCacheWorker(stop, 8<<20)
 	if err := publicsite.Write(application.storagePath, publicsite.Policy{Domain: "example.org"}); err != nil {
 		b.Fatal(err)
 	}
@@ -35254,7 +35392,6 @@ func TestPublicStaticTrustedLoadWithoutCookiesOrSQL(t *testing.T) {
 	}
 	application.db = panicSQLExecutor{t: t}
 	// A stalled optional renderer must not be contacted by a public request.
-	application.guestStaticHTMLCache = make(chan guestStaticHTMLCacheRequest)
 	application.securityAnalytics = make(chan siteAnalyticsEvent, 1)
 	application.securityAnalytics <- siteAnalyticsEvent{}
 	handler := application.siteHTTPHandler(http.HandlerFunc(application.route))
@@ -35332,7 +35469,6 @@ func BenchmarkPublicHTTP(b *testing.B) {
 					b.Fatal(err)
 				}
 				if stalled {
-					application.guestStaticHTMLCache = make(chan guestStaticHTMLCacheRequest)
 					application.securityAnalytics = make(chan siteAnalyticsEvent, 1)
 					application.securityAnalytics <- siteAnalyticsEvent{}
 				}
@@ -37640,10 +37776,10 @@ func TestPublishedAdministratorSessionTracksLoginRenewalAndLogout(t *testing.T) 
 	}
 }
 
-func TestPublicRAMServingPreparesOrdinaryPagesAndResources(t *testing.T) {
+func TestPublicDiskServingStreamsPagesAndResources(t *testing.T) {
 	root := t.TempDir()
 	domain := "ram.example"
-	application := &App{storagePath: root, storageRealRoot: root, publicBoundary: true, publicStaticMode: publicsite.StaticSnapshot, publicRAMCacheBytes: 1 << 20, publicStreamer: publicsite.NewStreamer(), db: panicSQLExecutor{t: t}}
+	application := &App{storagePath: root, storageRealRoot: root, publicBoundary: true, publicStreamer: publicsite.NewStreamer(), db: panicSQLExecutor{t: t}}
 	staticDirectory := filepath.Join(root, "storage", "static", domainStorageName(domain))
 	filesDirectory := filepath.Join(root, "storage", "files", domainStorageName(domain))
 	for _, directory := range []string{staticDirectory, filesDirectory} {
@@ -37651,18 +37787,12 @@ func TestPublicRAMServingPreparesOrdinaryPagesAndResources(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for filename, body := range map[string]string{filepath.Join(staticDirectory, "index.html"): "<html><head></head><body>public RAM</body></html>", filepath.Join(staticDirectory, "style.css"): "body {color:green}", filepath.Join(filesDirectory, "app.js"): "console.log('ready')", filepath.Join(filesDirectory, "manual.txt"): "public manual", filepath.Join(filesDirectory, "archive.zip"): "public archive"} {
+	for filename, body := range map[string]string{filepath.Join(staticDirectory, "index.html"): "<html><head></head><body>public page</body></html>", filepath.Join(staticDirectory, "style.css"): "body {color:green}", filepath.Join(filesDirectory, "app.js"): "console.log('ready')", filepath.Join(filesDirectory, "manual.txt"): "public manual", filepath.Join(filesDirectory, "archive.zip"): "public archive" + strings.Repeat("x", 2<<20)} {
 		if err := os.WriteFile(filename, []byte(body), 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
 	policy := publicsite.Policy{Domain: domain, Layouts: map[string]string{"/index.html": "layout"}, ResourcePaths: map[string]string{"/app.js": "app.js"}, ResourceTypes: map[string]string{"/app.js": "application/javascript"}, Files: []publicsite.FileRule{{Name: "manual.txt", Mode: "public"}, {Name: "archive.zip", Mode: "public"}, {Name: "private.txt", Mode: "token"}}}
-	if err := application.preparePublicRAMSources(&policy); err != nil {
-		t.Fatal(err)
-	}
-	if policy.PreparedPages["/"] == "" || policy.PreparedPages["/style.css"] == "" || policy.PreparedFiles["app.js"] == "" {
-		t.Fatal("ordinary publication has no immutable versions")
-	}
 	if err := publicsite.Write(root, policy); err != nil {
 		t.Fatal(err)
 	}
@@ -37672,12 +37802,7 @@ func TestPublicRAMServingPreparesOrdinaryPagesAndResources(t *testing.T) {
 	if err := application.publicCatalog.SetMemory(true); err != nil {
 		t.Fatal(err)
 	}
-	for _, filename := range []string{filepath.Join(staticDirectory, "index.html"), filepath.Join(staticDirectory, "style.css"), filepath.Join(filesDirectory, "app.js"), filepath.Join(filesDirectory, "manual.txt"), filepath.Join(filesDirectory, "archive.zip")} {
-		if err := os.Remove(filename); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for pathname, expected := range map[string]string{"/": "public RAM", "/style.css": "body {color:green}", "/app.js": "console.log('ready')", "/p/manual.txt": "public manual", "/p/archive.zip": "public archive"} {
+	for pathname, expected := range map[string]string{"/": "public page", "/style.css": "body {color:green}", "/app.js": "console.log('ready')", "/p/manual.txt": "public manual", "/p/archive.zip": "public archive"} {
 		request := httptest.NewRequest(http.MethodGet, "https://"+domain+pathname, nil)
 		request.Header.Set("Accept-Language", "en")
 		response := httptest.NewRecorder()
@@ -37685,12 +37810,16 @@ func TestPublicRAMServingPreparesOrdinaryPagesAndResources(t *testing.T) {
 			t.Fatalf("%s: %d %s", pathname, response.Code, response.Body.String())
 		}
 		if downloadableAssetName(pathname) && response.Header().Get("X-SiteBrush-Download-Complete") != "1" {
-			t.Fatal("RAM download was not observed", pathname)
+			t.Fatal("file download was not observed", pathname)
 		}
 		if pathname == "/" && !strings.Contains(response.Body.String(), "visitor.js") {
-			t.Fatal("prepared bootstrap missing")
+			t.Fatal("visitor bootstrap missing")
 		}
-		request.Header.Set("If-None-Match", response.Header().Get("ETag"))
+		if etag := response.Header().Get("ETag"); etag != "" {
+			request.Header.Set("If-None-Match", etag)
+		} else {
+			request.Header.Set("If-Modified-Since", response.Header().Get("Last-Modified"))
+		}
 		cached := httptest.NewRecorder()
 		if !application.servePublicPublished(cached, request, false) || cached.Code != http.StatusNotModified || cached.Body.Len() != 0 {
 			t.Fatalf("conditional %s: %d", pathname, cached.Code)
@@ -37701,14 +37830,39 @@ func TestPublicRAMServingPreparesOrdinaryPagesAndResources(t *testing.T) {
 		request.Header.Set("Range", scenario.rangeHeader)
 		response := httptest.NewRecorder()
 		application.servePublicPublished(response, request, false)
+		if scenario.method == http.MethodHead && (response.Code != http.StatusOK || response.Body.Len() != 0) {
+			t.Fatalf("HEAD returned %d with %d body bytes", response.Code, response.Body.Len())
+		}
+		if scenario.rangeHeader != "" && (response.Code != http.StatusPartialContent || response.Body.String() != "pub") {
+			t.Fatalf("range returned %d with %q", response.Code, response.Body.String())
+		}
 		if response.Header().Get("X-SiteBrush-Download-Complete") != "" {
-			t.Fatal("partial RAM download was observed", scenario)
+			t.Fatal("partial file download was observed", scenario)
 		}
 	}
 	broken := &interruptedDownloadWriter{header: make(http.Header)}
 	application.servePublicPublished(broken, httptest.NewRequest("GET", "https://"+domain+"/p/archive.zip", nil), false)
 	if broken.Header().Get("X-SiteBrush-Download-Complete") != "" {
-		t.Fatal("broken RAM download was observed")
+		t.Fatal("broken file download was observed")
+	}
+
+	pageRequest := httptest.NewRequest(http.MethodGet, "https://"+domain+"/", nil)
+	initial := httptest.NewRecorder()
+	application.servePublicPublished(initial, pageRequest, false)
+	if initial.Header().Get("ETag") == "" {
+		t.Fatal("published page lacks a validator")
+	}
+	pageRequest.Header.Set("If-None-Match", initial.Header().Get("ETag"))
+	index := filepath.Join(staticDirectory, "index.html")
+	if err := os.WriteFile(index, []byte("<html><body>updated page</body></html>"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := application.publicCatalog.Reload(domain); err != nil {
+		t.Fatal(err)
+	}
+	updated := httptest.NewRecorder()
+	if !application.servePublicPublished(updated, pageRequest, false) || updated.Code != http.StatusOK || !strings.Contains(updated.Body.String(), "updated page") {
+		t.Fatalf("new publication used old bytes: %d %s", updated.Code, updated.Body.String())
 	}
 
 	private := httptest.NewRecorder()
@@ -37720,24 +37874,13 @@ func TestPublicRAMServingPreparesOrdinaryPagesAndResources(t *testing.T) {
 	}
 	blocked := httptest.NewRecorder()
 	if application.servePublicPublished(blocked, httptest.NewRequest("GET", "https://"+domain+"/", nil), false) && blocked.Code == http.StatusOK {
-		t.Fatal("blocked site used cached body")
+		t.Fatal("blocked site served a page")
 	}
 }
 
-func TestPublicRAMConfigurationReachesChildren(t *testing.T) {
-	configuration := serverRunConfig{PublicStaticMode: publicsite.StaticSnapshot, PublicRAMCacheBytes: 512 << 20}
-	if actual := publicRuntimeEnvironment(configuration); !reflect.DeepEqual(actual, []string{"SITEBRUSH_PUBLIC_STATIC_MODE=snapshot", "SITEBRUSH_PUBLIC_RAM_CACHE_MIB=512"}) {
-		t.Fatal(actual)
-	}
-	application := &App{publicProxy: true, publicRAMCacheBytes: 512 << 20}
-	if application.publicRuntimeOptions().RAMCacheBytes != 0 {
-		t.Fatal("application proxy allocated another public RAM cache")
-	}
-}
-
-func TestPublicRAMDiscoveryRejectsEscapesWithoutBlockingHealthyPages(t *testing.T) {
+func TestPublicDiskDiscoveryRejectsEscapesWithoutBlockingHealthyPages(t *testing.T) {
 	root := t.TempDir()
-	application := &App{storagePath: root, storageRealRoot: root, publicStaticMode: publicsite.StaticSnapshot, publicRAMCacheBytes: 1 << 20}
+	application := &App{storagePath: root, storageRealRoot: root}
 	domain := "manifest.example"
 	static := filepath.Join(root, "storage", "static", domainStorageName(domain))
 	if err := os.MkdirAll(static, 0700); err != nil {
@@ -37754,67 +37897,25 @@ func TestPublicRAMDiscoveryRejectsEscapesWithoutBlockingHealthyPages(t *testing.
 		t.Skip("symlink unavailable:", err)
 	}
 	policy := publicsite.Policy{Domain: domain, Layouts: map[string]string{"/": "layout"}}
-	if err := application.preparePublicRAMSources(&policy); err != nil {
-		t.Fatal("optional escape blocked publication", err)
-	}
-	if policy.PreparedPages["/"] == "" || policy.PreparedPages["/escape.css"] != "" {
-		t.Fatal("source manifest crossed its site root", policy.PreparedPages)
-	}
-	if err := os.WriteFile(filepath.Join(static, "index.html"), []byte("<html>unpublished change</html>"), 0600); err != nil {
-		t.Fatal(err)
-	}
 	if err := publicsite.Write(root, policy); err != nil {
 		t.Fatal(err)
 	}
 	stop := make(chan struct{})
 	defer close(stop)
 	catalog := publicsite.NewCatalog(root, stop, application.publicRuntimeOptions())
-	if err := catalog.SetMemory(true); err == nil {
-		t.Fatal("source changed after publication fingerprint was admitted")
-	}
-}
-
-func TestPublicRAMPublicationAcknowledgesReadyBodiesAndRevocation(t *testing.T) {
-	application, database := newTestApplication(t)
-	application.publicStaticMode = publicsite.StaticSnapshot
-	application.publicRAMCacheBytes = 1 << 20
-	stop := make(chan struct{})
-	defer close(stop)
-	application.publicCatalog = publicsite.NewCatalog(application.storagePath, stop, application.publicRuntimeOptions())
-	if err := application.publicCatalog.SetMemory(true); err != nil {
+	if err := catalog.SetMemory(true); err != nil {
 		t.Fatal(err)
 	}
-	application.startPublicPublication(stop)
-	for _, body := range []string{"<html><head></head><body>first generation</body></html>", "<html><head></head><body>second generation</body></html>"} {
-		if err := application.publicPublicationRequest("protect", "localhost"); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := database.Exec(`INSERT OR REPLACE INTO published_pages(domain,path,title,html) VALUES('localhost','/','Published',?)`, body); err != nil {
-			t.Fatal(err)
-		}
-		application.writePublishedStaticHTML("localhost", "/", body)
-		blocked := httptest.NewRecorder()
-		if application.servePublicPublished(blocked, httptest.NewRequest("GET", "http://localhost/", nil), false) && blocked.Code == http.StatusOK {
-			t.Fatal("publication barrier returned a cached body")
-		}
-		if err := application.publicPublicationRequest("unprotect", "localhost"); err != nil {
-			t.Fatal(err)
-		}
-		response := httptest.NewRecorder()
-		request := httptest.NewRequest("GET", "http://localhost/", nil)
-		if !application.servePublicPublished(response, request, false) || response.Code != http.StatusOK || !strings.Contains(response.Body.String(), strings.TrimSuffix(strings.TrimPrefix(body, "<html><head></head><body>"), "</body></html>")) {
-			t.Fatal("acknowledged publication is stale", response.Code, response.Body.String())
-		}
-		stats, err := application.publicCatalog.RAMStats(nil)
-		if err != nil || stats.Bodies == 0 {
-			t.Fatal("publication did not prepare RAM", stats, err)
-		}
+	decision := catalog.Lookup(publicsite.Lookup{Host: domain, Path: "/escape.css"})
+	if file, err := catalog.OpenPublished(decision, "escape.css", ""); err == nil {
+		file.Close()
+		t.Fatal("opened file outside the site root")
 	}
 }
 
-func TestPublicRAMMalformedImportedRouteDoesNotBlockStartup(t *testing.T) {
+func TestPublicDiskMalformedImportedRouteDoesNotBlockStartup(t *testing.T) {
 	root := t.TempDir()
-	application := &App{storagePath: root, storageRealRoot: root, publicStaticMode: publicsite.StaticSnapshot, publicRAMCacheBytes: 1 << 20, publicStreamer: publicsite.NewStreamer(), publicBoundary: true, db: panicSQLExecutor{t: t}}
+	application := &App{storagePath: root, storageRealRoot: root, publicStreamer: publicsite.NewStreamer(), publicBoundary: true, db: panicSQLExecutor{t: t}}
 	for _, domain := range []string{"kavtrans.sitebrush.ru", "portnov.sitebrush.ru", "sitebrush.ru"} {
 		static := filepath.Join(root, "storage", "static", domainStorageName(domain))
 		if err := os.MkdirAll(static, 0700); err != nil {
@@ -37826,9 +37927,6 @@ func TestPublicRAMMalformedImportedRouteDoesNotBlockStartup(t *testing.T) {
 			}
 		}
 		policy := publicsite.Policy{Domain: domain, Layouts: map[string]string{"/": "root", "/index.php/index.php/gornolyzhnye_kurorty_kavkaza.php": "missing"}}
-		if err := application.preparePublicRAMSources(&policy); err != nil {
-			t.Fatal("missing optional route blocked policy", domain, err)
-		}
 		if err := publicsite.Write(root, policy); err != nil {
 			t.Fatal(err)
 		}
@@ -38292,32 +38390,13 @@ func TestServerSoftwarePublicResponsesRespectStealthWithoutSQL(t *testing.T) {
 	}
 }
 
-func TestPublicRAMFingerprintPublicationKeepsAdministratorIPRules(t *testing.T) {
-	root := t.TempDir()
-	application := &App{storagePath: root, storageRealRoot: root, publicStaticMode: publicsite.StaticSnapshot, publicRAMCacheBytes: 1 << 20}
-	policy := publicsite.Policy{Domain: "vz.sitebrush.com", Layouts: map[string]string{"/": ""}, AllowedIPs: []string{"192.0.2.1"}}
-	filename := filepath.Join(application.domainStaticDir(policy.Domain), "index.html")
-	if err := os.MkdirAll(filepath.Dir(filename), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filename, []byte("<html><body>public</body></html>"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := application.preparePublicRAMSources(&policy); err != nil {
-		t.Fatal(err)
-	}
-	if policy.PreparedPages["/"] == "" || len(policy.AllowedIPs) != 1 || policy.AllowedIPs[0] != "192.0.2.1" {
-		t.Fatal("fingerprints or administrator rules changed", policy.PreparedPages)
-	}
-}
-
 // The proxy backend is deliberately held while both listeners share one Front.
 // This reproduces the original transport/Host combination without load sleeps.
 func TestLoopbackEntryAndHTTPSStaticSurviveBlockedBackend(t *testing.T) {
 	stop := make(chan struct{})
 	defer close(stop)
 	root := t.TempDir()
-	application := &App{storagePath: root, storageRealRoot: root, publicBoundary: true, publicStaticMode: publicsite.StaticSnapshot, publicRAMCacheBytes: 1 << 20, publicStreamer: publicsite.NewStreamer(), db: panicSQLExecutor{t: t}}
+	application := &App{storagePath: root, storageRealRoot: root, publicBoundary: true, publicStreamer: publicsite.NewStreamer(), db: panicSQLExecutor{t: t}}
 	filename := filepath.Join(application.domainStaticDir("sitebrush.com"), "index.html")
 	if err := os.MkdirAll(filepath.Dir(filename), 0700); err != nil {
 		t.Fatal(err)
@@ -38326,9 +38405,6 @@ func TestLoopbackEntryAndHTTPSStaticSurviveBlockedBackend(t *testing.T) {
 		t.Fatal(err)
 	}
 	policy := publicsite.Policy{Domain: "sitebrush.com", ServerOwner: true, Layouts: map[string]string{"/": ""}}
-	if err := application.preparePublicRAMSources(&policy); err != nil {
-		t.Fatal(err)
-	}
 	if err := publicsite.Write(root, policy); err != nil {
 		t.Fatal(err)
 	}
@@ -38446,7 +38522,7 @@ func TestLoopbackEntryAndHTTPSStaticSurviveBlockedBackend(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if report.Stages[requesttiming.LocalIPEntry].Count != 32 || report.Stages[requesttiming.UnknownHost].Count != 32 || report.Stages[requesttiming.PublicStaticRAM].Count != 32 {
+	if report.Stages[requesttiming.LocalIPEntry].Count != 32 || report.Stages[requesttiming.UnknownHost].Count != 32 || report.Stages[requesttiming.PublicStaticFile].Count != 32 {
 		t.Fatal("paths were not measured independently")
 	}
 }
@@ -38885,5 +38961,139 @@ func TestServerSettingsContextAndPagedCatalogControls(t *testing.T) {
 	if strings.Contains(script, "function filterInstallations()") ||
 		!strings.Contains(script, "form.requestSubmit()") {
 		t.Fatal("catalog must reload the requested server-side filter, not search a 40-row DOM subset")
+	}
+}
+
+func TestPublicPolicyReturnsToNetChan(t *testing.T) {
+	var transport publicPolicyTransport
+	now := time.Unix(100, 0)
+	failed := errors.New("peer disconnected")
+	netChan, local := 0, 0
+	reconnect := func() error { netChan++; return failed }
+	fallback := func() error { local++; return nil }
+	if err := transport.exchange(now, reconnect, fallback); err != nil {
+		t.Fatal(err)
+	}
+	if err := transport.exchange(now.Add(5*time.Second), reconnect, fallback); err != nil {
+		t.Fatal(err)
+	}
+	failed = nil
+	if err := transport.exchange(now.Add(30*time.Second), reconnect, fallback); err != nil {
+		t.Fatal(err)
+	}
+	if netChan != 2 || local != 2 || !transport.retryNetChanAt.IsZero() {
+		t.Fatalf("NetChan=%d fallback=%d next=%s", netChan, local, transport.retryNetChanAt)
+	}
+}
+
+func TestUpdateNotificationRetriesLatestStatus(t *testing.T) {
+	statuses := make(chan string)
+	stop := make(chan struct{})
+	finished := make(chan struct{})
+	deliveries := make(chan string, 2)
+	go func() {
+		defer close(finished)
+		attempts := 0
+		(&App{}).deliverUpdateNotificationStatuses(statuses, stop, 50*time.Millisecond, func(request appupdate.Request) error {
+			attempts++
+			deliveries <- request.Detail
+			if attempts == 1 {
+				return &appupdate.ContactTransportError{Stage: "netchan-dial", Cause: netchan.ErrChannelClosed}
+			}
+			return nil
+		})
+	}()
+	defer func() { close(stop); <-finished }()
+	statuses <- "offline"
+	select {
+	case first := <-deliveries:
+		if !strings.Contains(first, "offline") {
+			t.Fatal(first)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("first status was never sent")
+	}
+	statuses <- ""
+	select {
+	case latest := <-deliveries:
+		if latest != `{"code":"","detail":""}` {
+			t.Fatal(latest)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("latest status was lost")
+	}
+}
+
+func TestPublicPolicyOnlyMarksAcceptedHeartbeatsQuiet(t *testing.T) {
+	front := &publicsite.Front{Policy: func(encoded []byte) ([]byte, error) {
+		var change publicsite.Change
+		if err := json.Unmarshal(encoded, &change); err != nil {
+			return nil, err
+		}
+		if change.Address == "stale" {
+			return nil, errors.New("publisher changed")
+		}
+		return nil, nil
+	}}
+	handle := localPublicPolicyGuest(front, "secret", nil)
+	for _, test := range []struct {
+		action, address, secret string
+		status                  int
+		quiet                   bool
+	}{
+		{"enable", "current", "secret", http.StatusNoContent, true},
+		{"refresh", "current", "secret", http.StatusNoContent, false},
+		{"enable", "stale", "secret", http.StatusServiceUnavailable, false},
+		{"enable", "current", "forged", http.StatusNotFound, false},
+	} {
+		encoded, err := json.Marshal(publicsite.Change{Action: test.action, Address: test.address})
+		if err != nil {
+			t.Fatal(err)
+		}
+		quiet := false
+		request := httptest.NewRequest(http.MethodPost, publicPolicyContactPath, bytes.NewReader(encoded))
+		request.RemoteAddr = "127.0.0.1:12345"
+		request.Header.Set(publicsite.InternalHeader, test.secret)
+		request = request.WithContext(context.WithValue(request.Context(), publicPolicyHeartbeatKey{}, &quiet))
+		response := httptest.NewRecorder()
+		if !handle(response, request) || response.Code != test.status || quiet != test.quiet {
+			t.Fatalf("%+v: status=%d quiet=%t", test, response.Code, quiet)
+		}
+	}
+}
+
+func TestAnnouncementWaitsForDiscoveredCentralKey(t *testing.T) {
+	t.Setenv("SITEBRUSH_NETCHAN_TLS_PUBLIC_KEY_SITEBRUSH_COM", "")
+	publicKey, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := make(chan struct{})
+	defer close(stop)
+	requests := make(chan chan<- centralNetChanIdentityResponse)
+	application := &App{centralNetChanIdentity: &centralNetChanIdentityProcess{requests: requests, done: stop}}
+	first := make(chan struct{})
+	go func() {
+		select {
+		case reply := <-requests:
+			reply <- centralNetChanIdentityResponse{err: errCentralNetChanIdentityMissing}
+			close(first)
+		case <-stop:
+			return
+		}
+		select {
+		case reply := <-requests:
+			reply <- centralNetChanIdentityResponse{publicKey: publicKey}
+		case <-stop:
+		}
+	}()
+	key, err := application.waitForAnnouncementIdentity(stop)
+	if err != nil || !key.Equal(publicKey) {
+		t.Fatalf("verified key was not returned: %v", err)
+	}
+	select {
+	case <-first:
+	default:
+		t.Fatal("discovery was bypassed")
 	}
 }

@@ -35,7 +35,7 @@ const (
 	HandlerComplete
 	BodyWrite
 	HTTP1ResponseComplete
-	PublicStaticRAM
+
 	PublicStaticFile
 	UnknownHost
 	LocalIPEntry
@@ -54,7 +54,7 @@ const (
 )
 
 func (stage Stage) String() string {
-	return [...]string{"accepted_to_request", "front_state", "domain", "policy", "attack_guard", "throttle_guard", "public_handler", "first_write", "certificate", "attack_queue", "attack_work", "throttle_queue", "throttle_work", "proxy_metadata", "proxy_backend", "handler_complete", "body_write", "http1_response_complete", "public_static_ram", "public_static_file", "unknown_host", "local_ip_entry", "proxy_application", "upgrade_session_lifetime", "server_settings_snapshot", "server_settings_view", "server_settings_render", "control_db_queue", "control_db_execution", "site_db_queue", "site_db_execution", "files_list", "files_render"}[stage]
+	return [...]string{"accepted_to_request", "front_state", "domain", "policy", "attack_guard", "throttle_guard", "public_handler", "first_write", "certificate", "attack_queue", "attack_work", "throttle_queue", "throttle_work", "proxy_metadata", "proxy_backend", "handler_complete", "body_write", "http1_response_complete", "public_static_file", "unknown_host", "local_ip_entry", "proxy_application", "upgrade_session_lifetime", "server_settings_snapshot", "server_settings_view", "server_settings_render", "control_db_queue", "control_db_execution", "site_db_queue", "site_db_execution", "files_list", "files_render"}[stage]
 }
 
 type HTTPMetrics struct {
@@ -81,9 +81,8 @@ type HTTPCall struct {
 const httpCallsLimit = 512
 
 type Event struct {
-	Status     int
-	RAMReason  string
-	RAM        RAMMetrics
+	Status int
+
 	connection net.Conn
 	transition bool
 	state      http.ConnState
@@ -96,12 +95,6 @@ type Event struct {
 	Present    uint64
 }
 
-type RAMMetrics struct {
-	Reasons [15]uint64 `json:"reasons"`
-	Hits    uint64     `json:"hits"`
-	Misses  uint64     `json:"misses"`
-}
-
 type Counter struct {
 	Stage    string
 	Count    uint64
@@ -112,9 +105,9 @@ type Counter struct {
 }
 
 type Report struct {
-	Started          time.Time
-	Finished         time.Time
-	RAM              RAMMetrics
+	Started  time.Time
+	Finished time.Time
+
 	HTTP             HTTPMetrics
 	Stages           [stageCount]Counter
 	DroppedMinimum   uint64
@@ -261,16 +254,6 @@ func (collector *Collector) run() {
 }
 
 func (report *Report) record(event Event) {
-	report.RAM.Hits += event.RAM.Hits
-	report.RAM.Misses += event.RAM.Misses
-	if event.RAM.Misses != 0 {
-		for index, reason := range RAMMissReasons() {
-			if reason == event.RAMReason {
-				report.RAM.Reasons[index] += event.RAM.Misses
-				break
-			}
-		}
-	}
 	report.HTTP.Requests += event.HTTP.Requests
 	report.HTTP.Received += event.HTTP.Received
 	report.HTTP.Sent += event.HTTP.Sent
@@ -676,8 +659,4 @@ func (body *countedBody) Read(destination []byte) (int, error) {
 	count, err := body.ReadCloser.Read(destination)
 	body.metrics.Received += uint64(max(count, 0))
 	return count, err
-}
-
-func RAMMissReasons() [15]string {
-	return [15]string{"disabled", "restricted", "missing_generation", "stale_generation", "no_prepared_object", "missing_version", "missing_source", "too_large", "variant", "budget", "personalized", "method", "version_mismatch", "resource_mismatch", ""}
 }

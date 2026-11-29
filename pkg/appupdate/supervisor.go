@@ -439,10 +439,16 @@ func Run(options Options, stop <-chan struct{}) error {
 					response.Error = "invalid notification status"
 					break
 				}
-				state.NotificationCode, state.NotificationError = notice.Code, notice.Detail
-				if err := atomicJSON(store, "state.json", state); err != nil {
-					response.Error = err.Error()
+				if state.NotificationCode == notice.Code && state.NotificationError == notice.Detail {
+					break
 				}
+				next := state
+				next.NotificationCode, next.NotificationError = notice.Code, notice.Detail
+				if err := atomicJSON(store, "state.json", next); err != nil {
+					response.Error = err.Error()
+					break
+				}
+				state = next
 				response.State = state
 			case "attach":
 				if request.Child == nil {

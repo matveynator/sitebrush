@@ -75,7 +75,6 @@ func TestHTTP1CompletionIncludesFinalBufferedWrite(t *testing.T) {
 	listener.connections <- &heldTimingConnection{Conn: serverSide, writing: writing, release: release}
 	idle := make(chan struct{}, 1)
 	server := &http.Server{Handler: collector.Middleware(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		MarkRAM(request, true)
 		writer.Write([]byte("prepared"))
 	})), ConnContext: collector.ConnContext, ConnState: func(connection net.Conn, state http.ConnState) {
 		collector.ConnState(connection, state)
@@ -124,7 +123,7 @@ func TestHTTP1CompletionIncludesFinalBufferedWrite(t *testing.T) {
 		t.Fatal("connection did not return idle")
 	}
 	after, err := collector.Snapshot(stop)
-	if err != nil || after.Stages[HTTP1ResponseComplete].Count != 1 || after.Stages[HTTP1ResponseComplete].TotalNS < after.Stages[HandlerComplete].TotalNS || after.RAM.Hits != 1 {
+	if err != nil || after.Stages[HTTP1ResponseComplete].Count != 1 || after.Stages[HTTP1ResponseComplete].TotalNS < after.Stages[HandlerComplete].TotalNS {
 		t.Fatal(after, err)
 	}
 }
@@ -153,16 +152,3 @@ type discardTimingResponse struct{}
 func (discardTimingResponse) Header() http.Header            { return make(http.Header) }
 func (discardTimingResponse) Write(body []byte) (int, error) { return len(body), nil }
 func (discardTimingResponse) WriteHeader(int)                {}
-
-func TestRAMMissReasonUsesExistingObservation(t *testing.T) {
-	var report Report
-	report.record(Event{RAM: RAMMetrics{Misses: 3}, RAMReason: "budget"})
-	for index, reason := range RAMMissReasons() {
-		if reason == "budget" && report.RAM.Reasons[index] != 3 {
-			t.Fatal("miss reason was not aggregated")
-		}
-	}
-	if report.RAM.Misses != 3 {
-		t.Fatal("miss total changed")
-	}
-}

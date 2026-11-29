@@ -48,19 +48,3 @@ func recordConnectionTiming(report, interval *Report, connections map[net.Conn]c
 		delete(connections, event.connection)
 	}
 }
-
-// Only the request's own trace changes; aggregation occurs after serving it.
-func MarkRAM(request *http.Request, hit bool, reason ...string) {
-	measurement, found := request.Context().Value(traceKey{}).(*trace)
-	if !found {
-		return
-	}
-	if hit {
-		measurement.event.RAM.Hits++
-	} else {
-		measurement.event.RAM.Misses++
-		if len(reason) != 0 {
-			measurement.event.RAMReason = reason[0]
-		}
-	}
-}

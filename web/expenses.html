@@ -45,6 +45,8 @@
 
   {{if .Status}}<div class="alert alert-info billing-status" role="alert">{{.Status}}</div>{{end}}
 
+  {{if .UnavailableSites}}<div class="alert alert-warning" role="status">{{index .T "hosting_site_database_unavailable"}} {{range .UnavailableSites}}<span>{{.}}</span> {{end}}</div>{{end}}
+
   <style>
     .expense-simple-page { display: grid; gap: 16px; }
     .expense-simple-toolbar { display: flex; justify-content: space-between; gap: 12px; align-items: end; flex-wrap: wrap; }

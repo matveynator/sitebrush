@@ -35,9 +35,9 @@ func TestRuntimeHistogramBoundsAndTextExport(t *testing.T) {
 	if bound := runtimePercentile([]uint64{0}, []float64{0, 1}, 95); bound != nil {
 		t.Fatal("empty histogram has a percentile")
 	}
-	report := Report{Runtime: &RuntimeReport{Samples: []RuntimeSample{{Counts: map[string]uint64{"/sched/goroutines:goroutines": 42}}}}, RAM: &RAMReport{Hits: 9, Misses: 1}}
+	report := Report{Runtime: &RuntimeReport{Samples: []RuntimeSample{{Counts: map[string]uint64{"/sched/goroutines:goroutines": 42}}}}}
 	text := exportText(report)
-	for _, expected := range []string{"Готовые RAM-ответы", "попаданий: 9", "Планировщик Go", "goroutine всего=42", "runnable=нет данных", "http1_response_complete"} {
+	for _, expected := range []string{"Планировщик Go", "goroutine всего=42", "runnable=нет данных", "http1_response_complete"} {
 		if !strings.Contains(text, expected) {
 			t.Fatal("missing diagnostic", expected)
 		}

@@ -464,17 +464,6 @@ Temporary files are private, unlinked on Unix and marked delete-on-close on Wind
 
 CPU profiles measure sampled processor work, not waiting time. Source line costs identify sampled locations and do not include full source-code text. Heap costs represent sampled retained memory; total allocations are measured process-wide. Timing and traffic counters may be partial under pressure; the interface marks partial reports. Profiled throughput includes profiler overhead.
 
-## Immutable public RAM responses
+## Public file delivery
 
-The default `--public-static-mode=snapshot --public-ram-cache-mib=512` prepares public representations before admitting them to a publication snapshot. `--public-ram-cache-mib=0` disables RAM bodies while preserving the authorized file path. The budget includes staged bodies and retired generations still held by readers; metadata and temporary preparation buffers are separate.
-
-Admission orders candidates across all sites: homepages in the default language, shared dependencies, other homepage languages, remaining pages, and rare files. Updating variants come last. Dependency counts include references shared by distinct pages and CSS imports/fonts; route aliases and dependency cycles do not multiply a page's count. Smaller objects win within a priority. Private and personalized responses remain outside the shared cache.
-
-The profiler shows hit/miss totals, miss reasons and each domain's prepared homepage variants. `budget` means that representation did not fit; `variant`, `missing_version`, `missing_source`, `too_large` and `restricted` identify different causes. `rootMiss` describes missing variants; a listed root variant is available even if other variants could not fit. These observations use the existing timing event, without another synchronous request contact.
-
-Admission happens during publication; live generations have no visitor-driven LRU and cannot evict bytes still borrowed by a request. A later publication can reuse existing bodies. New bodies may use the authorized file path while older generations occupy the budget. Compare budgets 0 and 512 on the same published domain, file, protocol and concurrency. Functional regressions do not require a load run; throughput and client latency acceptance remain measurements on the target server.
-
-
-Ordinary non-frozen, non-versioned legacy policies can recover missing source fingerprints while a publication generation is prepared. HTML reuses its existing preparation digest; other eligible files use bounded reads beneath `os.Root`. Recovery is generation-local and never rewrites policy JSON from the public process. The next normal policy publication records durable fingerprints. Existing fingerprints must match; checkpoint/frozen policies never recover from live files. Administrator IP trust entries do not make ordinary public content private. Site privacy and access checks still precede RAM delivery.
-
-The profiler separates persisted policy metadata from generation recovery: freeze/version/private/pending/stealth flags, administrator/server IP-rule counts, manifest presence and recovered page/file counts. It exposes no addresses, credentials or source hashes. Check the versions/PIDs of both serving processes after updating; the new preparation logic must run in the public process to recover its legacy generations. For response anomaly sampling see [the diagnostic client](scripts/publicload/readme.md).
+Published files stream from the site's confined filesystem root using the Go standard library. The public process retains authorization rules and root handles. HTML service elements such as the visitor menu are inserted while streaming. See the [load measurement guide](scripts/publicload/readme.md).

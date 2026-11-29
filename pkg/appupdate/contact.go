@@ -234,9 +234,9 @@ func tlsIdentity(store *os.Root, create bool) (*tls.Config, error) {
 // Exchange returns through a consumer-owned reply channel. No network request
 // can acquire ownership of an operation simply by supplying a callback address.
 func Exchange(storagePath string, request Request, stop <-chan struct{}, observers ...func(ContactEvent)) (Response, error) {
-	var diagnostics *contactDiagnostics
-	if len(observers) != 0 && observers[0] != nil {
-		diagnostics = &contactDiagnostics{address: Address(storagePath), observe: observers[0], failures: make(chan error, 16), stop: stop}
+	diagnostics := &contactDiagnostics{address: Address(storagePath), failures: make(chan error, 16), stop: stop}
+	if len(observers) != 0 {
+		diagnostics.observe = observers[0]
 	}
 	select {
 	case <-stop:
@@ -254,9 +254,9 @@ func Exchange(storagePath string, request Request, stop <-chan struct{}, observe
 		diagnostics.record("identity-unavailable", err)
 		return Response{}, err
 	}
-	connectionConfig := netchan.Config{Capacity: 4, TLS: configuration}
-	if diagnostics != nil {
-		connectionConfig.Transports = []transport.Driver{diagnosticContactDriver{diagnostics: diagnostics}}
+	connectionConfig := netchan.Config{
+		Capacity: 4, TLS: configuration,
+		Transports: []transport.Driver{diagnosticContactDriver{diagnostics: diagnostics}},
 	}
 	connection, err := netchan.Dial[wireRequest](Address(storagePath), connectionConfig)
 	if err != nil {
@@ -300,6 +300,16 @@ func Exchange(storagePath string, request Request, stop <-chan struct{}, observe
 	// "channel closed". A transient transport error can be retried by
 	// NetChan, so only report it when the session actually ends.
 	var transportError error
+	acceptResponse := func(response wireRequest) (Response, error) {
+		graceful = true
+		result, decodeErr := decodeContactResult(response)
+		if decodeErr != nil {
+			diagnostics.record("target-rejected", decodeErr)
+		} else {
+			diagnostics.record("reply-received", nil)
+		}
+		return result, decodeErr
+	}
 	transportErrors := connection.Errors
 	for {
 		select {
@@ -307,14 +317,7 @@ func Exchange(storagePath string, request Request, stop <-chan struct{}, observe
 			if !open {
 				return Response{}, diagnostics.failure("reply-closed", contactFailure("supervisor reply contact terminated", firstContactFailure(transportError)))
 			}
-			graceful = true
-			result, decodeErr := decodeContactResult(response)
-			if decodeErr != nil {
-				diagnostics.record("target-rejected", decodeErr)
-			} else {
-				diagnostics.record("reply-received", nil)
-			}
-			return result, decodeErr
+			return acceptResponse(response)
 		case problem, open := <-transportErrors:
 			if !open {
 				transportErrors = nil
@@ -326,6 +329,14 @@ func Exchange(storagePath string, request Request, stop <-chan struct{}, observe
 			diagnostics.record("session-canceled", nil)
 			return Response{}, errors.New("update request canceled")
 		case <-connection.Done:
+			// A committed reply can still be buffered when the peer closes.
+			select {
+			case response, open := <-connection.Receive:
+				if open {
+					return acceptResponse(response)
+				}
+			default:
+			}
 			return Response{}, diagnostics.failure("session-closed", contactFailure("update supervisor disconnected", firstContactFailure(transportError)))
 		case <-timer.C:
 			return Response{}, diagnostics.failure("reply-timeout", contactFailure("update supervisor timed out", errors.Join(os.ErrDeadlineExceeded, transportError)))

@@ -94,7 +94,7 @@ type contactDiagnostics struct {
 }
 
 func (diagnostics *contactDiagnostics) record(stage string, problem error) {
-	if diagnostics == nil || diagnostics.observe == nil {
+	if diagnostics == nil {
 		return
 	}
 	if problem != nil {
@@ -103,7 +103,9 @@ func (diagnostics *contactDiagnostics) record(stage string, problem error) {
 		default:
 		}
 	}
-	diagnostics.observe(ContactEvent{Stage: stage, Address: diagnostics.address, Error: problem})
+	if diagnostics.observe != nil {
+		diagnostics.observe(ContactEvent{Stage: stage, Address: diagnostics.address, Error: problem})
+	}
 }
 
 func (diagnostics *contactDiagnostics) failure(stage string, problem error) error {

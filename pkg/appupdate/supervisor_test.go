@@ -701,14 +701,15 @@ func TestFailedPreparationRetainsLastWorkingSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	fixtureExchange(t, root, "rollback", "")
-	rolled := awaitFixture(t, root)
-	if rolled.Stage != "rolled_back" {
+	awaitFixture(t, root)
+	rolled := checkedFixture(t, root)
+	// A release check can update availability after the rollback has committed.
+	if rolled.Progress.Action != "rollback" || rolled.Progress.Stage != "rolled_back" || rolled.Current.Version != "1" {
 		t.Fatal(rolled)
 	}
-	checked = checkedFixture(t, root)
-	fixtureExchange(t, root, "upgrade", checked.ManifestHash)
+	fixtureExchange(t, root, "upgrade", rolled.ManifestHash)
 	failed := awaitFixture(t, root)
-	if failed.Stage != "failed" || failed.RetainedBackup != rolled.Backup || failed.CleanupError != "" {
+	if failed.Progress.Action != "upgrade" || failed.Progress.Stage != "failed" || failed.RetainedBackup != rolled.Backup || failed.CleanupError != "" {
 		t.Fatal(failed)
 	}
 	if _, err := os.Stat(filepath.Join(root, Directory, rolled.Backup)); err != nil {
