@@ -3,6 +3,7 @@ package diagnosticlog
 import (
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 const maxSQLSummaryLength = 180
@@ -37,4 +38,18 @@ func SafeLogValue(rawValue string) string {
 		return "-"
 	}
 	return cleanValue
+}
+
+// BoundedLine leaves room for the timestamp in a service journal pipe write.
+func BoundedLine(message string) string {
+	const limit = 480
+	message = SafeLogValue(strings.ReplaceAll(message, "\n", " | "))
+	if len(message) <= limit {
+		return message
+	}
+	end := limit - len("…")
+	for !utf8.RuneStart(message[end]) {
+		end--
+	}
+	return message[:end] + "…"
 }

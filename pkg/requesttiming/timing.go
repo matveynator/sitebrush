@@ -50,11 +50,13 @@ const (
 	SiteDBExecution
 	FilesList
 	FilesRender
+	PolicyLoading
+	PolicyUnavailable
 	stageCount
 )
 
 func (stage Stage) String() string {
-	return [...]string{"accepted_to_request", "front_state", "domain", "policy", "attack_guard", "throttle_guard", "public_handler", "first_write", "certificate", "attack_queue", "attack_work", "throttle_queue", "throttle_work", "proxy_metadata", "proxy_backend", "handler_complete", "body_write", "http1_response_complete", "public_static_file", "unknown_host", "local_ip_entry", "proxy_application", "upgrade_session_lifetime", "server_settings_snapshot", "server_settings_view", "server_settings_render", "control_db_queue", "control_db_execution", "site_db_queue", "site_db_execution", "files_list", "files_render"}[stage]
+	return [...]string{"accepted_to_request", "front_state", "domain", "policy", "attack_guard", "throttle_guard", "public_handler", "first_write", "certificate", "attack_queue", "attack_work", "throttle_queue", "throttle_work", "proxy_metadata", "proxy_backend", "handler_complete", "body_write", "http1_response_complete", "public_static_file", "unknown_host", "local_ip_entry", "proxy_application", "upgrade_session_lifetime", "server_settings_snapshot", "server_settings_view", "server_settings_render", "control_db_queue", "control_db_execution", "site_db_queue", "site_db_execution", "files_list", "files_render", "policy_loading", "policy_unavailable"}[stage]
 }
 
 type HTTPMetrics struct {

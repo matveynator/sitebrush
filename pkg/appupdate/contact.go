@@ -50,6 +50,7 @@ type Request struct {
 	Reply        chan<- Response
 	Child        chan<- ChildTask
 	Detail       string
+	abandoned    <-chan struct{}
 }
 
 type ChildTask struct {

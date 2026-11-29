@@ -12,7 +12,8 @@
   <div class="profiler-controls">
    <div class="profiler-toolbar">
     <label>Запись <select data-profiler-history aria-label="Запись"><option>Нет записей</option></select></label>
-    <button type="button" data-profiler-start>● Записать работу сервера — 30 секунд</button>
+    <label>Длительность, с <input type="number" data-profiler-duration min="1" max="600" step="1" value="30" required></label>
+    <button type="button" data-profiler-start>● Записать работу сервера</button>
     <button type="button" data-profiler-cancel>Остановить</button>
     <button type="button" data-profiler-copy disabled>Скопировать отчёт для ИИ</button>
     <button type="button" data-profiler-delete>Удалить запись</button>

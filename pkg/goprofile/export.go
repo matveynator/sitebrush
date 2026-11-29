@@ -6,7 +6,6 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
-
 )
 
 const exportLimit = 120 << 10
@@ -49,10 +48,18 @@ func exportText(report Report) string {
 	text.line("Замер: %s; PID: %d; пользователь: %s", report.RunID, report.PID, report.User)
 	text.line("Система: %s/%s; SiteBrush: %s; Go: %s", report.System, report.Architecture, report.Version, report.GoVersion)
 	text.line("Запись: %s — %s", report.Started.Format("2006-01-02T15:04:05.999Z07:00"), report.CaptureFinished.Format("2006-01-02T15:04:05.999Z07:00"))
+	if report.DurationSeconds != 0 {
+		text.line("Выбранная длительность: %d с.", report.DurationSeconds)
+	}
 	text.line("CPU: %.3f мс; живая память Go: %d байт; выделено за запись: %d байт; сборок мусора: %d", float64(report.CPU)/1e6, report.Heap, report.Allocated, report.GC)
 	text.line("HTTP на границе этого процесса: запросов %d; получено тел %d байт; отправлено тел %d байт; HTTP ошибок %d; ошибок записи %d", report.Network.Requests, report.Network.Received, report.Network.Sent, report.Network.Errors, report.Network.WriteErrors)
 	text.line("HTTP-трафик приложения за прокси внутренний: его нельзя складывать с внешним трафиком.")
-	text.line("Данные частичные: %t; ошибка записи: %s", report.Truncated, report.Error)
+	if report.Error != "" {
+		text.line("Ошибка записи: %s", report.Error)
+	}
+	if report.Truncated {
+		text.line("Часть диагностических данных недоступна или сокращена по лимиту.")
+	}
 	text.line("CPU — выборка процессорной работы, не время ожидания. Образцы — не число вызовов. Живая память — выборка удерживаемой памяти; это не RSS процесса.")
 	if len(report.HTTPCalls) != 0 || report.HTTPCallsOmitted != 0 || report.TimingLosses != 0 {
 		text.line("\n### Журнал HTTP-вызовов")

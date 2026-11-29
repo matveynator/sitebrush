@@ -146,3 +146,62 @@ func TestSampledCodeRetainsLeafLine(t *testing.T) {
 		t.Fatal(locations)
 	}
 }
+
+func TestSelectableRecordingDuration(t *testing.T) {
+	stop := make(chan struct{})
+	defer close(stop)
+	session, err := Start("application", "fixture", "console", stop)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	for _, invalid := range []int{-1, MaximumDurationSeconds + 1} {
+		state := session.Exchange(Command{Action: "start", DurationSeconds: invalid}, nil)
+		if state.Error == "" || state.Busy {
+			t.Fatal(state)
+		}
+	}
+	waitForReport := func() State {
+		t.Helper()
+		deadline := time.After(5 * time.Second)
+		poll := time.NewTicker(10 * time.Millisecond)
+		defer poll.Stop()
+		for {
+			state := session.Exchange(Command{Action: "status"}, nil)
+			if !state.Busy {
+				return state
+			}
+			select {
+			case <-deadline:
+				t.Fatal("recording did not finish")
+			case <-poll.C:
+			}
+		}
+	}
+	for _, duration := range []int{0, MaximumDurationSeconds} {
+		state := session.Exchange(Command{Action: "start", DurationSeconds: duration}, nil)
+		expected := duration
+		if expected == 0 {
+			expected = DefaultDurationSeconds
+		}
+		if state.Error != "" || !state.Busy || state.DurationSeconds != expected {
+			t.Fatal(state)
+		}
+		session.Exchange(Command{Action: "cancel"}, nil)
+		if state = waitForReport(); len(state.Reports) != 0 {
+			t.Fatal("cancelled recording left an artifact")
+		}
+	}
+	state := session.Exchange(Command{Action: "start", DurationSeconds: 1}, nil)
+	if state.Error != "" || state.DurationSeconds != 1 {
+		t.Fatal(state)
+	}
+	state = waitForReport()
+	if len(state.Reports) != 1 {
+		t.Fatal(state)
+	}
+	report := state.Reports[0]
+	if report.Error != "" || report.DurationSeconds != 1 || report.CaptureFinished.Sub(report.Started) < time.Second {
+		t.Fatal(report)
+	}
+}
