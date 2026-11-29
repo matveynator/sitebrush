@@ -4603,7 +4603,7 @@ func (a *App) analyticsMiddleware(next http.Handler) http.Handler {
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Carry the landing request's evidence to the browser channel without
-		// putting per-visitor metadata into cached static HTML.
+		// putting per-visitor metadata into the published page.
 		if r.Method == http.MethodGet && shouldRecordAnalyticsRequest(r) && !isLikelyStaticAssetPath(r.URL.Path) && !isSitebrushControllerQuery(r.URL.Query()) {
 			if referrer := browserstats.SafeReferrer(r.Referer()); referrer != "" {
 				source := browserstats.SourceAttribution(browserstats.Campaign{}, referrer, r.Host)
@@ -10307,8 +10307,6 @@ func main() {
 	updateTargetVersion := flag.String("update-target-version", "", "internal expected compiled release identity")
 	versionMode := flag.Bool("version", false, "print version and exit")
 	debugMode := flag.Bool("debug", false, "enable verbose HTTP and database diagnostic logs")
-	flag.String("public-ram-cache-mib", "", "obsolete")
-	flag.String("public-static-mode", "", "obsolete")
 	requestTimings := flag.Bool("request-timings", false, "collect asynchronous request stage timings and log counters every 30 seconds")
 	profiler := flag.Bool("profiler", false, "enable owner load-test recording at /?server-settings; 30-second reports are kept temporarily and deleted after viewing; status goes to console or --logfile")
 	legacyStoragePath := flag.String("storage-path", "", "")
@@ -59514,30 +59512,25 @@ func (a *App) servePublishedStaticFileWithMenu(w http.ResponseWriter, r *http.Re
 		return true
 	}
 
-	var publication *publicsite.PublishedFile
+	var file *os.File
 	var err error
-	if a.publicCatalog != nil && a.publicCatalog.RuntimeEnabled() {
-		publication, err = a.publicCatalog.OpenPublished(decision, staticRelativePathForPage(pagePath), version)
-	} else {
-		var source *os.File
-		if version != "" {
-			source, err = a.openSiteVersion(domain, version, decision)
-		} else {
-			source, err = a.openPublishedStaticFile(domain, pagePath)
-		}
-		if err == nil {
-			publication = &publicsite.PublishedFile{File: source}
-		}
+	publicRoots := a.publicCatalog != nil && a.publicCatalog.RuntimeEnabled()
+	switch {
+	case publicRoots:
+		file, err = a.publicCatalog.OpenPublished(decision, staticRelativePathForPage(pagePath), version)
+	case version != "":
+		file, err = a.openSiteVersion(domain, version, decision)
+	default:
+		file, err = a.openPublishedStaticFile(domain, pagePath)
 	}
 	if err != nil {
-		if version != "" || a.publicCatalog != nil && a.publicCatalog.RuntimeEnabled() && !os.IsNotExist(err) {
+		if version != "" || publicRoots && !os.IsNotExist(err) {
 			http.Error(w, "published version is unavailable", http.StatusServiceUnavailable)
 			return true
 		}
 		return false
 	}
-	defer publication.Close()
-	file := publication.File
+	defer file.Close()
 	kind := pageContentKind(pagePath, "")
 	if kind == "file" {
 		prefix := make([]byte, 512)
