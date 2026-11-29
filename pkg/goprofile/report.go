@@ -15,7 +15,6 @@ import (
 	"time"
 
 	profile "github.com/google/pprof/profile"
-	"github.com/matveynator/sitebrush/v2/pkg/publicsite"
 	"github.com/matveynator/sitebrush/v2/pkg/requesttiming"
 )
 
@@ -62,7 +61,6 @@ type Stage struct {
 	P99MS  float64 `json:"p99MS"`
 }
 type Report struct {
-	RAM              *RAMReport                `json:"ramCache,omitempty"`
 	Runtime          *RuntimeReport            `json:"runtime,omitempty"`
 	RunID            string                    `json:"runID"`
 	System           string                    `json:"system"`
@@ -113,7 +111,6 @@ type State struct {
 	Evicted  bool      `json:"evicted"`
 }
 type task struct {
-	cache     *publicsite.Catalog
 	command   Command
 	reply     chan State
 	abandoned <-chan struct{}
@@ -155,10 +152,6 @@ func (session *Session) Exchange(command Command, abandoned <-chan struct{}) Sta
 }
 func (session *Session) SetTimings(timings *requesttiming.Collector) {
 	session.configure(task{command: Command{Action: "timings"}, timings: timings, configure: true})
-}
-
-func (session *Session) SetPublicCache(cache *publicsite.Catalog) {
-	session.configure(task{command: Command{Action: "ram-cache"}, cache: cache, configure: true})
 }
 
 func (session *Session) configure(configuration task) {
@@ -230,7 +223,6 @@ func (session *Session) run(role, version string, stop <-chan struct{}) {
 	var capturingRun string
 	var started time.Time
 	var timings *requesttiming.Collector
-	var cache *publicsite.Catalog
 	evicted := false
 	timer := time.NewTicker(time.Second)
 	defer timer.Stop()
@@ -287,12 +279,6 @@ func (session *Session) run(role, version string, stop <-chan struct{}) {
 				} else {
 					state.Error = "Unknown profiler command"
 				}
-			case "ram-cache":
-				if request.configure {
-					cache = request.cache
-				} else {
-					state.Error = "Unknown profiler command"
-				}
 			case "start":
 				// A fallback contact may retry a command whose reply was lost.
 				// The viewer and run identify the same recording across transports.
@@ -322,7 +308,7 @@ func (session *Session) run(role, version string, stop <-chan struct{}) {
 					capturingRun = fmt.Sprintf("%d-%d", os.Getpid(), started.UnixNano())
 				}
 				cancel = make(chan struct{})
-				go collect(directory, role, version, capturingRun, started, timings, cache, cancel, stop, completed)
+				go collect(directory, role, version, capturingRun, started, timings, cancel, stop, completed)
 				state.Busy = true
 				state.Started = started
 			case "cancel":
@@ -424,7 +410,7 @@ func parseProfile(file *os.File) (*profile.Profile, error) {
 	}
 	return profile.ParseUncompressed(decoded)
 }
-func collect(directory, role, version, runID string, started time.Time, timings *requesttiming.Collector, cache *publicsite.Catalog, cancel, stop <-chan struct{}, completed chan<- capture) {
+func collect(directory, role, version, runID string, started time.Time, timings *requesttiming.Collector, cancel, stop <-chan struct{}, completed chan<- capture) {
 	report := Report{RunID: runID, System: runtime.GOOS, Architecture: runtime.GOARCH, GoVersion: runtime.Version(), User: processUser(), ID: fmt.Sprintf("%d-%d", os.Getpid(), started.UnixNano()), Role: role, PID: os.Getpid(), Version: version, Started: started}
 	record := artifact{}
 	defer func() {
@@ -540,12 +526,6 @@ recording:
 			report.HTTPCallsOmitted = last.HTTPCallsOmitted
 			report.TimingLosses = last.DroppedMinimum - first.DroppedMinimum
 			report.Network = requesttiming.HTTPMetrics{Requests: last.HTTP.Requests - first.HTTP.Requests, Received: last.HTTP.Received - first.HTTP.Received, Sent: last.HTTP.Sent - first.HTTP.Sent, Errors: last.HTTP.Errors - first.HTTP.Errors, WriteErrors: last.HTTP.WriteErrors - first.HTTP.WriteErrors}
-			report.RAM = &RAMReport{Hits: last.RAM.Hits - first.RAM.Hits, Misses: last.RAM.Misses - first.RAM.Misses, MissReasons: make(map[string]uint64)}
-			for index, reason := range requesttiming.RAMMissReasons() {
-				if count := last.RAM.Reasons[index] - first.RAM.Reasons[index]; count != 0 {
-					report.RAM.MissReasons[reason] = count
-				}
-			}
 			for index, current := range last.Stages {
 				old := first.Stages[index]
 				count := current.Count - old.Count
@@ -564,17 +544,6 @@ recording:
 			}
 		} else {
 			report.Truncated = true
-		}
-	}
-	if cache != nil {
-		stats, statsErr := cache.RAMStats(stop)
-		if statsErr != nil {
-			report.Truncated = true
-		} else {
-			if report.RAM == nil {
-				report.RAM = &RAMReport{}
-			}
-			report.RAM.RAMCacheStats = stats
 		}
 	}
 	var heap bytes.Buffer

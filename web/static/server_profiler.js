@@ -649,23 +649,15 @@
   if(summary.truncated)appendParagraph(panel,'Часть измерений сокращена или пропущена под нагрузкой; это отмечено в отчёте.');
  }
 
- function ramPolicySummary(policy) {
-  if(!policy)return 'Нет данных';
-  return 'routing='+policy.routingVersion+' frozen='+policy.frozen+' versioned='+policy.versioned+' private='+policy.privateTestDrive+' pending='+policy.pendingRegistration+' stealth='+policy.stealth+'; fingerprints='+policy.preparedPages+'/'+policy.preparedFiles+'; root='+policy.rootPrepared+' index='+policy.indexPrepared+' published='+policy.rootPublished+'; IP admin/server='+policy.administratorIPRules+'/'+policy.serverIPRules;
- }
  function renderDiagnostics(parent) {
   const reports=model.targets.map(function participant(role){return model.overviewParts[role];}).filter(Boolean);
-  if(!reports.some(function available(report){return report.ramCache||report.runtime;}))return;
-  const heading=document.createElement('h3');heading.textContent='Готовые RAM-ответы и планировщик Go';parent.appendChild(heading);
-  const output=table(['Процесс','RAM / бюджет','Тел','Попаданий / промахов','Пик runnable','Пик waiting','Планировщик p95 ≤ мс']);
+  if(!reports.some(function available(report){return report.runtime;}))return;
+  const heading=document.createElement('h3');heading.textContent='Планировщик Go';parent.appendChild(heading);
+  const output=table(['Процесс','Пик runnable','Пик waiting','Планировщик p95 ≤ мс']);
   const body=document.createElement('tbody');
   model.targets.forEach(function participant(role) {
    const report=model.overviewParts[role];if(!report||report.error)return;
    const row=document.createElement('tr');textCell(row,processLabel(role));
-   const cache=report.ramCache;
-   textCell(row,cache?(cache.limit?formatBytes(cache.bytes)+' / '+formatBytes(cache.limit):'Выключен'):'Нет данных');
-   textCell(row,cache?String(cache.bodies):'—');
-   textCell(row,cache?cache.hits+' / '+cache.misses:'—');
    const samples=report.runtime&&report.runtime.samples||[];
    ['/sched/goroutines/runnable:goroutines','/sched/goroutines/waiting:goroutines'].forEach(function peak(name) {
     const counts=samples.map(function count(sample){return sample.counts&&sample.counts[name];}).filter(function available(count){return typeof count==='number';});
@@ -676,17 +668,6 @@
    body.appendChild(row);
   });
   output.appendChild(body);parent.appendChild(output);
-  model.targets.forEach(function cacheDiagnostics(role) {
-   const report=model.overviewParts[role];const cache=report&&report.ramCache;if(!cache)return;
-   const reasons=Object.keys(cache.missReasons||{}).sort();
-   if(reasons.length)appendParagraph(parent,processLabel(role)+': RAM misses — '+reasons.map(function describe(reason){return (reason||'unknown')+': '+cache.missReasons[reason];}).join(', '));
-   const sites=cache.sites||[];if(!sites.length)return;
-   const siteTable=table(['Домен','Маршрутов в RAM','Варианты /','Причина отсутствия вариантов','Политика публикации','Восстановлено страниц / файлов']);
-   const siteBody=document.createElement('tbody');
-   sites.forEach(function siteDiagnostics(site){const row=document.createElement('tr');textCell(row,site.domain);textCell(row,String(site.routes));textCell(row,(site.rootVariants||[]).join(', ')||'—');textCell(row,site.rootMiss||'—');textCell(row,ramPolicySummary(site.policy));textCell(row,typeof site.recoveredPages==='number'?site.recoveredPages+' / '+site.recoveredFiles+(site.rootRecovered?' (включая /)':''):'Нет данных');siteBody.appendChild(row);});
-   siteTable.appendChild(siteBody);parent.appendChild(siteTable);
-  });
-  appendParagraph(parent,'RAM учитывает подготовку и используемые поколения, отдельно от RSS. Счётчики goroutine приблизительные. Подробные отсчёты доступны во вкладке Goroutine.');
  }
  function renderRuntime(content,report) {
   if(!report.runtime)return;

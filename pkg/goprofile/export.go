@@ -7,7 +7,6 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/matveynator/sitebrush/v2/pkg/requesttiming"
 )
 
 const exportLimit = 120 << 10
@@ -67,26 +66,6 @@ func exportText(report Report) string {
 			text.line("%s | %q | %q | %q | %s | %.3f | %d", call.Started.Format("15:04:05.000"), call.Method, call.Host, call.Route, status, float64(call.DurationUS)/1000, call.Sent)
 		}
 		text.line("Успешное переключение протокола 101 фиксируется при передаче соединения WebSocket и не включает время жизни сессии. Обычный HTTP-вызов фиксируется при завершении обработчика.")
-	}
-	if report.RAM != nil {
-		text.line("\n### Готовые RAM-ответы")
-		text.line("Бюджет: %d байт; занято: %d байт; уникальных тел: %d; попаданий: %d; промахов: %d", report.RAM.Limit, report.RAM.Bytes, report.RAM.Bodies, report.RAM.Hits, report.RAM.Misses)
-		for _, reason := range requesttiming.RAMMissReasons() {
-			if count := report.RAM.MissReasons[reason]; count != 0 {
-				text.line("RAM miss %s: %d", reason, count)
-			}
-		}
-		for _, site := range report.RAM.Sites {
-			variants := site.RootVariants
-			if len(variants) > 8 {
-				variants = variants[:8]
-			}
-			text.line("RAM domain=%s routes=%d root_variants_count=%d root_variants_sample=%s root_miss=%s recovered_pages=%d recovered_files=%d root_recovered=%t", site.Domain, site.Routes, len(site.RootVariants), strings.Join(variants, ", "), site.RootMiss, site.RecoveredPages, site.RecoveredFiles, site.RootRecovered)
-			if policy := site.Policy; policy != nil {
-				text.line("RAM policy domain=%s routing=%d frozen=%t versioned=%t private=%t pending=%t stealth=%t admin_ip_rules=%d server_ip_rules=%d prepared_pages=%d prepared_files=%d published_pages=%d root_prepared=%t index_prepared=%t root_published=%t", site.Domain, policy.RoutingVersion, policy.Frozen, policy.Versioned, policy.PrivateTestDrive, policy.PendingRegistration, policy.Stealth, policy.AdministratorIPRules, policy.ServerIPRules, policy.PreparedPages, policy.PreparedFiles, policy.PublishedPages, policy.RootPrepared, policy.IndexPrepared, policy.RootPublished)
-			}
-		}
-		text.line("Бюджет включает подготовку и поколения с читателями; метаданные, временные буферы и RSS процесса считаются отдельно.")
 	}
 	if report.Runtime != nil {
 		text.line("\n### Планировщик Go во время записи")

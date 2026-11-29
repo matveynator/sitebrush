@@ -15,21 +15,13 @@ import (
 // RuntimeOptions are fixed before readers start. Only public snapshots and
 // their resource lifetimes use shared atomics; control state stays channel-owned.
 type RuntimeOptions struct {
-	Mode             StaticMode
-	Root             string
-	StorageName      func(string) string
-	StaticPath       func(string) string
-	HTMLFile         func(string, string) bool
-	PrepareBootstrap func(Policy, string) map[HTMLVariantKey]string
-	RAMCacheBytes    int64
-	ContentType      func(string, string) string
-	DefaultLanguage  string
+	Root        string
+	StorageName func(string) string
 }
 
 type PublicRuntime struct {
 	current atomic.Pointer[PublicSnapshot]
 	options RuntimeOptions
-	cache   *ramCache
 }
 
 // Published maps and their entries are never mutated. A request's reference to
@@ -71,28 +63,16 @@ func (snapshot *PublicSnapshot) lookup(query Lookup) Decision {
 const retiredGeneration uint64 = 1 << 63
 
 type publicGeneration struct {
-	pendingRAM     []ramCandidate
-	references     map[string][]string
-	pageSources    map[string]string
-	ramMisses      map[string]string
-	recoveredPages int
-	recoveredFiles int
-	roots          map[string]*os.Root
-	html           map[string]*PreparedHTML
-	ram            map[string]*preparedRAMFile
-	assets         map[string]*preparedRAMFile
-	ramBodies      map[string]*ramBody
-	ramLeases      []uint64
-	cache          *ramCache
-	readers        atomic.Uint64
-	released       chan struct{}
+	roots    map[string]*os.Root
+	readers  atomic.Uint64
+	released chan struct{}
 }
 
 // PublishedFile pins its roots until Close. Generic OpenFile callers need the
 // root only through Open: the resulting os.File owns an independent descriptor.
 type PublishedFile struct {
-	File       *os.File
-	HTML       *PreparedHTML
+	File *os.File
+
 	generation *publicGeneration
 }
 
@@ -131,7 +111,7 @@ func (generation *publicGeneration) retire() {
 	// runs on the response path and never waits in the publication owner's loop.
 	go func() {
 		<-generation.released
-		generation.cache.release(generation.ramLeases)
+
 		for _, root := range generation.roots {
 			root.Close()
 		}
@@ -277,11 +257,8 @@ func (catalog *Catalog) OpenPublished(decision Decision, relative, version strin
 		generation.release()
 		return nil, errors.New("public publication changed while opening its file")
 	}
-	prepared := generation.html[preparedHTMLKey(directory, relative, decision.pathname)]
-	if prepared == nil {
-		prepared = generation.html[directory+"\x00"+relative]
-	}
-	return &PublishedFile{File: file, HTML: prepared, generation: generation}, nil
+
+	return &PublishedFile{File: file, generation: generation}, nil
 }
 
 // Preparation runs in the caller's publication session, before transferring
@@ -317,10 +294,7 @@ func (runtime *PublicRuntime) prepare(policies map[string]cachedPolicy, stop <-c
 		if skipBlocked && cached.blocked {
 			continue
 		}
-		generation := &publicGeneration{references: make(map[string][]string), pageSources: make(map[string]string), ramMisses: make(map[string]string), roots: make(map[string]*os.Root), html: make(map[string]*PreparedHTML), ram: make(map[string]*preparedRAMFile), assets: make(map[string]*preparedRAMFile), ramBodies: make(map[string]*ramBody), cache: runtime.cache, released: make(chan struct{})}
-		if reason := runtime.ramPageReason(cached.policy, "/"); reason != "" {
-			generation.ramMisses["/"] = reason
-		}
+		generation := &publicGeneration{roots: make(map[string]*os.Root), released: make(chan struct{})}
 		prepared[domain] = generation
 		directories := map[string]string{
 			"static":   filepath.Join("storage", "static", runtime.options.StorageName(domain)),
@@ -338,20 +312,6 @@ func (runtime *PublicRuntime) prepare(policies map[string]cachedPolicy, stop <-c
 			}
 			generation.roots[directory] = root
 		}
-		if runtime.options.Mode.Enabled(StaticHTML) && !cached.policy.PrivateTestDrive {
-			if err = runtime.prepareHTML(generation, cached.policy, stop); err != nil {
-				retireGenerations(prepared)
-				return nil, err
-			}
-		}
-		if err = runtime.prepareRAMAssets(generation, cached.policy, stop); err != nil {
-			retireGenerations(prepared)
-			return nil, err
-		}
-	}
-	if err = runtime.admitRAM(prepared, policies, stop); err != nil {
-		retireGenerations(prepared)
-		return nil, err
 	}
 	return prepared, nil
 }

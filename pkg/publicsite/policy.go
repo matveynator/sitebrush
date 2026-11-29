@@ -64,8 +64,6 @@ type Policy struct {
 	ResourcePaths         map[string]string
 	ResourceTypes         map[string]string
 	PublishedVersions     map[string]string
-	PreparedPages         map[string]string
-	PreparedFiles         map[string]string
 	ChrootVersions        map[string]string
 	FileVersions          map[string]string
 	FileAliases           map[string]string
@@ -98,7 +96,6 @@ type Lookup struct {
 	SessionHash string
 }
 type Decision struct {
-	pathname            string
 	generation          *publicGeneration
 	PageHidden          bool
 	DemoSite            bool
@@ -303,11 +300,8 @@ type cachedPolicy struct {
 
 func NewCatalog(root string, stop <-chan struct{}, options ...RuntimeOptions) *Catalog {
 	catalog := &Catalog{root: root, updates: make(chan catalogUpdate), tasks: make(chan lookupTask, 1024), stop: stop}
-	if len(options) != 0 && options[0].Mode.Enabled(StaticRoots) {
+	if len(options) != 0 {
 		catalog.runtime = &PublicRuntime{options: options[0]}
-		if options[0].Mode.Enabled(StaticSnapshot) && options[0].RAMCacheBytes > 0 {
-			catalog.runtime.cache = newRAMCache(options[0].RAMCacheBytes, stop)
-		}
 	}
 
 	go func() {
@@ -521,7 +515,7 @@ func (catalog *Catalog) LookupRequest(query Lookup, done <-chan struct{}) Decisi
 		return Decision{Known: true}
 	default:
 	}
-	if catalog.runtime != nil && catalog.runtime.options.Mode.Enabled(StaticSnapshot) {
+	if catalog.runtime != nil {
 		if snapshot := catalog.runtime.current.Load(); snapshot != nil && snapshot.memory {
 			return snapshot.lookup(query)
 		}
@@ -815,7 +809,7 @@ func trustedIPAddresses(addresses []string, clientIP string) bool {
 // Both readers use one policy calculation; only acquisition differs.
 func decidePolicy(query Lookup, cached cachedPolicy, serverTrust serverTrustCache, serverBlocked bool) Decision {
 	policy := cached.policy
-	decision := Decision{pathname: query.Path, Layout: policy.Layouts[query.Path], Known: true, Domain: policy.Domain, Frozen: policy.Frozen, Stealth: policy.Stealth, Found: true, DemoSite: policy.DemoSite, PrivateTestDrive: policy.PrivateTestDrive, PendingRegistration: policy.PendingRegistration, ServerOwner: policy.ServerOwner, NoIndex: policy.NoIndex, RobotsOverride: policy.RobotsOverride, ResourceFile: policy.ResourcePaths[query.Path], ResourceType: policy.ResourceTypes[query.Path], DeletionReason: policy.DeletionReason, DeletionDeadline: policy.DeletionDeadline, DeletionDebtLabel: policy.DeletionDebtLabel}
+	decision := Decision{Layout: policy.Layouts[query.Path], Known: true, Domain: policy.Domain, Frozen: policy.Frozen, Stealth: policy.Stealth, Found: true, DemoSite: policy.DemoSite, PrivateTestDrive: policy.PrivateTestDrive, PendingRegistration: policy.PendingRegistration, ServerOwner: policy.ServerOwner, NoIndex: policy.NoIndex, RobotsOverride: policy.RobotsOverride, ResourceFile: policy.ResourcePaths[query.Path], ResourceType: policy.ResourceTypes[query.Path], DeletionReason: policy.DeletionReason, DeletionDeadline: policy.DeletionDeadline, DeletionDebtLabel: policy.DeletionDebtLabel}
 	decision.PageHidden = policy.Hidden["page\x00"+query.Path]
 	decision.PageVersion = policy.PublishedVersions[query.Path]
 	decision.Versioned = policy.Versioned

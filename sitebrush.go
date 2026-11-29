@@ -169,8 +169,6 @@ const publicTrialWildcardProbeCount = 3
 const legacyPublicTrialWidgetAssetName = "c2e28115960ae946dd3b7bd3be07562715528484255f9a1e42e65f850e32f964.js"
 const defaultDomainStorageLimitBytes int64 = 10 * 1024 * 1024 * 1024
 const defaultAnalyticsMemoryLimitBytes int64 = 64 * 1024 * 1024
-const defaultGuestStaticHTMLCacheLimitBytes int64 = 128 * 1024 * 1024
-const guestStaticHTMLCacheQueueSize = 4096
 const authIPFailureCacheQueueSize = 4096
 const emailConfirmationTTL = 15 * time.Minute
 const profilePasswordCodeTTL = 15 * time.Minute
@@ -236,8 +234,6 @@ type App struct {
 	publicProxy           bool
 	publicStreamer        *publicsite.Streamer
 	publicCatalog         *publicsite.Catalog
-	publicStaticMode      publicsite.StaticMode
-	publicRAMCacheBytes   int64
 	requestTimings        *requesttiming.Collector
 	profiler              *goprofile.Session
 	publicPublication     chan publicPublicationTask
@@ -294,7 +290,6 @@ type App struct {
 	analyticsLosses                chan string
 	browserAnalytics               chan browserAnalyticsEnvelope
 	analyticsConnections           chan struct{}
-	guestStaticHTMLCache           chan guestStaticHTMLCacheRequest
 	geoIP                          *geoip.Resolver
 	tlsHandshakeNoiseEvents        chan tlsHandshakeNoiseEvent
 	tlsHandshakeNoiseOverflow      chan struct{}
@@ -445,6 +440,7 @@ type hostingAndSupportPanelSnapshot struct {
 	MainDomain               string
 	OwnerEmails              []string
 	Sites                    []hostingandsupport.Site
+	UnavailableSites         []string
 	Plans                    []hostingandsupport.Plan
 	Invoices                 []hostingandsupport.Invoice
 	Assignments              map[string]hostingandsupport.ServiceAssignment
@@ -848,30 +844,6 @@ type embeddedStaticAsset struct {
 	body        []byte
 	contentType string
 	modTime     time.Time
-}
-
-type guestStaticHTMLCacheRequest struct {
-	readSource    func() ([]byte, error)
-	filePath      string
-	staticHTML    []byte
-	pagePath      string
-	domain        string
-	languageCode  string
-	analyticsOnly bool
-	modTime       time.Time
-	size          int64
-	response      chan guestStaticHTMLCacheResponse
-}
-
-type guestStaticHTMLCacheResponse struct {
-	body []byte
-	err  error
-}
-
-type guestStaticHTMLCacheEntry struct {
-	modTime time.Time
-	size    int64
-	body    []byte
 }
 
 type authIPFailureCacheRequest struct {
@@ -4340,8 +4312,15 @@ func (a *App) accessLogMiddleware(next http.Handler) http.Handler {
 			defer close(done)
 		}
 
+		var quietHeartbeat bool
+		if !a.debug && r.URL.Path == publicPolicyContactPath && r.Method == http.MethodPost && requestRemoteIsLoopback(r) {
+			r = r.WithContext(context.WithValue(r.Context(), publicPolicyHeartbeatKey{}, &quietHeartbeat))
+		}
 		writer := &statusCapturingResponseWriter{ResponseWriter: w, statusCode: http.StatusOK}
 		next.ServeHTTP(writer, r)
+		if quietHeartbeat && writer.statusCode == http.StatusNoContent {
+			return
+		}
 		if uploadstream.IsFileUploadRequest(r) {
 			uploadstream.Log(r, "handler_response", writer.statusCode)
 		}
@@ -10082,8 +10061,6 @@ type listenPorts struct {
 }
 
 type serverRunConfig struct {
-	PublicStaticMode     publicsite.StaticMode
-	PublicRAMCacheBytes  int64
 	ParsedPorts          listenPorts
 	InheritedHTTP        net.Listener
 	InheritedHTTPS       net.Listener
@@ -10266,7 +10243,7 @@ func helpWasRequested(args []string) bool {
 }
 
 func printVisibleFlagDefaults(output io.Writer, flagSet *flag.FlagSet) {
-	visibleFlagNames := []string{"cli", "debug", "desktop", "install", "path", "port", "uninstall", "upgrade", "version", "profiler", "public-static-mode", "public-ram-cache-mib"}
+	visibleFlagNames := []string{"cli", "debug", "desktop", "install", "path", "port", "uninstall", "upgrade", "version", "profiler"}
 	for _, flagName := range visibleFlagNames {
 		currentFlag := flagSet.Lookup(flagName)
 		if currentFlag == nil {
@@ -10330,8 +10307,8 @@ func main() {
 	updateTargetVersion := flag.String("update-target-version", "", "internal expected compiled release identity")
 	versionMode := flag.Bool("version", false, "print version and exit")
 	debugMode := flag.Bool("debug", false, "enable verbose HTTP and database diagnostic logs")
-	publicRAMCache := flag.String("public-ram-cache-mib", firstNonEmpty(os.Getenv("SITEBRUSH_PUBLIC_RAM_CACHE_MIB"), "512"), "shared immutable public HTML cache in MiB; 0 disables RAM responses")
-	publicStaticMode := flag.String("public-static-mode", firstNonEmpty(os.Getenv("SITEBRUSH_PUBLIC_STATIC_MODE"), "snapshot"), "public file delivery: legacy, http10, roots, html, or snapshot")
+	flag.String("public-ram-cache-mib", "", "obsolete")
+	flag.String("public-static-mode", "", "obsolete")
 	requestTimings := flag.Bool("request-timings", false, "collect asynchronous request stage timings and log counters every 30 seconds")
 	profiler := flag.Bool("profiler", false, "enable owner load-test recording at /?server-settings; 30-second reports are kept temporarily and deleted after viewing; status goes to console or --logfile")
 	legacyStoragePath := flag.String("storage-path", "", "")
@@ -10364,14 +10341,6 @@ func main() {
 		return
 	}
 	flag.Parse()
-	publicRAMCacheBytes, ramCacheErr := publicsite.ParseRAMCacheMiB(*publicRAMCache)
-	if ramCacheErr != nil {
-		log.Fatal(ramCacheErr)
-	}
-	parsedStaticMode, staticModeErr := publicsite.ParseStaticMode(*publicStaticMode)
-	if staticModeErr != nil {
-		log.Fatal(staticModeErr)
-	}
 	if *updateTargetVersion != "" && *updateTargetVersion != CompileVersion {
 		log.Fatal("release binary does not match its signed version identity")
 	}
@@ -10617,7 +10586,6 @@ func main() {
 		profilerLogOutput = filepath.Join(effectiveStoragePath, "storage", "logs", "sitebrush.log")
 	}
 	serverConfig := serverRunConfig{
-		PublicStaticMode: parsedStaticMode, PublicRAMCacheBytes: publicRAMCacheBytes,
 		ParsedPorts: parsedPorts, StoragePath: effectiveStoragePath, DBPath: effectiveDBPath,
 		AllowStorageFallback: !storagePathWasProvided && !dbPathWasProvided, PortWasProvided: flagWasProvided("port"),
 		DesktopMode: desktopMode, Debug: *debugMode, RequestTimings: *requestTimings, Profiler: *profiler, ProfilerLogOutput: profilerLogOutput,
@@ -10892,7 +10860,6 @@ func runSitebrushServer(ctx context.Context, config serverRunConfig) error {
 		logShutdownDone("server control database dispatcher closed")
 	}()
 	application.startTLSHandshakeNoiseProcess(ctx.Done())
-	application.guestStaticHTMLCache = startGuestStaticHTMLCacheWorker(ctx, defaultGuestStaticHTMLCacheLimitBytes)
 	application.authIPFailureCache = startAuthIPFailureCacheWorker(ctx)
 	application.registrationConfirmations = startEmailConfirmationMemoryWorker(ctx)
 	application.publicTrialAvailability = startPublicTrialAvailabilityWorker(ctx.Done(), application.checkWebPublicTrialWildcard)
@@ -10941,8 +10908,9 @@ func runSitebrushServer(ctx context.Context, config serverRunConfig) error {
 			}
 		}
 	}()
+	application.centralNetChanIdentity = application.startCentralNetChanIdentity(ctx.Done())
 	startBackground := func() {
-		application.startAnnouncementSubsystems(ctx.Done())
+		application.startAnnouncementSubsystems(config.UpdateChild, ctx.Done())
 		application.mailRouting = application.startSystemMailRouteProcess(ctx.Done())
 		application.durableMailTasks = application.startDurableMailProcess(ctx.Done())
 		application.imageJobs = imageprepare.Start(ctx.Done())
@@ -10955,7 +10923,6 @@ func runSitebrushServer(ctx context.Context, config serverRunConfig) error {
 		go application.runRegistrationCooldownProcess(ctx.Done())
 		application.startServerOwnerRecoveryWorker(ctx)
 		application.startDemoSiteCleanupWorker(ctx)
-		application.centralNetChanIdentity = application.startCentralNetChanIdentity(ctx.Done())
 		application.startServiceMailKeyPairWorker(ctx)
 		go application.runSecurityGlobalSync(ctx.Done())
 		application.hostingSnapshotDeliveries = startHostingSnapshotNetChanDeliveryWorker(ctx.Done(), application.centralNetChanIdentity)
@@ -11007,11 +10974,8 @@ func runSitebrushServer(ctx context.Context, config serverRunConfig) error {
 
 	address := "localhost:" + strconv.Itoa(listenPort)
 
-	application.publicStaticMode = config.PublicStaticMode
-	application.publicRAMCacheBytes = config.PublicRAMCacheBytes
 	application.publicStreamer = publicsite.NewStreamer()
 	application.publicCatalog = publicsite.NewCatalog(effectiveStoragePath, ctx.Done(), application.publicRuntimeOptions())
-	profilerSession.SetPublicCache(application.publicCatalog)
 	application.startPublicPublication(ctx.Done())
 	application.publicPolicyContact = config.PublicProxy && os.Getenv("SITEBRUSH_PUBLIC_POLICY_CHANNEL") == "1"
 	if application.publicPolicyContact {
@@ -11243,7 +11207,7 @@ func runSitebrushServer(ctx context.Context, config serverRunConfig) error {
 			restoredHandler.ServeHTTP(w, r)
 		})
 	}
-	server := newSitebrushHTTPServerWithMode(httpHandler, application.publicStaticMode, application.requestTimings)
+	server := newSitebrushHTTPServer(httpHandler, application.requestTimings)
 	server.ConnState = combinedConnState(server.ConnState, sitebrushConnStateLogger("HTTP", config.Debug))
 	serverErrors := make(chan error, 1)
 	go func() {
@@ -11276,21 +11240,13 @@ func runSitebrushServer(ctx context.Context, config serverRunConfig) error {
 				return
 			}
 			delay := time.Second
-			fallbackPolicyContact := false
+			var transport publicPolicyTransport
 			for {
 				encoded, _ := json.Marshal(publicsite.Change{Action: "enable", Address: application.publicPolicyAddress})
-				var enableErr error
-				if !fallbackPolicyContact {
-					_, enableErr = appupdate.Exchange(effectiveStoragePath, appupdate.Request{Action: "public_policy", Detail: string(encoded)}, ctx.Done())
-				}
-				if enableErr != nil || fallbackPolicyContact {
-					fallbackErr := application.exchangePublicPolicyFallback(encoded)
-					if fallbackErr == nil && !fallbackPolicyContact {
-						fallbackPolicyContact = true
-						log.Printf("PUBLIC policy enable switched to authenticated loopback fallback: %v", enableErr)
-					}
-					enableErr = fallbackErr
-				}
+				enableErr := transport.exchange(time.Now(), func() error {
+					_, err := appupdate.Exchange(effectiveStoragePath, appupdate.Request{Action: "public_policy", Detail: string(encoded)}, ctx.Done())
+					return err
+				}, func() error { return application.exchangePublicPolicyFallback(encoded) })
 				if enableErr != nil {
 					log.Printf("PUBLIC policy enable failed address=%q error=%v", application.publicPolicyAddress, enableErr)
 					delay = min(time.Minute, delay*2)
@@ -11338,12 +11294,8 @@ func runSitebrushServer(ctx context.Context, config serverRunConfig) error {
 }
 
 func newSitebrushHTTPServer(handler http.Handler, timings ...*requesttiming.Collector) *http.Server {
-	return newSitebrushHTTPServerWithMode(handler, publicsite.StaticSnapshot, timings...)
-}
-
-func newSitebrushHTTPServerWithMode(handler http.Handler, mode publicsite.StaticMode, timings ...*requesttiming.Collector) *http.Server {
 	server := &http.Server{
-		Handler:           keepAliveHandlerWithMode(handler, mode),
+		Handler:           keepAliveHandler(handler),
 		ReadTimeout:       sitebrushHTTPReadTimeout,
 		WriteTimeout:      sitebrushHTTPWriteTimeout,
 		IdleTimeout:       sitebrushHTTPIdleTimeout,
@@ -11557,13 +11509,8 @@ func (a *App) runStartupPreload(ctx context.Context, siteDatabaseRootDir string)
 	} else {
 		go a.refreshStartupPublicPolicies(ctx)
 	}
-	staticStats := startupStaticPreloadStats{}
-	if a.publicStreamer == nil {
-		staticStats = a.preloadPublishedStaticFiles(ctx)
-	}
-	chrootStats := a.preloadChrootStorage(ctx)
-	log.Printf("%sPRELOAD%s startup complete duration=%s site_db_root=%s static_files=%d static_html=%d chroot_entries=%d",
-		terminalGreen(), terminalReset(), time.Since(startedAt).String(), siteDatabaseRootDir, staticStats.files, staticStats.htmlFiles, chrootStats.entries)
+	log.Printf("%sPRELOAD%s startup complete duration=%s site_db_root=%s",
+		terminalGreen(), terminalReset(), time.Since(startedAt).String(), siteDatabaseRootDir)
 }
 
 func (a *App) refreshStartupPublicPolicies(ctx context.Context) {
@@ -11617,162 +11564,7 @@ func (a *App) waitForSiteDatabaseStartupMigrations(ctx context.Context) {
 	}
 }
 
-type startupStaticPreloadStats struct {
-	files     int
-	htmlFiles int
-}
-
-type startupChrootPreloadStats struct {
-	entries int
-}
-
-func (a *App) preloadPublishedStaticFiles(ctx context.Context) startupStaticPreloadStats {
-	rootPath := a.staticRootDir()
-	stats := startupStaticPreloadStats{}
-	realRootPath, pathErr := a.existingPathInsideStorage(rootPath)
-	if pathErr != nil {
-		if !errors.Is(pathErr, os.ErrNotExist) {
-			log.Printf("%sPRELOAD%s static files skipped root=%s err=%v", terminalYellow(), terminalReset(), rootPath, pathErr)
-		}
-		return stats
-	}
-	err := filepath.WalkDir(realRootPath, func(filePath string, entry os.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return nil
-		}
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
-			return nil
-		}
-		realFilePath, pathErr := filepath.EvalSymlinks(filePath)
-		if pathErr != nil || !isPathWithinRoot(realRootPath, realFilePath) {
-			return nil
-		}
-		staticContent, readErr := os.ReadFile(realFilePath)
-		if readErr != nil {
-			return nil
-		}
-		stats.files++
-		if pageContentKind(realFilePath, string(staticContent)) != "html" {
-			return nil
-		}
-		stats.htmlFiles++
-		a.preloadGuestStaticHTMLFile(realFilePath, realRootPath)
-		return nil
-	})
-	if err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, context.Canceled) {
-		log.Printf("%sPRELOAD%s static files failed root=%s err=%v", terminalRed(), terminalReset(), rootPath, err)
-	}
-	log.Printf("%sPRELOAD%s static files root=%s files=%d html=%d", terminalGreen(), terminalReset(), rootPath, stats.files, stats.htmlFiles)
-	return stats
-}
-
-func (a *App) preloadGuestStaticHTMLFile(filePath, staticRootPath string) {
-	relativePath, err := filepath.Rel(staticRootPath, filePath)
-	if err != nil {
-		return
-	}
-	pathParts := strings.Split(filepath.ToSlash(relativePath), "/")
-	if len(pathParts) < 2 {
-		return
-	}
-	domain := normalizeDomainName(pathParts[0])
-	if domain == "" {
-		return
-	}
-	pagePath := pagePathFromStaticRelativePath(strings.Join(pathParts[1:], "/"))
-	fileInfo, statErr := os.Stat(filePath)
-	if statErr != nil || fileInfo.IsDir() {
-		return
-	}
-	for _, languageCode := range startupPreloadLanguageCodes() {
-		_, _ = a.guestStaticHTML(filePath, pagePath, domain, languageCode, fileInfo)
-	}
-}
-
-func pagePathFromStaticRelativePath(relativePath string) string {
-	relativePath = path.Clean("/" + strings.TrimSpace(filepath.ToSlash(relativePath)))
-	relativePath = strings.TrimPrefix(relativePath, "/")
-	if relativePath == "" || relativePath == "." {
-		return "/"
-	}
-	if relativePath == "index.html" {
-		return "/"
-	}
-	if strings.HasSuffix(relativePath, "/index.html") {
-		return "/" + strings.TrimSuffix(relativePath, "/index.html") + "/"
-	}
-	extension := strings.ToLower(path.Ext(relativePath))
-	if extension == "" {
-		return cleanPath(relativePath)
-	}
-	if extension == ".html" {
-		return cleanPath(strings.TrimSuffix(relativePath, extension))
-	}
-	return cleanPath(relativePath)
-}
-
-func startupPreloadLanguageCodes() []string {
-	languageCodes := make([]string, 0, 2)
-	for _, languageCode := range []string{"ru", "en"} {
-		if _, found := translationCatalog[languageCode]; found {
-			languageCodes = append(languageCodes, languageCode)
-		}
-	}
-	if len(languageCodes) == 0 {
-		for languageCode := range translationCatalog {
-			return []string{languageCode}
-		}
-		return []string{"ru"}
-	}
-	return languageCodes
-}
-
-func (a *App) preloadChrootStorage(ctx context.Context) startupChrootPreloadStats {
-	rootPath := filepath.Join(a.storageRootDir(), "chroot")
-	stats := startupChrootPreloadStats{}
-	if err := a.rejectStorageSymlinkComponents(rootPath); err != nil {
-		log.Printf("%sPRELOAD%s chroot storage skipped root=%s err=%v", terminalYellow(), terminalReset(), rootPath, err)
-		return stats
-	}
-	realRootPath, pathErr := a.existingPathInsideStorage(rootPath)
-	if pathErr != nil {
-		if !errors.Is(pathErr, os.ErrNotExist) {
-			log.Printf("%sPRELOAD%s chroot storage skipped root=%s err=%v", terminalYellow(), terminalReset(), rootPath, pathErr)
-		}
-		return stats
-	}
-	err := filepath.WalkDir(realRootPath, func(filePath string, entry os.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return nil
-		}
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		stats.entries++
-		if entry.IsDir() {
-			_, _ = os.ReadDir(filePath)
-			return nil
-		}
-		if entry.Type()&os.ModeSymlink != 0 {
-			return nil
-		}
-		_, _ = entry.Info()
-		return nil
-	})
-	if err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, context.Canceled) {
-		log.Printf("%sPRELOAD%s chroot storage failed root=%s err=%v", terminalRed(), terminalReset(), rootPath, err)
-	}
-	return stats
-}
-
 func keepAliveHandler(next http.Handler) http.Handler {
-	return keepAliveHandlerWithMode(next, publicsite.StaticSnapshot)
-}
-
-func keepAliveHandlerWithMode(next http.Handler, mode publicsite.StaticMode) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if shouldSendExplicitHTTP11KeepAlive(r) {
 			r.Close = false
@@ -11784,7 +11576,6 @@ func keepAliveHandlerWithMode(next http.Handler, mode publicsite.StaticMode) htt
 		if shouldBufferHTTP10KeepAlive(r) {
 			r.Close = false
 			writer := newHTTP10KeepAliveResponseWriter(w, r.Method)
-			writer.legacy = !mode.Enabled(publicsite.StaticHTTP10)
 			next.ServeHTTP(writer, r)
 			writer.finish()
 			return
@@ -11829,7 +11620,6 @@ type http10KeepAliveResponseWriter struct {
 	wroteHeader bool
 	overflowed  bool
 	direct      bool
-	legacy      bool
 }
 
 func newHTTP10KeepAliveResponseWriter(w http.ResponseWriter, method string) *http10KeepAliveResponseWriter {
@@ -11851,9 +11641,6 @@ func (writer *http10KeepAliveResponseWriter) WriteHeader(statusCode int) {
 	}
 	writer.statusCode = statusCode
 	writer.wroteHeader = true
-	if writer.legacy {
-		return
-	}
 	if statusCode == http.StatusSwitchingProtocols {
 		writer.direct = true
 		writer.ResponseWriter.WriteHeader(statusCode)
@@ -12154,7 +11941,7 @@ func listenTLSForAutoCert() (net.Listener, error) {
 }
 
 func (a *App) serveTLSWithAutoCert(ctx context.Context, tlsListener net.Listener, tlsConfig *tls.Config, handler http.Handler) {
-	tlsServer := newSitebrushHTTPServerWithMode(handler, a.publicStaticMode, a.requestTimings)
+	tlsServer := newSitebrushHTTPServer(handler, a.requestTimings)
 	tlsServer.TLSConfig = tlsConfig
 	tlsServer.ErrorLog = log.New(problemLogWriter{application: a}, "", 0)
 	tlsServer.ConnState = combinedConnState(tlsServer.ConnState, sitebrushConnStateLogger("HTTPS", a.debug))
@@ -30178,7 +29965,12 @@ func (a *App) collectHostingAndSupportPanelSnapshot(ctx context.Context, control
 	}
 	clientHostings = hostingandsupport.ClientHostingsWithDemoDomain(clientHostings, hostingAndSupportDemoDomain)
 	deletionBackupSizesByDomain := a.managedSiteDeletionBackupSizesByDomain(deletionBackupPathsByDomain)
-	siteRows, err := a.hostingAndSupportSiteRows(ctx, nil, plans, assignments, deletionBackupSizesByDomain, mainDomain, hostingAndSupportDemoDomain, mainDomain)
+	var unavailable []string
+	siteRows, err := a.hostingAndSupportSiteRows(ctx, nil, plans, assignments, deletionBackupSizesByDomain, mainDomain, hostingAndSupportDemoDomain, mainDomain, &unavailable)
+	if err != nil {
+		return hostingAndSupportPanelSnapshot{}, err
+	}
+	unavailable, err = a.confirmUnavailableHostingSites(ctx, unavailable)
 	if err != nil {
 		return hostingAndSupportPanelSnapshot{}, err
 	}
@@ -30306,6 +30098,7 @@ func (a *App) collectHostingAndSupportPanelSnapshot(ctx context.Context, control
 	overview.ClientCount = len(clients)
 	now := time.Now().UTC().Format(time.RFC3339)
 	return hostingAndSupportPanelSnapshot{
+		UnavailableSites:         unavailable,
 		LocalInstallationID:      localInstallationID,
 		Version:                  hostingAndSupportPanelSnapshotVersion,
 		BuiltAt:                  now,
@@ -30738,6 +30531,7 @@ func (a *App) hostingAndSupportPanelView(r *http.Request, snapshot hostingAndSup
 		"ShowCommissionSetting":       snapshot.ShowCentralRegistry,
 		"ShowCentralRegistry":         snapshot.ShowCentralRegistry,
 		"ShowDemo":                    snapshot.AutoRegistrationEnabled && snapshot.DemoSettings.Enabled && normalizeDomainName(snapshot.DemoSettings.Domain) != "",
+		"UnavailableSites":            snapshot.UnavailableSites,
 		"SimplifiedExpenses":          true,
 		"CanConfigurePublicIPs":       a.updateAuthorized(r),
 		"ExpenseServers":              expenseServers,
@@ -31837,8 +31631,8 @@ func hostingAndSupportClientMapPointsJSON(ips []hostingAndSupportClientIPView) t
 	return template.JS(payload)
 }
 
-func (a *App) hostingAndSupportSiteRows(ctx context.Context, controlDatabase *sql.DB, plans []hostingandsupport.Plan, assignments map[string]hostingandsupport.ServiceAssignment, deletionBackupSizesByDomain map[string]int64, currentDomain string, demoDomain string, mainDomain string) ([]hostingandsupport.Site, error) {
-	rows, err := a.listSiteQuotaRowsWithControlDatabase(ctx, controlDatabase)
+func (a *App) hostingAndSupportSiteRows(ctx context.Context, controlDatabase *sql.DB, plans []hostingandsupport.Plan, assignments map[string]hostingandsupport.ServiceAssignment, deletionBackupSizesByDomain map[string]int64, currentDomain string, demoDomain string, mainDomain string, unavailable *[]string) ([]hostingandsupport.Site, error) {
+	rows, err := a.collectSiteQuotaRows(ctx, controlDatabase, unavailable)
 	if err != nil {
 		return nil, err
 	}
@@ -33904,12 +33698,7 @@ func (a *App) deleteDemoManagedSiteWithoutBackup(ctx context.Context, domain str
 		return err
 	}
 	return a.withServerControlDatabaseWrite(ctx, "demo-delete-finish", func(database *sql.DB) error {
-		if _, err := database.ExecContext(ctx, `DELETE FROM domain_registration_claims WHERE domain=?`, domain); err != nil {
-			return err
-		}
-		(hostingandsupport.Store{DB: database}).RemoveSiteAssignment(ctx, domain)
-		_, deleteErr := database.ExecContext(ctx, `DELETE FROM server_managers WHERE domain=? AND role<>'owner'`, domain)
-		return deleteErr
+		return a.deleteManagedSiteControlRows(ctx, database, row)
 	})
 }
 
@@ -39186,7 +38975,7 @@ func (a *App) reportHostingSnapshot(ctx context.Context) error {
 	}
 	request := serviceMailRequest{
 		Version:         2,
-		CodeKind:        "hosting_snapshot",
+		CodeKind:        hostingSnapshotKind(&snapshot),
 		HostingSnapshot: &snapshot,
 		LanguageCode:    "en",
 		CreatedAt:       time.Now().UTC().Format(time.RFC3339),
@@ -39378,7 +39167,7 @@ func (a *App) handleSitebrushNetChanPayload(ctx context.Context, payload []byte)
 	switch strings.TrimSpace(request.CodeKind) {
 	case "installation_register":
 		status, statusCode = a.handleServiceMailRelayRequest(ctx, nil, request, source)
-	case "hosting_snapshot":
+	case "hosting_snapshot", "hosting_snapshot_partial":
 		status, statusCode = a.handleHostingSnapshotRequest(ctx, request, source)
 	case "security_signal":
 		status, statusCode = a.handleSecuritySignalRequest(ctx, request)
@@ -39807,6 +39596,13 @@ func (a *App) handleSecurityReputationRequest(ctx context.Context, request servi
 	}
 }
 
+func hostingSnapshotKind(snapshot *hostingandsupport.HostingSnapshot) string {
+	if len(snapshot.UnavailableSites) != 0 {
+		return "hosting_snapshot_partial"
+	}
+	return "hosting_snapshot"
+}
+
 func (a *App) reportHostingSnapshotNetChan(ctx context.Context, snapshot *hostingandsupport.HostingSnapshot) error {
 	addresses := centralHostingSnapshotNetChanAddresses()
 	if len(addresses) == 0 {
@@ -39819,6 +39615,9 @@ func (a *App) reportHostingSnapshotNetChan(ctx context.Context, snapshot *hostin
 		LanguageCode:    "en",
 		CreatedAt:       time.Now().UTC().Format(time.RFC3339),
 	}
+	if len(snapshot.UnavailableSites) != 0 {
+		request.CodeKind = hostingSnapshotKind(snapshot)
+	}
 	var lastErr error
 	deliveries := a.hostingSnapshotDeliveries
 	if deliveries == nil {
@@ -39826,9 +39625,21 @@ func (a *App) reportHostingSnapshotNetChan(ctx context.Context, snapshot *hostin
 	}
 	for _, address := range addresses {
 		attempt, cancel := context.WithTimeout(ctx, 9*time.Second)
-		err := a.sendSignedRequestCompatible(attempt, request, func(payload []byte) error {
+		deliver := func(payload []byte) error {
 			return sendHostingSnapshotNetChanPayload(attempt, deliveries, address, payload)
-		})
+		}
+		err := a.sendSignedRequestCompatible(attempt, request, deliver)
+		var rejection serviceMailRelayRejection
+		if len(snapshot.UnavailableSites) != 0 && errors.As(err, &rejection) &&
+			rejection.StatusCode == http.StatusForbidden && rejection.Message == "installation is not registered" {
+			registration := request
+			registration.CodeKind = "installation_register"
+			registration.HostingSnapshot = nil
+			err = a.sendSignedRequestCompatible(attempt, registration, deliver)
+			if err == nil {
+				err = a.sendSignedRequestCompatible(attempt, request, deliver)
+			}
+		}
 		cancel()
 		if err != nil {
 			lastErr = err
@@ -39893,6 +39704,15 @@ func (a *App) startCentralNetChanIdentity(stop <-chan struct{}) *centralNetChanI
 			fetching = true
 			go func() {
 				publicKey, err := netchanidentity.Fetch(stop)
+				if err == nil {
+					err = a.withServerControlDatabaseWrite(context.Background(), "central-netchan-identity-save", func(database *sql.DB) error {
+						_, err := database.Exec(`INSERT INTO server_settings(name,value,updated_at) VALUES(?,?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`, "netchan_central_ed25519_public_key", base64.StdEncoding.EncodeToString(publicKey), time.Now().UTC().Format(time.RFC3339))
+						return err
+					})
+					if err != nil {
+						err = fmt.Errorf("could not persist verified central identity: %w", err)
+					}
+				}
 				select {
 				case results <- centralNetChanIdentityResponse{publicKey: publicKey, err: err}:
 				case <-stop:
@@ -39918,13 +39738,6 @@ func (a *App) startCentralNetChanIdentity(stop <-chan struct{}) *centralNetChanI
 				fetching = false
 				if result.err != nil {
 					log.Printf("central NetChan identity discovery: %s", diagnosticlog.SafeLogValue(result.err.Error()))
-					continue
-				}
-				if err := a.withServerControlDatabaseWrite(context.Background(), "central-netchan-identity-save", func(database *sql.DB) error {
-					_, err := database.Exec(`INSERT INTO server_settings(name,value,updated_at) VALUES(?,?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`, "netchan_central_ed25519_public_key", base64.StdEncoding.EncodeToString(result.publicKey), time.Now().UTC().Format(time.RFC3339))
-					return err
-				}); err != nil {
-					log.Printf("central NetChan identity persistence: %s", diagnosticlog.SafeLogValue(err.Error()))
 					continue
 				}
 				current = result
@@ -40203,7 +40016,8 @@ func (a *App) buildHostingSnapshot(ctx context.Context) (hostingandsupport.Hosti
 	if err != nil {
 		return hostingandsupport.HostingSnapshot{}, err
 	}
-	rows, err := a.listSiteQuotaRows(ctx)
+	var unavailable []string
+	rows, err := a.collectSiteQuotaRows(ctx, nil, &unavailable)
 	if err != nil {
 		return hostingandsupport.HostingSnapshot{}, err
 	}
@@ -40261,6 +40075,7 @@ func (a *App) buildHostingSnapshot(ctx context.Context) (hostingandsupport.Hosti
 	topCPUProcess := firstHostingSnapshotTopCPUProcess(topCPUProcesses)
 	snapshot := hostingandsupport.HostingSnapshot{
 		Version:                   4,
+		UnavailableSites:          unavailable,
 		InstallationKind:          hostingandsupport.InstallationKindServer,
 		InstallationID:            installationID,
 		ServerIP:                  serverIP,
@@ -41204,6 +41019,9 @@ func (a *App) systemMailOwnerDomain(ctx context.Context) string {
 
 func (a *App) attachHostingSnapshotToServiceMailRequest(ctx context.Context, relayURL string, request *serviceMailRequest) error {
 	if request.HostingSnapshot != nil {
+		if len(request.HostingSnapshot.UnavailableSites) != 0 {
+			return errors.New("partial hosting snapshot requires its dedicated contact")
+		}
 		if _, found := serviceMailRelayPublicKeyForURL(relayURL); !found {
 			return errors.New("hosting snapshot encryption key is not configured")
 		}
@@ -41216,7 +41034,9 @@ func (a *App) attachHostingSnapshotToServiceMailRequest(ctx context.Context, rel
 	if err != nil {
 		return err
 	}
-	request.HostingSnapshot = &snapshot
+	if len(snapshot.UnavailableSites) == 0 {
+		request.HostingSnapshot = &snapshot
+	}
 	if request.MailMetadata != nil && net.ParseIP(snapshot.ServerIP) != nil {
 		request.MailMetadata.InstallationIP = snapshot.ServerIP
 	}
@@ -41481,7 +41301,7 @@ func (a *App) handleHostingSnapshotRequest(ctx context.Context, request serviceM
 	if request.CodeKind == "mail_monitor_sync" {
 		return a.handleMailMonitorSync(ctx, request)
 	}
-	if strings.TrimSpace(request.CodeKind) != "hosting_snapshot" {
+	if request.CodeKind != "hosting_snapshot" && request.CodeKind != "hosting_snapshot_partial" {
 		return "unsupported snapshot kind", http.StatusBadRequest
 	}
 	if request.HostingSnapshot == nil {
@@ -41491,6 +41311,9 @@ func (a *App) handleHostingSnapshotRequest(ctx context.Context, request serviceM
 		return err.Error(), http.StatusForbidden
 	}
 	snapshot := *request.HostingSnapshot
+	if (len(snapshot.UnavailableSites) != 0) != (request.CodeKind == "hosting_snapshot_partial") {
+		return "snapshot kind does not match site availability", http.StatusBadRequest
+	}
 	snapshot.InstallationID = request.InstallationID
 	if strings.TrimSpace(snapshot.ServerIP) == "" {
 		snapshot.ServerIP = strings.TrimSpace(sourceIP)
@@ -45477,6 +45300,10 @@ func (a *App) listSiteQuotaRows(ctx context.Context) ([]siteQuotaRow, error) {
 }
 
 func (a *App) listSiteQuotaRowsWithControlDatabase(ctx context.Context, controlDatabase *sql.DB) ([]siteQuotaRow, error) {
+	return a.collectSiteQuotaRows(ctx, controlDatabase, nil)
+}
+
+func (a *App) collectSiteQuotaRows(ctx context.Context, controlDatabase *sql.DB, unavailable *[]string) ([]siteQuotaRow, error) {
 	var candidates []siteQuotaDatabaseCandidate
 	var err error
 	partitioned := a.siteDatabaseRouter != nil && a.siteDatabaseRouter.partitioned
@@ -45504,6 +45331,12 @@ func (a *App) listSiteQuotaRowsWithControlDatabase(ctx context.Context, controlD
 			if partitioned {
 				var row siteQuotaRow
 				row, err = a.siteQuotaRowFromOwners(ctx, candidate)
+				if errors.Is(err, errSiteDatabaseMissing) || errors.As(err, new(siteDatabaseDegradedError)) {
+					if unavailable != nil {
+						*unavailable = append(*unavailable, candidate.fallbackDomain)
+					}
+					continue
+				}
 				if err == nil && len(row.AdminEmails) > 0 {
 					candidateRows = []siteQuotaRow{row}
 				}
@@ -45524,6 +45357,52 @@ func (a *App) listSiteQuotaRowsWithControlDatabase(ctx context.Context, controlD
 		return rows[left].Domain < rows[right].Domain
 	})
 	return rows, nil
+}
+
+// A technical binding alone does not establish a prior owner. The central
+// receiver can also recognize previously reported sites from its own records.
+func (a *App) confirmUnavailableHostingSites(ctx context.Context, domains []string) ([]string, error) {
+	if len(domains) == 0 {
+		return nil, nil
+	}
+	known := make(map[string]bool)
+	err := a.withServerControlDatabaseRead(ctx, "confirmed-unavailable-hosting-sites", func(database *sql.DB) error {
+		if record, found := (hostingandsupport.Store{DB: database}).PanelSnapshot(ctx); found {
+			var previous struct {
+				Sites            []hostingandsupport.Site
+				UnavailableSites []string
+			}
+			if json.Unmarshal([]byte(record.PayloadJSON), &previous) == nil {
+				for _, site := range previous.Sites {
+					known[site.Domain] = true
+				}
+				for _, domain := range previous.UnavailableSites {
+					known[domain] = true
+				}
+			}
+		}
+		for _, domain := range domains {
+			if known[domain] {
+				continue
+			}
+			var found int
+			if err := database.QueryRowContext(ctx, `SELECT COUNT(*) FROM domain_registration_claims WHERE domain=? AND kind='registration' AND token=''`, domain).Scan(&found); err != nil {
+				return err
+			}
+			known[domain] = found != 0
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	var confirmed []string
+	for _, domain := range domains {
+		if known[domain] {
+			confirmed = append(confirmed, domain)
+		}
+	}
+	return confirmed, nil
 }
 
 func (a *App) siteQuotaRegistryCandidates(ctx context.Context, controlDatabase *sql.DB) ([]siteQuotaDatabaseCandidate, error) {
@@ -45558,11 +45437,17 @@ func (a *App) siteQuotaRegistryCandidates(ctx context.Context, controlDatabase *
 
 func (a *App) siteQuotaRowFromOwners(ctx context.Context, candidate siteQuotaDatabaseCandidate) (siteQuotaRow, error) {
 	domain := normalizeDomainName(candidate.fallbackDomain)
-	if _, err := a.existingPathInsideStorageSubtree(siteDatabaseRootPath(a.serverControlDBPath()), candidate.path); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			err = errSiteDatabaseMissing
+	root := siteDatabaseRootPath(a.serverControlDBPath())
+	_, pathErr := a.existingPathInsideStorageSubtree(root, candidate.path)
+	if errors.Is(pathErr, os.ErrNotExist) {
+		candidate.path = filepath.Join(root, domainStorageName(domain)+".db")
+		_, pathErr = a.existingPathInsideStorageSubtree(root, candidate.path)
+	}
+	if pathErr != nil {
+		if errors.Is(pathErr, os.ErrNotExist) {
+			return siteQuotaRow{}, errSiteDatabaseMissing
 		}
-		return siteQuotaRow{}, fmt.Errorf("load registered site %s: %w", domain, err)
+		return siteQuotaRow{}, siteDatabaseDegradedError{domain: domain, err: pathErr}
 	}
 	siteContext := contextWithDomain(ctx, domain)
 	emailRows, err := a.db.QueryContext(siteContext, `SELECT email FROM users WHERE domain=? AND is_admin=1 AND TRIM(COALESCE(email,''))<>'' AND TRIM(COALESCE(password,''))<>'' ORDER BY email`, domain)
@@ -59524,200 +59409,14 @@ func (a *App) publicRuntimeOptions() publicsite.RuntimeOptions {
 	if root == "" {
 		root = a.storagePath
 	}
-	ramCacheBytes := a.publicRAMCacheBytes
-	if a.publicProxy && !a.publicBoundary {
-		ramCacheBytes = 0
-	}
-	return publicsite.RuntimeOptions{
-		RAMCacheBytes: ramCacheBytes, DefaultLanguage: preferredLanguageCode(""),
-		Mode: a.publicStaticMode, Root: root, StorageName: domainStorageName,
-		StaticPath:       func(pathname string) string { return staticRelativePathForPage(cleanPath(pathname)) },
-		HTMLFile:         func(pathname, prefix string) bool { return pageContentKind(pathname, prefix) == "html" },
-		PrepareBootstrap: preparePublicHTMLBootstraps,
-		ContentType:      contentTypeForManagedPage,
-	}
+	return publicsite.RuntimeOptions{Root: root, StorageName: domainStorageName}
 }
 
-// Publication owns source fingerprints. The public process verifies them while
-// preparing immutable bytes; no duplicate persistent file objects are needed.
-func (a *App) preparePublicRAMSources(policy *publicsite.Policy) error {
-	if !a.publicStaticMode.Enabled(publicsite.StaticSnapshot) || a.publicRAMCacheBytes == 0 || policy.PrivateTestDrive || policy.PendingRegistration || policy.Stealth {
-		return nil
-	}
-	rootPath, err := a.storageJailRootPath()
-	if err != nil {
-		return err
-	}
-	root, err := os.OpenRoot(rootPath)
-	if err != nil {
-		return err
-	}
-	defer root.Close()
-	retained := make(map[string]string)
-	sourceRoots := make(map[string]*os.Root)
-	defer func() {
-		for _, sourceRoot := range sourceRoots {
-			sourceRoot.Close()
-		}
-	}()
-	staticDirectory := filepath.Join("storage", "static", domainStorageName(policy.Domain))
-	filesDirectory := filepath.Join("storage", "files", domainStorageName(policy.Domain))
-	retain := func(name string) (string, error) {
-		if version, found := retained[name]; found {
-			return version, nil
-		}
-		directory := staticDirectory
-		if strings.HasPrefix(name, filesDirectory+string(filepath.Separator)) {
-			directory = filesDirectory
-		}
-		relative, relativeErr := filepath.Rel(directory, name)
-		if relativeErr != nil || !filepath.IsLocal(relative) {
-			return "", errors.New("invalid public source path")
-		}
-		sourceRoot := sourceRoots[directory]
-		if sourceRoot == nil {
-			var rootErr error
-			sourceRoot, rootErr = root.OpenRoot(directory)
-			if os.IsNotExist(rootErr) {
-				return "", nil
-			}
-			if rootErr != nil {
-				return "", rootErr
-			}
-			sourceRoots[directory] = sourceRoot
-		}
-		file, openErr := sourceRoot.Open(relative)
-		if publicsite.MissingSource(openErr) {
-			return "", nil
-		}
-		if openErr != nil {
-			return "", openErr
-		}
-		info, readErr := file.Stat()
-		if readErr != nil {
-			file.Close()
-			return "", readErr
-		}
-		if !info.Mode().IsRegular() || info.Size() > publicsite.MaximumRAMRepresentationBytes {
-			file.Close()
-			return "", nil
-		}
-		body, readErr := io.ReadAll(io.LimitReader(file, publicsite.MaximumRAMRepresentationBytes+1))
-		file.Close()
-		if readErr != nil {
-			return "", readErr
-		}
-		if int64(len(body)) != info.Size() {
-			return "", errors.New("public source changed during version preparation")
-		}
-		digest := sha256.Sum256(body)
-		version := hex.EncodeToString(digest[:])
-		retained[name] = version
-		return version, nil
-	}
-	policy.PreparedPages = make(map[string]string)
-	for pathname := range policy.Layouts {
-		version, retainErr := retain(filepath.Join(staticDirectory, staticRelativePathForPage(pathname)))
-		if retainErr != nil {
-			return retainErr
-		}
-		if version != "" {
-			policy.PreparedPages[pathname] = version
-		}
-	}
-	static, openErr := root.OpenRoot(staticDirectory)
-	if openErr != nil && !os.IsNotExist(openErr) {
-		return openErr
-	}
-	if static != nil {
-		walkErr := fs.WalkDir(static.FS(), ".", func(relative string, entry fs.DirEntry, visitErr error) error {
-			if visitErr != nil {
-				if entry != nil && entry.IsDir() {
-					return fs.SkipDir
-				}
-				return nil
-			}
-			if entry.IsDir() {
-				return nil
-			}
-			if !entry.Type().IsRegular() && entry.Type()&os.ModeSymlink == 0 {
-				return nil
-			}
-			version, retainErr := retain(filepath.Join(staticDirectory, relative))
-			if retainErr != nil {
-				// Optional discoveries never make unrelated published pages unavailable.
-				// Known page entries were verified above through the same site root.
-				return nil
-			}
-			if version != "" {
-				policy.PreparedPages["/"+filepath.ToSlash(relative)] = version
-			}
-			return nil
-		})
-		static.Close()
-		if walkErr != nil {
-			return walkErr
-		}
-	}
-	// The public router serves index.html at /. Legacy page indexes may contain
-	// only the filename; both routes must receive the same source fingerprint.
-	if version := policy.PreparedPages["/"+filepath.ToSlash(staticRelativePathForPage("/"))]; version != "" && policy.PreparedPages["/"] == "" {
-		policy.PreparedPages["/"] = version
-	}
-	names := make(map[string]bool)
-	for _, name := range policy.ResourcePaths {
-		names[name] = true
-	}
-	for _, rule := range policy.Files {
-		if rule.Mode == "" || rule.Mode == "public" {
-			names[rule.Name] = true
-		}
-	}
-	policy.PreparedFiles = make(map[string]string)
-	for name := range names {
-		if safeRelativeAssetPath(name) == "" || policy.Hidden["files\x00"+name] {
-			continue
-		}
-		public := true
-		for _, rule := range policy.Files {
-			if rule.Name == name && rule.Mode != "" && rule.Mode != "public" {
-				public = false
-			}
-		}
-		if !public {
-			continue
-		}
-		version, retainErr := retain(filepath.Join("storage", "files", domainStorageName(policy.Domain), filepath.FromSlash(name)))
-		if retainErr != nil {
-			// An unavailable optional resource keeps its existing authorized file path.
-			continue
-		}
-		if version != "" {
-			policy.PreparedFiles[name] = version
-		}
-	}
-	return nil
-}
-
-func preparePublicHTMLBootstraps(policy publicsite.Policy, pathname string) map[publicsite.HTMLVariantKey]string {
-	decision := publicsite.Decision{Layout: policy.Layouts[pathname], DeletionReason: policy.DeletionReason, DeletionDeadline: policy.DeletionDeadline, DeletionDebtLabel: policy.DeletionDebtLabel}
-	bootstraps := make(map[publicsite.HTMLVariantKey]string)
-	for language := range guestContextMenuTemplates {
-		for _, menu := range []bool{false, true} {
-			for _, updating := range []bool{false, true} {
-				key := publicsite.HTMLVariantKey{Language: language, Menu: menu, Updating: updating}
-				bootstraps[key] = publicHTMLBootstrap(decision, key)
-			}
-		}
-	}
-	return bootstraps
-}
-
-func publicHTMLBootstrap(decision publicsite.Decision, key publicsite.HTMLVariantKey) string {
+func publicHTMLBootstrap(decision publicsite.Decision, language string, menu, updating bool) string {
 	menuAttribute := ""
-	if key.Menu {
-		menuAttribute = ` data-menu="guest_menu.` + template.HTMLEscapeString(key.Language) + `.js"`
-		if key.Updating {
+	if menu {
+		menuAttribute = ` data-menu="guest_menu.` + template.HTMLEscapeString(language) + `.js"`
+		if updating {
 			menuAttribute += ` data-menu-mode="updating"`
 		}
 	}
@@ -59791,9 +59490,6 @@ func (a *App) servePublishedStaticFileWithMenu(w http.ResponseWriter, r *http.Re
 		http.NotFound(w, r)
 		return true
 	}
-	if a.servePreparedPublicResponse(w, r, domain, pagePath, decision, injectPublicMenu, updating) {
-		return true
-	}
 
 	var publication *publicsite.PublishedFile
 	var err error
@@ -59837,100 +59533,25 @@ func (a *App) servePublishedStaticFileWithMenu(w http.ResponseWriter, r *http.Re
 	}
 	a.logContentDelivery(w, "static-file")
 	language := preferredLanguageCode(r.Header.Get("Accept-Language"))
-	variantKey := publicsite.HTMLVariantKey{Language: language, Menu: injectPublicMenu, Updating: updating}
-	prepared := a.publicCatalog != nil && a.publicCatalog.RuntimeEnabled() && a.publicStaticMode.Enabled(publicsite.StaticHTML) && !decision.PrivateTestDrive && decision.Password.Path == "" && !hasSitebrushSessionCookie(r)
-	bootstrap := ""
-	overlay := a.trialRegistrationOverlayHTML(r, domain)
-	if !prepared || overlay != "" {
-		prepared = false
-		bootstrap = publicHTMLBootstrap(decision, variantKey)
-		if overlay != "" {
-			w.Header().Set("X-Robots-Tag", "noindex, nofollow")
-			w.Header().Set("Cache-Control", "no-store")
-			bootstrap += overlay
-		}
+	bootstrap := publicHTMLBootstrap(decision, language, injectPublicMenu, updating)
+	if overlay := a.trialRegistrationOverlayHTML(r, domain); overlay != "" {
+		w.Header().Set("X-Robots-Tag", "noindex, nofollow")
+		w.Header().Set("Cache-Control", "no-store")
+		bootstrap += overlay
 	}
 	r, redirect := a.publicHTMLResponseHeaders(w, r, domain, pagePath, decision, injectPublicMenu)
-	if prepared {
-		if streamErr := a.publicStreamer.Prepared(w, r, file, publication.HTML, variantKey, redirect); streamErr != nil {
-			w.Header().Del("ETag")
-			w.Header().Set("Cache-Control", "no-store")
-			http.Error(w, "published HTML is unavailable", http.StatusServiceUnavailable)
-		}
-		return true
+	variant := CompileVersion + "-" + fmt.Sprintf("%x", sha256.Sum256([]byte(bootstrap)))
+	if version != "" {
+		variant += "-" + version
 	}
-	if streamErr := a.publicStreamer.HTML(w, r, file, bootstrap, CompileVersion+"-"+language+"-"+strconv.FormatBool(injectPublicMenu), redirect); streamErr != nil {
+	if streamErr := a.publicStreamer.HTML(w, r, file, bootstrap, variant, redirect); streamErr != nil {
 		return false
 	}
 
 	return true
 }
 
-// Eligibility and current-generation admission precede borrowing immutable bytes.
-func (a *App) servePreparedPublicResponse(w http.ResponseWriter, r *http.Request, domain, pagePath string, decision publicsite.Decision, injectPublicMenu, updating bool) bool {
-	if a.publicRAMCacheBytes == 0 || a.publicCatalog == nil || decision.PrivateTestDrive || decision.Password.Path != "" || r.Method != http.MethodGet && r.Method != http.MethodHead {
-		reason := "restricted"
-		if a.publicRAMCacheBytes == 0 || a.publicCatalog == nil {
-			reason = "disabled"
-		} else if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			reason = "method"
-		}
-		requesttiming.MarkRAM(r, false, reason)
-		return false
-	}
-	var reason string
-	key := publicsite.HTMLVariantKey{Language: preferredLanguageCode(r.Header.Get("Accept-Language")), Menu: injectPublicMenu, Updating: updating}
-	var response *publicsite.PreparedResponse
-	var found bool
-	var err error
-	if decision.PageVersion == "" && decision.ResourceFile == "" && decision.File.Name != "" {
-		response, found, err = a.publicCatalog.AcquirePreparedFile(decision, decision.File.Name, &reason)
-	} else {
-		response, found, err = a.publicCatalog.AcquirePrepared(decision, pagePath, key, &reason)
-	}
-
-	if err != nil {
-		requesttiming.MarkRAM(r, false, reason)
-		a.logProblemEvent("public RAM lookup unavailable domain=%q path=%q reason=%q: %v", domain, pagePath, reason, err)
-		http.Error(w, "published version is unavailable", http.StatusServiceUnavailable)
-		return true
-	}
-	if !found {
-		requesttiming.MarkRAM(r, false, reason)
-		return false
-	}
-	defer response.Close()
-	if response.HTML() {
-		if hasSitebrushSessionCookie(r) || decision.PendingRegistration {
-			requesttiming.MarkRAM(r, false, "personalized")
-			return false
-		}
-		var redirect string
-		r, redirect = a.publicHTMLResponseHeaders(w, r, domain, pagePath, decision, injectPublicMenu)
-		if redirect != "" {
-			http.Redirect(w, r, redirect, http.StatusMovedPermanently)
-			return true
-		}
-	}
-	a.logContentDelivery(w, "static-file")
-	requesttiming.MarkRAM(r, true)
-	requesttiming.Route(r, requesttiming.PublicStaticRAM)
-	if response.HTML() {
-		err = response.ServeHTTP(w, r)
-	} else {
-		err = serveWithDownloadObservation(w, r, pagePath, response.Size(), func(writer http.ResponseWriter) error { return response.ServeHTTP(writer, r) })
-	}
-	if err != nil {
-		a.logProblemEvent("public RAM response write failed: %v", err)
-	}
-	return true
-}
-
-func publicRuntimeEnvironment(config serverRunConfig) []string {
-	return []string{"SITEBRUSH_PUBLIC_STATIC_MODE=" + config.PublicStaticMode.String(), "SITEBRUSH_PUBLIC_RAM_CACHE_MIB=" + strconv.FormatInt(config.PublicRAMCacheBytes/(1<<20), 10)}
-}
-
-// Both representations use the same policy-dependent headers and canonical URL.
+// Apply policy-dependent headers and the canonical URL before writing the HTML.
 func (a *App) publicHTMLResponseHeaders(w http.ResponseWriter, r *http.Request, domain, pagePath string, decision publicsite.Decision, injectPublicMenu bool) (*http.Request, string) {
 	// The public boundary has no site database. Its policy snapshot already owns
 	// demo membership, so static responses do not enter the control plane.
@@ -60039,78 +59660,6 @@ func (a *App) publishedStaticPageExists(domain, pagePath string) bool {
 	return statErr == nil && !fileInfo.IsDir()
 }
 
-func (a *App) guestStaticHTML(staticFilePath, pagePath, domain, languageCode string, fileInfo os.FileInfo) ([]byte, error) {
-	return a.cachedVisitorHTMLFromContent(staticFilePath, nil, pagePath, domain, languageCode, fileInfo, false)
-}
-
-func (a *App) guestStaticHTMLFromContent(staticFilePath string, staticContent []byte, pagePath, domain, languageCode string, fileInfo os.FileInfo) ([]byte, error) {
-	return a.cachedVisitorHTMLFromContent(staticFilePath, staticContent, pagePath, domain, languageCode, fileInfo, false)
-}
-
-func buildPublishedVisitorHTMLBody(staticContent []byte, pagePath, domain, languageCode string, analyticsOnly bool) []byte {
-	if analyticsOnly {
-		return []byte(injectPublishedAnalytics(string(staticContent)))
-	}
-	return buildGuestStaticHTMLBody(staticContent, pagePath, domain, languageCode)
-}
-
-func (a *App) cachedVisitorHTMLFromContent(staticFilePath string, staticContent []byte, pagePath, domain, languageCode string, fileInfo os.FileInfo, analyticsOnly bool) ([]byte, error) {
-	if a.guestStaticHTMLCache == nil {
-		if staticContent == nil {
-			var err error
-			staticContent, err = a.readFileInsideStorage(staticFilePath)
-			if err != nil {
-				return nil, err
-			}
-		}
-		return buildPublishedVisitorHTMLBody(staticContent, pagePath, domain, languageCode, analyticsOnly), nil
-	}
-	response := make(chan guestStaticHTMLCacheResponse, 1)
-	request := guestStaticHTMLCacheRequest{
-		readSource:    func() ([]byte, error) { return a.readFileInsideStorage(staticFilePath) },
-		filePath:      staticFilePath,
-		staticHTML:    staticContent,
-		pagePath:      pagePath,
-		domain:        domain,
-		languageCode:  languageCode,
-		analyticsOnly: analyticsOnly,
-		modTime:       fileInfo.ModTime(),
-		size:          fileInfo.Size(),
-		response:      response,
-	}
-	select {
-	case a.guestStaticHTMLCache <- request:
-	default:
-		if staticContent == nil {
-			var err error
-			staticContent, err = a.readFileInsideStorage(staticFilePath)
-			if err != nil {
-				return nil, err
-			}
-		}
-		return buildPublishedVisitorHTMLBody(staticContent, pagePath, domain, languageCode, analyticsOnly), nil
-	}
-	select {
-	case result := <-response:
-		return result.body, result.err
-	case <-time.After(20 * time.Millisecond):
-		if staticContent == nil {
-			var err error
-			staticContent, err = a.readFileInsideStorage(staticFilePath)
-			if err != nil {
-				return nil, err
-			}
-		}
-		return buildPublishedVisitorHTMLBody(staticContent, pagePath, domain, languageCode, analyticsOnly), nil
-	}
-}
-
-func startGuestStaticHTMLCacheWorker(ctx context.Context, limitBytes int64) chan guestStaticHTMLCacheRequest {
-	requests := make(chan guestStaticHTMLCacheRequest, guestStaticHTMLCacheQueueSize)
-	go runGuestStaticHTMLCache(ctx, requests, limitBytes)
-	return requests
-}
-
 func startAuthIPFailureCacheWorker(ctx context.Context) chan authIPFailureCacheRequest {
 	requests := make(chan authIPFailureCacheRequest, authIPFailureCacheQueueSize)
 	go runAuthIPFailureCache(ctx, requests)
@@ -60171,52 +59720,6 @@ func runAuthIPFailureCache(ctx context.Context, requests <-chan authIPFailureCac
 					request.response <- authIPFailureCacheResponse{}
 				}
 			}
-		}
-	}
-}
-
-func runGuestStaticHTMLCache(ctx context.Context, requests <-chan guestStaticHTMLCacheRequest, limitBytes int64) {
-	if limitBytes <= 0 {
-		limitBytes = defaultGuestStaticHTMLCacheLimitBytes
-	}
-	cacheEntries := make(map[string]guestStaticHTMLCacheEntry)
-	var usedBytes int64
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case request := <-requests:
-			cacheKey := strings.Join([]string{request.filePath, request.pagePath, request.domain, request.languageCode, strconv.FormatBool(request.analyticsOnly)}, "\x00")
-			if cachedEntry, found := cacheEntries[cacheKey]; found {
-				if cachedEntry.modTime.Equal(request.modTime) && cachedEntry.size == request.size {
-					request.response <- guestStaticHTMLCacheResponse{body: cachedEntry.body}
-					continue
-				}
-				usedBytes -= int64(len(cachedEntry.body))
-				delete(cacheEntries, cacheKey)
-			}
-			source := request.staticHTML
-			if source == nil {
-				var readErr error
-				source, readErr = request.readSource()
-				if readErr != nil {
-					request.response <- guestStaticHTMLCacheResponse{err: readErr}
-					continue
-				}
-			}
-			body := buildPublishedVisitorHTMLBody(source, request.pagePath, request.domain, request.languageCode, request.analyticsOnly)
-			bodySize := int64(len(body))
-			if bodySize > limitBytes {
-				request.response <- guestStaticHTMLCacheResponse{body: body}
-				continue
-			}
-			if usedBytes+bodySize > limitBytes {
-				cacheEntries = make(map[string]guestStaticHTMLCacheEntry)
-				usedBytes = 0
-			}
-			cacheEntries[cacheKey] = guestStaticHTMLCacheEntry{modTime: request.modTime, size: request.size, body: body}
-			usedBytes += bodySize
-			request.response <- guestStaticHTMLCacheResponse{body: body}
 		}
 	}
 }
@@ -60430,7 +59933,7 @@ func runSupervisedSitebrush(ctx context.Context, config serverRunConfig) error {
 		if catalogErr != nil {
 			return catalogErr
 		}
-		return appupdate.Run(appupdate.Options{Catalog: &catalog, Environment: publicRuntimeEnvironment(config), StoragePath: storagePath, Executable: executable, Version: CompileVersion, Compatibility: appupdate.CurrentCompatibility(), Arguments: arguments, PublicKey: publicKey, Output: os.Stdout}, ctx.Done())
+		return appupdate.Run(appupdate.Options{Catalog: &catalog, StoragePath: storagePath, Executable: executable, Version: CompileVersion, Compatibility: appupdate.CurrentCompatibility(), Arguments: arguments, PublicKey: publicKey, Output: os.Stdout}, ctx.Done())
 	}
 	front, frontClose, secret, frontErr := startPublicSiteBoundary(ctx, storagePath, config)
 	if frontErr != nil {
@@ -60449,7 +59952,7 @@ func runSupervisedSitebrush(ctx context.Context, config serverRunConfig) error {
 	if err != nil {
 		return err
 	}
-	return appupdate.Run(appupdate.Options{Catalog: &catalog, PublicState: front.Set, PublicSecurity: front.Security, PublicThrottle: front.Throttle, PublicPolicy: front.Policy, PublicProfiler: front.Profiler, PublicObservations: front.PullObservations, PublicCertificate: front.Certificate, Environment: append(publicRuntimeEnvironment(config), "SITEBRUSH_PUBLIC_POLICY_CHANNEL=1", "SITEBRUSH_PUBLIC_CONTACT="+secret, "SITEBRUSH_PUBLIC_HTTP_PORT="+strconv.Itoa(front.HTTPPort), "SITEBRUSH_PUBLIC_HTTPS_PORT="+strconv.Itoa(front.HTTPSPort)), StoragePath: storagePath, Executable: executable, Version: CompileVersion, Compatibility: appupdate.CurrentCompatibility(), Arguments: arguments, PublicKey: publicKey, Output: os.Stdout}, ctx.Done())
+	return appupdate.Run(appupdate.Options{Catalog: &catalog, PublicState: front.Set, PublicSecurity: front.Security, PublicThrottle: front.Throttle, PublicPolicy: front.Policy, PublicProfiler: front.Profiler, PublicObservations: front.PullObservations, PublicCertificate: front.Certificate, Environment: []string{"SITEBRUSH_PUBLIC_POLICY_CHANNEL=1", "SITEBRUSH_PUBLIC_CONTACT=" + secret, "SITEBRUSH_PUBLIC_HTTP_PORT=" + strconv.Itoa(front.HTTPPort), "SITEBRUSH_PUBLIC_HTTPS_PORT=" + strconv.Itoa(front.HTTPSPort)}, StoragePath: storagePath, Executable: executable, Version: CompileVersion, Compatibility: appupdate.CurrentCompatibility(), Arguments: arguments, PublicKey: publicKey, Output: os.Stdout}, ctx.Done())
 }
 
 func runManualUpgrade(storagePath, databasePath, port string, debug bool, policies ...appupdate.BackupPolicy) error {
@@ -61229,7 +60732,7 @@ func (a *App) announcementInstallationKey(id string) (ed25519.PublicKey, error) 
 	return updateannounce.DecodeKey(encoded)
 }
 
-func (a *App) startAnnouncementSubsystems(stop <-chan struct{}) {
+func (a *App) startAnnouncementSubsystems(supervised bool, stop <-chan struct{}) {
 	if a.developmentMode {
 		return
 	}
@@ -61268,10 +60771,13 @@ func (a *App) startAnnouncementSubsystems(stop <-chan struct{}) {
 			}
 		}()
 	}
-	if a.desktopMode || runningInContainer() {
+	if !supervised || a.desktopMode || runningInContainer() {
 		return
 	}
 	notificationStatuses := make(chan string, 1)
+	liveStatus := func() (updateannounce.Status, error) {
+		return a.announcementLiveStatus(stop)
+	}
 	go a.runUpdateNotificationStatus(notificationStatuses, stop)
 	go func() {
 		for {
@@ -61281,18 +60787,17 @@ func (a *App) startAnnouncementSubsystems(stop <-chan struct{}) {
 			default:
 			}
 			id, _, key, err := a.serviceMailLocalKeyPair(context.Background())
-			central, decodeErr := centralNetChanPublicKey(a.centralNetChanIdentity, stop)
+			central, decodeErr := a.waitForAnnouncementIdentity(stop)
 			if err == nil && decodeErr != nil {
 				err = decodeErr
 			}
 			if err == nil {
-				_, err = a.announcementLiveStatus()
+				_, err = liveStatus()
 			}
 			if err == nil {
-				err = updateannounce.AgentWithStatus(updateannounce.Address, id, key, central, a.announcementLiveStatus, notificationStatuses, stop)
+				err = updateannounce.AgentWithStatus(updateannounce.Address, id, key, central, liveStatus, notificationStatuses, stop)
 			}
 			if err != nil {
-				log.Printf("UPDATE announcement contact: %s", diagnosticlog.SafeLogValue(err.Error()))
 				select {
 				case notificationStatuses <- err.Error():
 				case <-stop:
@@ -61308,7 +60813,36 @@ func (a *App) startAnnouncementSubsystems(stop <-chan struct{}) {
 	}()
 }
 
+func (a *App) waitForAnnouncementIdentity(stop <-chan struct{}) (ed25519.PublicKey, error) {
+	deadline := time.NewTimer(4 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		key, err := centralNetChanPublicKey(a.centralNetChanIdentity, stop)
+		if !errors.Is(err, errCentralNetChanIdentityMissing) {
+			return key, err
+		}
+		select {
+		case <-stop:
+			return nil, errors.New("central identity consumer stopped")
+		case <-deadline.C:
+			return nil, err
+		case <-ticker.C:
+		}
+	}
+}
+
 func (a *App) runUpdateNotificationStatus(statuses <-chan string, stop <-chan struct{}) {
+	a.deliverUpdateNotificationStatuses(statuses, stop, time.Second, func(request appupdate.Request) error {
+		_, err := appupdate.Exchange(a.storagePath, request, stop)
+		return err
+	})
+}
+
+func (a *App) deliverUpdateNotificationStatuses(statuses <-chan string, stop <-chan struct{}, retryDelay time.Duration, exchange func(appupdate.Request) error) {
+	var pending, observed, failure string
+	var retry <-chan time.Time
 	for {
 		select {
 		case <-stop:
@@ -61317,48 +60851,77 @@ func (a *App) runUpdateNotificationStatus(statuses <-chan string, stop <-chan st
 			if !open {
 				return
 			}
-			if len(status) > 512 {
-				status = strings.ToValidUTF8(status[:512], "?")
-			}
-			code := ""
-			if status != "" {
-				code = "contact"
-				lowered := strings.ToLower(status)
-				if strings.Contains(lowered, "public https") || strings.Contains(lowered, "administrator domain") {
-					code = "panel_url"
+			pending = status
+			if pending != observed {
+				if pending == "" {
+					log.Print("UPDATE announcement contact restored")
+				} else {
+					log.Printf("UPDATE announcement contact: %s", diagnosticlog.SafeLogValue(pending))
 				}
-				if strings.Contains(lowered, "tls") || strings.Contains(lowered, "certificate") || strings.Contains(lowered, "authentication") {
-					code = "authentication"
-				}
+				observed = pending
 			}
-			notice, marshalErr := json.Marshal(struct {
-				Code   string `json:"code"`
-				Detail string `json:"detail"`
-			}{Code: code, Detail: status})
-			if marshalErr != nil {
+			// A newer value replaces the pending delivery even while offline.
+			if retry != nil {
 				continue
 			}
-			_, exchangeErr := appupdate.Exchange(a.storagePath, appupdate.Request{Action: "notification_status_v2", Detail: string(notice)}, stop)
-			if exchangeErr != nil && exchangeErr.Error() == "unknown update command" {
-				_, exchangeErr = appupdate.Exchange(a.storagePath, appupdate.Request{Action: "notification_status", Detail: status}, stop)
+		case <-retry:
+			retry = nil
+		}
+		err := sendUpdateNotificationStatus(exchange, pending)
+		if err != nil {
+			select {
+			case <-stop:
+				return
+			default:
 			}
-			if err := exchangeErr; err != nil {
-				select {
-				case <-stop:
-					return
-				default:
-					log.Printf("UPDATE notification status: %s", diagnosticlog.SafeLogValue(err.Error()))
-				}
+			if failure != err.Error() {
+				log.Printf("UPDATE notification status: %s", diagnosticlog.SafeLogValue(err.Error()))
+				failure = err.Error()
 			}
+			if appupdate.IsContactTransportFailure(err) {
+				retry = time.After(retryDelay)
+			}
+		} else if failure != "" {
+			failure = ""
+			log.Print("UPDATE notification status delivery restored")
 		}
 	}
 }
 
-func (a *App) announcementLiveStatus() (updateannounce.Status, error) {
+func sendUpdateNotificationStatus(exchange func(appupdate.Request) error, status string) error {
+	if len(status) > 512 {
+		status = strings.ToValidUTF8(status[:512], "?")
+	}
+	code := ""
+	if status != "" {
+		code = "contact"
+		lowered := strings.ToLower(status)
+		switch {
+		case strings.Contains(lowered, "tls"), strings.Contains(lowered, "certificate"), strings.Contains(lowered, "authentication"):
+			code = "authentication"
+		case strings.Contains(lowered, "public https"), strings.Contains(lowered, "administrator domain"):
+			code = "panel_url"
+		}
+	}
+	notice, err := json.Marshal(struct {
+		Code   string `json:"code"`
+		Detail string `json:"detail"`
+	}{Code: code, Detail: status})
+	if err != nil {
+		return err
+	}
+	err = exchange(appupdate.Request{Action: "notification_status_v2", Detail: string(notice)})
+	if err != nil && err.Error() == "unknown update command" {
+		return exchange(appupdate.Request{Action: "notification_status", Detail: status})
+	}
+	return err
+}
+
+func (a *App) announcementLiveStatus(stop <-chan struct{}) (updateannounce.Status, error) {
 	if a.developmentMode {
 		return updateannounce.Status{Version: CompileVersion, Enabled: false}, nil
 	}
-	response, err := appupdate.Exchange(a.storagePath, appupdate.Request{Action: "status"}, nil)
+	response, err := appupdate.Exchange(a.storagePath, appupdate.Request{Action: "status"}, stop)
 	if err != nil {
 		return updateannounce.Status{}, err
 	}
@@ -62726,7 +62289,7 @@ func (a *App) startPublicPublication(stop <-chan struct{}) {
 		active := make(map[string]int)
 		protected := make(map[string]int)
 		paused := false
-		fallbackPolicyContact := false
+		var fallbackPolicyContact publicPolicyTransport
 		notify := func(action, domain string) error {
 			return a.notifyPublicPolicyWithPreference(action, domain, &fallbackPolicyContact)
 		}
@@ -62852,7 +62415,7 @@ func (a *App) refreshSelectedPublicPolicies(domains []string) (bool, []string, e
 	sealed := true
 	var failures []error
 	var failed []string
-	fallbackPolicyContact := false
+	var fallbackPolicyContact publicPolicyTransport
 	for _, domain := range domains {
 		if err := a.publicPublicationRequest("refresh", domain); err != nil {
 			failed = append(failed, domain)
@@ -63046,9 +62609,7 @@ func (a *App) writePublicPolicy(domain string) error {
 func (a *App) writePublicPolicyWithNotifier(domain string, notify func(string, string) error) error {
 	ctx := contextWithDomain(context.Background(), domain)
 	policy := publicsite.Policy{Domain: domain}
-	if a.publicStaticMode.Enabled(publicsite.StaticRoots) {
-		policy.PendingRegistration = a.pendingTrialRegistration(ctx, domain)
-	}
+	policy.PendingRegistration = a.pendingTrialRegistration(ctx, domain)
 	if a.controlDatabase != nil {
 		if err := a.withServerControlDatabaseRead(ctx, "public-site-deletion", func(database *sql.DB) error {
 			// The owner publishes private routing before the launcher can
@@ -63347,11 +62908,6 @@ func (a *App) writePublicPolicyWithNotifier(domain string, notify func(string, s
 			return pointErr
 		}
 	}
-	if !policy.Frozen {
-		if err = a.preparePublicRAMSources(&policy); err != nil {
-			return err
-		}
-	}
 	if err = publicsite.Write(a.storagePath, policy); err != nil {
 		return err
 	}
@@ -63407,7 +62963,7 @@ func (a *App) notifyPublicPolicy(action, domain string) error {
 	return a.notifyPublicPolicyWithPreference(action, domain, nil)
 }
 
-func (a *App) notifyPublicPolicyWithPreference(action, domain string, fallback *bool) error {
+func (a *App) notifyPublicPolicyWithPreference(action, domain string, fallback *publicPolicyTransport) error {
 	if a.publicCatalog != nil {
 		var err error
 		if action == "block" {
@@ -63440,19 +62996,38 @@ func (a *App) notifyPublicPolicyWithPreference(action, domain string, fallback *
 	if err != nil {
 		return err
 	}
-	if fallback != nil && *fallback {
-		return a.exchangePublicPolicyFallback(encoded)
+	if fallback == nil {
+		fallback = &publicPolicyTransport{}
 	}
-	_, err = appupdate.Exchange(a.storagePath, appupdate.Request{Action: "public_policy", Detail: string(encoded)}, a.publicPublicationDone)
+	return fallback.exchange(time.Now(), func() error {
+		_, err := appupdate.Exchange(a.storagePath, appupdate.Request{Action: "public_policy", Detail: string(encoded)}, a.publicPublicationDone)
+		return err
+	}, func() error { return a.exchangePublicPolicyFallback(encoded) })
+}
+
+type publicPolicyTransport struct {
+	retryNetChanAt time.Time
+}
+
+func (transport *publicPolicyTransport) exchange(now time.Time, netChan, loopback func() error) error {
+	usingLoopback := !transport.retryNetChanAt.IsZero()
+	if usingLoopback && now.Before(transport.retryNetChanAt) {
+		return loopback()
+	}
+	err := netChan()
 	if err == nil {
+		if usingLoopback {
+			log.Print("PUBLIC policy NetChan contact restored")
+			transport.retryNetChanAt = time.Time{}
+		}
 		return nil
 	}
-	if fallbackErr := a.exchangePublicPolicyFallback(encoded); fallbackErr != nil {
+	if fallbackErr := loopback(); fallbackErr != nil {
 		return fmt.Errorf("public policy contact: %w; local fallback: %v", err, fallbackErr)
 	}
-	if fallback != nil {
-		*fallback = true
-		log.Printf("PUBLIC policy transport switched to authenticated loopback fallback: %v", err)
+	transport.retryNetChanAt = now.Add(30 * time.Second)
+	if !usingLoopback {
+		log.Printf("PUBLIC policy transport switched to authenticated loopback fallback: %s", diagnosticlog.SafeLogValue(err.Error()))
 	}
 	return nil
 }
@@ -63460,7 +63035,7 @@ func (a *App) notifyPublicPolicyWithPreference(action, domain string, fallback *
 // The public boundary is a separate process. A loopback contact keeps policy
 // publication available when the supervisor's NetChan contact is interrupted.
 func (a *App) exchangePublicPolicyFallback(encoded []byte) error {
-	_, err := a.exchangePublicLoopback("/.well-known/sitebrush-public-policy", encoded, a.publicPublicationDone)
+	_, err := a.exchangePublicLoopback(publicPolicyContactPath, encoded, a.publicPublicationDone)
 	return err
 }
 
@@ -63473,7 +63048,7 @@ func (a *App) exchangePublicLoopback(endpoint string, encoded []byte, stop <-cha
 	expectedStatus := http.StatusNoContent
 	deadline := 3 * time.Second
 	switch endpoint {
-	case "/.well-known/sitebrush-public-policy":
+	case publicPolicyContactPath:
 		var change publicsite.Change
 		if json.Unmarshal(encoded, &change) != nil {
 			return nil, errors.New("invalid public policy change")
@@ -63722,9 +63297,6 @@ func (a *App) servePublicPublished(w http.ResponseWriter, r *http.Request, pause
 		default:
 			return false
 		}
-		if a.servePreparedPublicResponse(w, r, domain, pagePath, decision, false, paused) {
-			return true
-		}
 
 		file, openErr := a.openPublicSiteFile(domain, "files", filepath.FromSlash(fileName), decision)
 		if decision.File.Version != "" {
@@ -63762,9 +63334,6 @@ func (a *App) servePublicPublished(w http.ResponseWriter, r *http.Request, pause
 		return true
 	}
 	if decision.ResourceFile != "" {
-		if a.servePreparedPublicResponse(w, r, domain, pagePath, decision, false, paused) {
-			return true
-		}
 		file, openErr := a.openPublicSiteFile(domain, "files", filepath.FromSlash(decision.ResourceFile), decision)
 		if decision.Frozen && decision.Versioned {
 			if file != nil {
@@ -64107,11 +63676,8 @@ func startPublicSiteBoundary(ctx context.Context, storagePath string, config ser
 	application.requestTimings = startRequestTimingCounters(config.RequestTimings || config.Profiler, ctx.Done(), "public")
 	application.profiler = profilerSession
 	profilerSession.SetTimings(application.requestTimings)
-	application.publicStaticMode = config.PublicStaticMode
-	application.publicRAMCacheBytes = config.PublicRAMCacheBytes
 	application.publicStreamer = publicsite.NewStreamer()
 	application.publicCatalog = publicsite.NewCatalog(storagePath, ctx.Done(), application.publicRuntimeOptions())
-	profilerSession.SetPublicCache(application.publicCatalog)
 	application.autoCertCertificateCache = startAutoCertCertificateMemoryCache(ctx, filepath.Join(application.storageRootDir(), "letsencrypt"))
 	staticFiles, err := fs.Sub(embeddedWebFiles, "web/static")
 	if err != nil {
@@ -64195,7 +63761,7 @@ func startPublicSiteBoundary(ctx context.Context, storagePath string, config ser
 
 	application.startPublicSecurityObservations(ctx.Done())
 	front.HTTPPort = port
-	server := newSitebrushHTTPServerWithMode(front, application.publicStaticMode, application.requestTimings)
+	server := newSitebrushHTTPServer(front, application.requestTimings)
 	go func() {
 		if serveErr := server.Serve(listener); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 			log.Printf("PUBLIC HTTP: %v", serveErr)
@@ -64228,7 +63794,7 @@ func startPublicSiteBoundary(ctx context.Context, storagePath string, config ser
 				return front, func() { server.Close(); closeGuards() }, secret, nil
 			}
 			tlsConfig := application.publicTLSConfig(fallback, front.ObserveTLS)
-			tlsServer = newSitebrushHTTPServerWithMode(front, application.publicStaticMode, application.requestTimings)
+			tlsServer = newSitebrushHTTPServer(front, application.requestTimings)
 			tlsServer.TLSConfig = tlsConfig
 			go func() {
 				if serveErr := tlsServer.ServeTLS(tlsListener, "", ""); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
@@ -64250,9 +63816,13 @@ func startPublicSiteBoundary(ctx context.Context, storagePath string, config ser
 	return front, closeBoundary, secret, nil
 }
 
+const publicPolicyContactPath = "/.well-known/sitebrush-public-policy"
+
+type publicPolicyHeartbeatKey struct{}
+
 func localPublicPolicyGuest(front *publicsite.Front, secret string, next func(http.ResponseWriter, *http.Request) bool) func(http.ResponseWriter, *http.Request) bool {
 	return func(w http.ResponseWriter, r *http.Request) bool {
-		if r.URL.Path != "/.well-known/sitebrush-public-policy" && r.URL.Path != "/.well-known/sitebrush-public-profiler" {
+		if r.URL.Path != publicPolicyContactPath && r.URL.Path != "/.well-known/sitebrush-public-profiler" {
 			return next(w, r)
 		}
 		if secret == "" || !requestRemoteIsLoopback(r) || subtle.ConstantTimeCompare([]byte(r.Header.Get(publicsite.InternalHeader)), []byte(secret)) != 1 {
@@ -64301,6 +63871,10 @@ func localPublicPolicyGuest(front *publicsite.Front, secret string, next func(ht
 				log.Printf("PUBLIC profiler loopback response failed: %v", writeErr)
 			}
 			return true
+		}
+		if quiet, ok := r.Context().Value(publicPolicyHeartbeatKey{}).(*bool); ok {
+			var change publicsite.Change
+			*quiet = json.Unmarshal(encoded, &change) == nil && change.Action == "enable"
 		}
 		w.WriteHeader(http.StatusNoContent)
 		return true

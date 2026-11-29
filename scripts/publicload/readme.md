@@ -6,19 +6,9 @@
 
 `publicload` разделяет установление соединения и ожидание ответа. Проверяйте свой стенд: этот инструмент создаёт настоящую нагрузку.
 
-## Режимы публичной выдачи файлов
+## Публичная выдача файлов
 
-`-public-static-mode=snapshot` включён по умолчанию. Режим выбирается при запуске и передаётся дочернему процессу; менять базу данных или формат JSON-политик для отката не требуется.
-
-| Режим | Включённые изменения |
-|---|---|
-| `legacy` | Прежний путь, включая буфер HTTP/1.0 |
-| `http10` | Прямая передача при известном Content-Length |
-| `roots` | Дополнительно переиспользование безопасных корней опубликованных сайтов |
-| `html` | Дополнительно подготовка bootstrap, места вставки и ETag при публикации |
-| `snapshot` | Дополнительно чтение политик без очереди Catalog |
-
-Например, запустите обычную установку с `-public-static-mode=http10`, затем с `-public-static-mode=roots`. Сохраняйте остальные параметры запуска и сравнивайте каждый следующий режим с предыдущим одним и тем же клиентом. Публикация подготавливает новое поколение корней и HTML до подтверждения обновления. Персональные страницы остаются в динамических обработчиках. Подготовленный HTML не содержит полной копии страницы в памяти; файлы продолжают читаться потоково.
+Опубликованные файлы передаются с диска через стандартный HTTP-сервер Go. Сравнивайте две версии с одинаковыми файлами, политикой доступа и параметрами клиента.
 
 Проверки выполняются вручную и не становятся обязательным нагрузочным этапом тестов или CI. Для быстрой диагностики HTTP/1.0 и HTTP/1.1 можно использовать:
 
@@ -110,32 +100,6 @@ CGO_ENABLED=0 go test . -run '^$' \
 
 Строгость security проверяется отдельно от скорости. Подтверждённое ограничение возвращает 429; недоступное обязательное решение — 503 без обхода защиты. Заполненная очередь аналитики не меняет ответ посетителю. В режиме обновления лимиты принадлежат публичному процессу; при несовместимом старом child переход откладывается до согласования возможностей и перезапуска launcher.
 
-## Prepared public responses
-
-In `snapshot` mode, `--public-ram-cache-mib=512` prepares small published HTML,
-static files and known public resources up to 256 KiB per final representation.
-Publication records source fingerprints; preparation verifies them beneath the
-site's `os.Root` before atomically installing immutable bodies. Ordinary non-frozen, non-versioned legacy policies recover absent fingerprints
-during generation preparation, never during a GET. Existing fingerprints and
-checkpoint versions remain authoritative. The public process never rewrites
-policy JSON; the next normal publication persists current fingerprints.
-
-The budget covers unique payloads, reservations and generations still borrowed
-by requests. It is not an RSS limit: Go metadata, collection, connections and
-preparation scratch space are separate. Identical representations share bytes.
-The split application does not allocate a second copy of the public RAM cache.
-`--public-ram-cache-mib=0` disables admission and restores file delivery.
-
-An ordinary cache hit uses prepared headers and one body write. Range and
-conditional requests use `http.ServeContent` over shared bytes; no source file
-is opened. Private, password, token, registration and personalized responses
-keep their existing handlers. Oversized objects and cache misses retain safe
-streaming. A stale or blocked generation fails closed rather than falling back.
-
-Compare the same published route with budget `0` and `512`, then compare nginx
-using identical response bodies and recorded configuration. Benchmark and
-profiling runs remain manual and are not required CI stages.
-
 ## Response and scheduler diagnostics
 
 The existing profiler now includes `handler_complete`, cumulative `body_write`
@@ -149,8 +113,7 @@ pending connection correlations and explicitly mark the report incomplete.
 During a recording, runtime gauges are sampled once per second: goroutines,
 running/runnable/waiting, syscall/cgo, GOMAXPROCS and scheduler latency. Missing
 metrics remain unavailable; approximate gauges need not add up to the total.
-The first screen includes RAM occupancy, budget, body count, hits and misses;
-the Goroutine tab shows the runtime samples. The copied report includes both.
+The overview shows scheduler statistics. The Goroutine tab and copied report include runtime samples.
 Diagnostic observation is present only with profiling or request timings enabled.
 
 
@@ -165,7 +128,3 @@ go run ./scripts/publicload -url http://vz.sitebrush.com/ -requests 10000 -concu
 Замените `6962` фактической длиной свежего контрольного ответа. Для проверки содержимого той же длины передайте его SHA256 через `-sha256`. Поле `Anomalies` содержит причину, HTTP-статус и протокол, объявленный/ожидаемый/полученный размер, ETag, SHA256 фактически прочитанных байтов, ошибку чтения и первые 1024 байта тела. UTF-8 выводится как текст; бинарный префикс — как hex с явным указанием кодировки. Все счётчики ошибок продолжают учитывать весь прогон, даже когда места для образцов закончились.
 
 Этот режим добавляет хеширование и сбор префикса в клиенте. Для сравнительных RPS-прогонов оставляйте его выключенным. Клиент использует HTTP/1.1 по умолчанию и показывает фактический протокол: такой запуск не является воспроизведением исходного `ab -k` по HTTP/1.0. Ни 16 ошибок ApacheBench, ни их причину нельзя восстановить из одних агрегированных чисел. Профиль за 30 секунд также не охватывает весь 65-секундный прогон.
-
-В профилировщике `rootPrepared`/`indexPrepared` описывают исходную политику, а `rootRecovered` и счётчики восстановления — подготовленное поколение. Поэтому `rootPrepared=false` вместе с `rootRecovered=true` и RAM hits означает успешное восстановление старых метаданных. Серверный список доверенных IP для нагрузочных тестов сохраняется и не отключает RAM у публичных сайтов.
-
-После подтверждённых RAM hits сравните бюджеты 0/512 МиБ при 500/1000/10000 соединениях. Сопоставляйте одинаковые итоговые тела и протоколы; текущие 6810 байт nginx и 6962 байта SiteBrush — разные ответы. Клиентские хвосты сравнивайте с серверными стадиями, учитывая потерянные наблюдения и исключённые оборванные соединения. Это ручная приёмка, а не обязательный этап CI.

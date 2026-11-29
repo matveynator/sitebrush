@@ -377,6 +377,7 @@ type HostingSnapshot struct {
 	Plans                     []HostingSnapshotPlan    `json:"plans"`
 	Roles                     []HostingSnapshotRole    `json:"roles"`
 	Sites                     []HostingSnapshotSite    `json:"sites"`
+	UnavailableSites          []string                 `json:"unavailable_sites,omitempty"`
 	Events                    []HostingSnapshotEvent   `json:"events"`
 	CreatedAt                 string                   `json:"created_at"`
 }
@@ -2774,6 +2775,57 @@ func (store Store) SetServiceMailInstallationBlocked(ctx context.Context, instal
 	return err
 }
 
+// Delete absent sites while keeping the last authenticated state of domains
+// whose databases could not participate in this snapshot.
+func replaceHostingSiteRows(ctx context.Context, transaction *sql.Tx, installationID string, snapshot HostingSnapshot) error {
+	unavailable := make(map[string]bool, len(snapshot.UnavailableSites))
+	for _, domain := range snapshot.UnavailableSites {
+		unavailable[strings.ToLower(strings.TrimSpace(domain))] = true
+	}
+	for _, site := range snapshot.Sites {
+		delete(unavailable, strings.ToLower(strings.TrimSpace(site.Domain)))
+	}
+	if len(unavailable) == 0 {
+		if _, err := transaction.ExecContext(ctx, `DELETE FROM client_hosting_sites WHERE installation_id=?`, installationID); err != nil {
+			return err
+		}
+		_, err := transaction.ExecContext(ctx, `DELETE FROM registry_installation_roles WHERE installation_id=?`, installationID)
+		return err
+	}
+	rows, err := transaction.QueryContext(ctx, `SELECT domain FROM client_hosting_sites WHERE installation_id=? UNION SELECT domain FROM registry_installation_roles WHERE installation_id=? AND scope='site'`, installationID, installationID)
+	if err != nil {
+		return err
+	}
+	var replace []string
+	for rows.Next() {
+		var domain string
+		if err := rows.Scan(&domain); err != nil {
+			rows.Close()
+			return err
+		}
+		if !unavailable[domain] {
+			replace = append(replace, domain)
+		}
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return err
+	}
+	if _, err := transaction.ExecContext(ctx, `DELETE FROM registry_installation_roles WHERE installation_id=? AND scope<>'site'`, installationID); err != nil {
+		return err
+	}
+	for _, domain := range replace {
+		if _, err := transaction.ExecContext(ctx, `DELETE FROM client_hosting_sites WHERE installation_id=? AND domain=?`, installationID, domain); err != nil {
+			return err
+		}
+		if _, err := transaction.ExecContext(ctx, `DELETE FROM registry_installation_roles WHERE installation_id=? AND domain=? AND scope='site'`, installationID, domain); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (store Store) SaveHostingSnapshot(ctx context.Context, snapshot HostingSnapshot) error {
 	installationID := strings.TrimSpace(snapshot.InstallationID)
 	if installationID == "" {
@@ -2845,10 +2897,7 @@ func (store Store) SaveHostingSnapshot(ctx context.Context, snapshot HostingSnap
 			installationID, snapshot.CPUUsagePercent, snapshot.LoadAverage, strings.TrimSpace(snapshot.TopCPUProcessName), snapshot.TopCPUProcessPID, snapshot.TopCPUProcessPercent, snapshot.RAMTotalBytes, snapshot.DiskFreeBytes, snapshot.DiskTotalBytes, now)
 	}
 	if err == nil {
-		_, err = transaction.ExecContext(ctx, `DELETE FROM client_hosting_sites WHERE installation_id=?`, installationID)
-	}
-	if err == nil {
-		_, err = transaction.ExecContext(ctx, `DELETE FROM registry_installation_roles WHERE installation_id=?`, installationID)
+		err = replaceHostingSiteRows(ctx, transaction, installationID, snapshot)
 	}
 	if err == nil {
 		_, err = transaction.ExecContext(ctx, `DELETE FROM registry_installation_plans WHERE installation_id=?`, installationID)

@@ -1,5 +1,6 @@
 {
   "en": {
+    "hosting_site_database_unavailable": "Website database unavailable",
     "server_nav_customers": "Websites and customers",
     "server_nav_finances": "Finances",
     "server_central_clients": "All customers",
@@ -3627,6 +3628,7 @@
     "site_copy_use_found": "Utiliser le contenu téléchargé"
   },
   "ru": {
+    "hosting_site_database_unavailable": "База сайта недоступна",
     "server_nav_customers": "Сайты и клиенты",
     "server_nav_finances": "Финансы",
     "server_central_clients": "Все клиенты",

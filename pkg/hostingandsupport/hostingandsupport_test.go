@@ -718,7 +718,6 @@ func TestBuildServerViewsMergesDuplicateLocalAndRemoteServer(t *testing.T) {
 	}
 }
 
-
 func TestBuildServerViewsPreservesLocalAliasInvoicesOnRegistryMerge(t *testing.T) {
 	// Automatic invoices use the historical local:<domain> alias and manual
 	// invoices use the permanent installation ID. Both belong to this server.
@@ -950,6 +949,64 @@ func TestSaveHostingSnapshotReplacesCurrentRegistryState(t *testing.T) {
 	}
 	if len(hosting.Roles) != 1 || hosting.Roles[0].Role != "site_owner" {
 		t.Fatalf("roles were not replaced idempotently: %#v", hosting.Roles)
+	}
+}
+
+func TestPartialHostingSnapshotPreservesOnlyKnownUnavailableSites(t *testing.T) {
+	ctx := context.Background()
+	database, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	if err := Migrate(ctx, database); err != nil {
+		t.Fatal(err)
+	}
+	store := Store{DB: database}
+	snapshot := HostingSnapshot{
+		Version: 4, InstallationID: "installation", OwnerEmail: "server@example.org",
+		Sites: []HostingSnapshotSite{
+			{Domain: "lost.example.org", OwnerEmail: "lost@example.org", UsedBytes: 12},
+			{Domain: "healthy.example.org", UsedBytes: 8},
+			{Domain: "deleted.example.org", UsedBytes: 9},
+		},
+		Roles: []HostingSnapshotRole{{Email: "lost@example.org", Role: "site_admin", Scope: "site", Domain: "lost.example.org"}},
+	}
+	if err := store.SaveHostingSnapshot(ctx, snapshot); err != nil {
+		t.Fatal(err)
+	}
+	snapshot.UnavailableSites = []string{"lost.example.org", "uncreated.example.org"}
+	snapshot.Sites = []HostingSnapshotSite{{Domain: "healthy.example.org", UsedBytes: 21}}
+	snapshot.Roles = nil
+	if err := store.SaveHostingSnapshot(ctx, snapshot); err != nil {
+		t.Fatal(err)
+	}
+	results := store.ClientHostings(ctx)
+	if len(results) != 1 || len(results[0].Sites) != 2 || len(results[0].Roles) != 1 {
+		t.Fatalf("partial registry = %#v", results)
+	}
+	for _, site := range results[0].Sites {
+		switch site.Domain {
+		case "lost.example.org":
+			if site.UsedBytes != 12 || site.OwnerEmail != "lost@example.org" {
+				t.Fatal(site)
+			}
+		case "healthy.example.org":
+			if site.UsedBytes != 21 {
+				t.Fatal(site)
+			}
+		default:
+			t.Fatal(site)
+		}
+	}
+	snapshot.UnavailableSites = nil
+	snapshot.Sites = append(snapshot.Sites, HostingSnapshotSite{Domain: "lost.example.org", UsedBytes: 33})
+	if err := store.SaveHostingSnapshot(ctx, snapshot); err != nil {
+		t.Fatal(err)
+	}
+	results = store.ClientHostings(ctx)
+	if len(results) != 1 || len(results[0].Sites) != 2 || len(results[0].Roles) != 0 {
+		t.Fatalf("restored registry = %#v", results)
 	}
 }
 

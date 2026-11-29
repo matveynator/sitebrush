@@ -4,16 +4,7 @@ import (
 	"math"
 	"runtime/metrics"
 	"time"
-
-	"github.com/matveynator/sitebrush/v2/pkg/publicsite"
 )
-
-type RAMReport struct {
-	publicsite.RAMCacheStats
-	Hits        uint64            `json:"hits"`
-	Misses      uint64            `json:"misses"`
-	MissReasons map[string]uint64 `json:"missReasons,omitempty"`
-}
 
 type RuntimeSample struct {
 	ElapsedMS int64             `json:"elapsedMS"`
