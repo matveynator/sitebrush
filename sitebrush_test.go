@@ -4240,6 +4240,13 @@ func TestAutomaticBillingCreatesInvoicesForClientAndServerOwner(t *testing.T) {
 	if invoicesWithoutCost := store.Invoices(context.Background(), 10); len(invoicesWithoutCost) != 0 {
 		t.Fatalf("invoices without server cost = %d, want 0", len(invoicesWithoutCost))
 	}
+	partial := snapshot
+	partial.UnavailableSites = []string{"bonus.example.com"}
+	partial.Sites = slices.Delete(slices.Clone(snapshot.Sites), 1, 2)
+	application.runAutomaticBillingOnce(context.Background(), store, partial, time.Date(2026, 7, 23, 11, 30, 0, 0, time.UTC))
+	if partialInvoices := store.Invoices(context.Background(), 10); len(partialInvoices) != 0 {
+		t.Fatalf("partial site inventory committed invoice cycles: %#v", partialInvoices)
+	}
 	application.runAutomaticBillingOnce(context.Background(), store, snapshot, time.Date(2026, 7, 23, 12, 0, 0, 0, time.UTC))
 	invoices := store.Invoices(context.Background(), 10)
 	if len(invoices) != 2 {

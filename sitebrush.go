@@ -29438,14 +29438,17 @@ func (a *App) runAutomaticBillingOnce(ctx context.Context, store hostingandsuppo
 		}
 	}
 	localInstallationID := "local:" + normalizeDomainName(snapshot.MainDomain)
-	localSites := make([]billingServerSite, 0, len(snapshot.Sites))
-	for _, site := range snapshot.Sites {
-		adminEmails := hostingandsupport.SplitEmailList(site.AdminEmails)
-		localSites = append(localSites, billingServerSite{
-			domain: site.Domain, usedBytes: site.UsedBytes, adminEmails: adminEmails, isDemo: site.IsDemo,
-		})
+	// A partial inventory cannot allocate the installation's costs or commit
+	// invoice cycles. Remote installations have independent inventories.
+	if len(snapshot.UnavailableSites) == 0 {
+		localSites := make([]billingServerSite, 0, len(snapshot.Sites))
+		for _, site := range snapshot.Sites {
+			localSites = append(localSites, billingServerSite{
+				domain: site.Domain, usedBytes: site.UsedBytes, adminEmails: hostingandsupport.SplitEmailList(site.AdminEmails), isDemo: site.IsDemo,
+			})
+		}
+		processServer(localInstallationID, snapshot.MainDomain, snapshot.LocalCostPolicy, localSites)
 	}
-	processServer(localInstallationID, snapshot.MainDomain, snapshot.LocalCostPolicy, localSites)
 	for _, hosting := range snapshot.ClientHostings {
 		// The central registry can report this server under its canonical ID.
 		// Billing it again as remote would create duplicate invoice cycles.
