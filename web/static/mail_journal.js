@@ -119,45 +119,122 @@
     if (step.Stage === 'accepted' && step.AcceptedBy === 'central_relay') return label('mail_monitor_stage_relay_accepted');
     return label('mail_monitor_stage_' + step.Stage);
   }
-  function renderOperation(operation) {
-    const operationElement = element('div', undefined, 'expense-mail-monitor-event border-bottom py-2');
-    operationElement.append(element('strong', label('mail_monitor_stage_' + operation.Stage)));
-    operationElement.append(element('div', label('mail_journal_sender', 'From') + ': ' + (operation.Sender || label('mail_journal_unknown')) +
-      ' · ' + label('mail_monitor_recipient', 'Recipient') + ': ' + (operation.Recipient || label('mail_journal_unknown'))));
+  function stageTone(stage, acceptedBy) {
+    if (['failed', 'retry', 'registration_rejected', 'mail_blocked'].includes(stage) || String(stage || '').endsWith('_failed')) return 'error';
+    if ((stage === 'accepted' && acceptedBy !== 'central_relay') || ['registration_complete', 'recovery_complete', 'registration_verified', 'mail_unblocked'].includes(stage)) return 'success';
+    return 'pending';
+  }
+  function smtpOutcome(step, diagnostic) {
+    return [smtpStage(diagnostic.smtp_stage), step.SMTPCode ? 'SMTP ' + step.SMTPCode : '', diagnostic.smtp_reply || diagnostic.failure].filter(Boolean).join(' · ');
+  }
+  function operationFacts(operation, deliveryStep) {
+    const unknown = label('mail_journal_unknown');
     const messageKind = operation.MessageKind || operation.Kind;
-    if (messageKind) operationElement.append(element('div', label('mail_monitor_kind', 'Type') + ': ' + label('mail_monitor_kind_' + messageKind, messageKind), 'small'));
-    operationElement.append(element('div', readableTime(operation.UpdatedAt) + ' · ' + operation.Domain, 'small text-muted'));
-    operationElement.append(element('div', label('mail_journal_initiator') + ': ' + addressDescription(operation.InitiatorIP) + ' · ' + label('mail_journal_installation') + ': ' + (operation.InstallationIP ? addressDescription(operation.InstallationIP) + ' (' + label('mail_journal_reported_ip') + ')' : operation.OriginInstallationID.slice(0, 12) || label('mail_journal_unknown')), 'small'));
+    return [
+      [label('mail_journal_sender', 'From'), operation.Sender || unknown],
+      [label('mail_monitor_recipient', 'Recipient'), operation.Recipient || unknown],
+      [label('mail_monitor_kind', 'Type'), messageKind ? label('mail_monitor_kind_' + messageKind, messageKind) : unknown],
+      [label('mail_journal_site', 'Site'), operation.Domain || unknown],
+      [label('mail_journal_route', 'Delivery route'), deliveryStep ? deliveryRoute(deliveryStep, deliveryDiagnostic(deliveryStep.Detail)) || unknown : unknown],
+      [label('mail_journal_initiator'), addressDescription(operation.InitiatorIP)],
+      [label('mail_journal_installation'), [
+        operation.OriginInstallationID, operation.InstallationIP ? addressDescription(operation.InstallationIP) + ' (' + label('mail_journal_reported_ip') + ')' : ''
+      ].filter(Boolean).join(' · ') || unknown]
+    ];
+  }
+  function stepLines(step, sender) {
+    const diagnostic = deliveryDiagnostic(step.Detail);
+    const route = deliveryRoute(step, diagnostic);
+    const outcome = smtpOutcome(step, diagnostic);
+    return [
+      route,
+      diagnostic.sender && diagnostic.sender !== sender ? label('mail_journal_sender', 'From') + ': ' + diagnostic.sender : '',
+      step.Attempt ? label('mail_monitor_attempt_label') + ' ' + step.Attempt : '',
+      outcome
+    ].filter(Boolean);
+  }
+  function deliveryLog(operation, status, facts, steps, reason) {
+    const lines = [
+      label('mail_journal_log_title', 'SiteBrush mail delivery log'),
+      label('mail_monitor_state', 'Status') + ': ' + status,
+      ...facts.map(function factLine(fact) { return fact[0] + ': ' + fact[1]; })
+    ];
+    if (reason) lines.push(label('mail_journal_reason', 'Failure reason') + ': ' + reason);
+    if (operation.ID) lines.push('Journal ID: ' + operation.ID);
+    if (operation.UpdatedAt) lines.push(label('mail_journal_updated', 'Updated') + ': ' + operation.UpdatedAt);
+    lines.push('', label('mail_journal_steps'));
+    steps.forEach(function logStep(step) {
+      lines.push([step.CreatedAt || label('mail_journal_unknown'), stepLabel(step), ...stepLines(step, operation.Sender)].join(' · '));
+    });
+    return lines.join('\n');
+  }
+  function copyButton(operation, status, facts, steps, reason) {
+    const buttonElement = element('button', label('mail_journal_copy', 'Copy full mail log'), 'btn btn-sm mail-journal-copy');
+    buttonElement.type = 'button';
+    const feedback = element('small', '', 'mail-journal-copy-feedback');
+    feedback.setAttribute('role', 'status');
+    buttonElement.addEventListener('click', async function copyDeliveryLog() {
+      const copiedText = deliveryLog(operation, status, facts, steps, reason);
+      try {
+        await navigator.clipboard.writeText(copiedText);
+        feedback.textContent = label('mail_journal_copied', 'Mail log copied');
+      } catch {
+        const dialog = document.querySelector('[data-mail-copy-dialog]');
+        if (!dialog) return;
+        const copyText = dialog.querySelector('textarea');
+        copyText.value = copiedText;
+        dialog.showModal();
+        copyText.focus();
+        copyText.select();
+      }
+    });
+    const controls = element('div', undefined, 'mail-journal-copy-controls');
+    controls.append(buttonElement, feedback);
+    return controls;
+  }
+  function renderOperation(operation) {
     const steps = [...operation.Steps].sort(function compareSteps(firstStep, secondStep) { return (firstStep.CreatedAt || '\uffff').localeCompare(secondStep.CreatedAt || '\uffff'); });
+    const statusStep = steps.findLast(function sameStatus(step) { return step.Stage === operation.Stage; });
+    const status = statusStep ? stepLabel(statusStep) : label('mail_monitor_stage_' + operation.Stage);
+    const tone = stageTone(operation.Stage, statusStep && statusStep.AcceptedBy);
+    const operationElement = element('article', undefined, 'expense-mail-monitor-event mail-journal-card');
+    operationElement.dataset.tone = tone;
+    const heading = element('div', undefined, 'mail-journal-card-heading');
+    heading.append(element('strong', status, 'mail-journal-status'), element('small', readableTime(operation.UpdatedAt), 'mail-journal-time'));
+    operationElement.append(heading);
     const mostRecentTransport = steps.findLast(function hasConnection(step) { return Boolean(step.Transport || deliveryDiagnostic(step.Detail).smtp_server); });
     const deliveryStep = mostRecentTransport || steps.findLast(function hasRoute(step) { return Boolean(step.Route); });
-    if (deliveryStep) {
-      operationElement.append(element('div', label('mail_journal_route', 'Delivery route') + ': ' + deliveryRoute(deliveryStep, deliveryDiagnostic(deliveryStep.Detail)), 'small'));
+    const facts = operationFacts(operation, deliveryStep);
+    const factsElement = element('dl', undefined, 'mail-journal-facts');
+    facts.forEach(function renderFact(fact) {
+      const entry = element('div');
+      entry.append(element('dt', fact[0]), element('dd', fact[1]));
+      factsElement.append(entry);
+    });
+    operationElement.append(factsElement);
+    const failedStep = steps.findLast(function wasFailure(step) { return stageTone(step.Stage, step.AcceptedBy) === 'error'; });
+    const reason = failedStep ? smtpOutcome(failedStep, deliveryDiagnostic(failedStep.Detail)) : '';
+    if (tone === 'error' || failedStep) {
+      const errorElement = element('div', undefined, 'mail-journal-error');
+      const reasonLabel = tone === 'error' ? label('mail_journal_reason', 'Failure reason') : label('mail_journal_previous_failure', 'Previous failed attempt');
+      errorElement.append(element('p', reason ? reasonLabel + ': ' + reason : reasonLabel));
+      errorElement.append(copyButton(operation, status, facts, steps, reason));
+      operationElement.append(errorElement);
     }
-    const failedStep = steps.findLast(function wasFailure(step) { return ['failed', 'retry'].includes(step.Stage) || step.Stage.endsWith('_failed'); });
-    if (failedStep && (['failed', 'retry'].includes(operation.Stage) || operation.Stage.endsWith('_failed'))) {
-      const diagnostic = deliveryDiagnostic(failedStep.Detail);
-      const reason = [smtpStage(diagnostic.smtp_stage), failedStep.SMTPCode ? 'SMTP ' + failedStep.SMTPCode : '', diagnostic.smtp_reply || diagnostic.failure].filter(Boolean).join(' · ');
-      if (reason) operationElement.append(element('p', label('mail_journal_reason', 'Failure reason') + ': ' + reason, 'small text-danger mb-1'));
-    }
-    const detailsElement = element('details');
+    const detailsElement = element('details', undefined, 'mail-journal-details');
     detailsElement.open = journalModel.expanded.has(operation.ID);
     detailsElement.addEventListener('toggle', function rememberExpandedOperation() { if (detailsElement.open) journalModel.expanded.add(operation.ID); else journalModel.expanded.delete(operation.ID); });
     detailsElement.append(element('summary', label('mail_journal_steps')));
-    detailsElement.append(element('p', operation.OriginInstallationID + ' · ' + operation.MessageID + ' · ' + operation.FlowID, 'small text-muted'));
+    const timeline = element('ol', undefined, 'mail-journal-timeline');
     steps.forEach(function renderStep(step) {
-      const fields = [readableTime(step.CreatedAt), stepLabel(step)];
-      const diagnostic = deliveryDiagnostic(step.Detail);
-      const route = deliveryRoute(step, diagnostic);
-      if (route) fields.push(route);
-      if (diagnostic.sender && diagnostic.sender !== operation.Sender) fields.push(label('mail_journal_sender', 'From') + ': ' + diagnostic.sender);
-      const stage = smtpStage(diagnostic.smtp_stage);
-      if (stage) fields.push(stage);
-      if (step.Attempt) fields.push(label('mail_monitor_attempt_label') + ' ' + step.Attempt);
-      if (step.SMTPCode) fields.push('SMTP ' + step.SMTPCode);
-      if (diagnostic.smtp_reply || diagnostic.failure) fields.push(diagnostic.smtp_reply || diagnostic.failure);
-      detailsElement.append(element('p', fields.join(' · '), 'small mb-1'));
+      const entry = element('li');
+      entry.dataset.tone = stageTone(step.Stage, step.AcceptedBy);
+      entry.append(element('strong', stepLabel(step)), element('small', readableTime(step.CreatedAt), 'mail-journal-time'));
+      const details = stepLines(step, operation.Sender);
+      if (details.length) entry.append(element('p', details.join(' · ')));
+      timeline.append(entry);
     });
+    detailsElement.append(timeline);
     operationElement.append(detailsElement);
     const smtpAttempts = steps.filter(function smtpWork(step) { return step.Route === 'local' && step.Stage === 'attempt'; });
     const retrySteps = steps.filter(function retryWork(step) { return step.Route === 'local' && step.Stage === 'retry'; });
@@ -181,7 +258,7 @@
       groups.get(groupKey).push(operation);
     });
     groups.forEach(function renderGroup(groupedOperations) {
-      if (groupedOperations.length < 5) { groupedOperations.forEach(function renderSingle(operation) { fragment.append(renderOperation(operation)); }); return; }
+      if (groupedOperations.length < 5 || groupedOperations.some(function hasFailure(operation) { return stageTone(operation.Stage) === 'error'; })) { groupedOperations.forEach(function renderSingle(operation) { fragment.append(renderOperation(operation)); }); return; }
       const seriesElement = element('details', undefined, 'border-bottom py-2');
       seriesElement.append(element('summary', addressDescription(groupedOperations[0].InitiatorIP) + ' · ' + label('mail_journal_series') + ': ' + groupedOperations.length));
       groupedOperations.forEach(function renderSeriesOperation(operation) { seriesElement.append(renderOperation(operation)); });
