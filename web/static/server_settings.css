@@ -985,3 +985,10 @@ body.technical-page.server-settings-page .server-installation-kinds button.activ
   .server-settings-page .server-settings-header { padding: 16px; }
   .server-settings-page .server-root-tabs { grid-template-columns: minmax(0, 1fr); }
 }
+
+.server-control-diagnostics > div:empty,
+.server-control-diagnostics > p:empty { display: none; }
+.server-control-diagnostics [data-control-banner] { border-inline-start: .4rem solid currentColor; }
+.server-control-diagnostics li { margin-block: .6rem; overflow-wrap: anywhere; }
+.server-control-diagnostics li p { margin-block: 0 .25rem; }
+.server-control-diagnostics progress { inline-size: min(100%, 28rem); display: block; }

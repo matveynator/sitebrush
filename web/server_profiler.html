@@ -13,6 +13,7 @@
    <div class="profiler-toolbar">
     <label>Запись <select data-profiler-history aria-label="Запись"><option>Нет записей</option></select></label>
     <label>Длительность, с <input type="number" data-profiler-duration min="1" max="600" step="1" value="30" required></label>
+    <label><input type="checkbox" data-profiler-blocking checked> Блокировки</label>
     <button type="button" data-profiler-start>● Записать работу сервера</button>
     <button type="button" data-profiler-cancel>Остановить</button>
     <button type="button" data-profiler-copy disabled>Скопировать отчёт для ИИ</button>
@@ -31,7 +32,7 @@
    <section data-profiler-details aria-label="Полная статистика профилировщика">
    <div class="profiler-toolbar profiler-filters"><label>Статистика процесса <select data-profiler-role></select></label><span data-profiler-process class="profiler-explanation"></span></div>
    <nav class="profiler-tabs" role="tablist" aria-label="Данные профиля" data-profiler-tabs>
-    <button type="button" role="tab" data-view="functions">Функции CPU</button><button type="button" role="tab" data-view="graph">Граф вызовов</button><button type="button" role="tab" data-view="code">Строки кода CPU</button><button type="button" role="tab" data-view="memory">Память</button><button type="button" role="tab" data-view="stages">Задержки запросов</button><button type="button" role="tab" data-view="network">Сеть HTTP</button><button type="button" role="tab" data-view="goroutines">Goroutine</button>
+    <button type="button" role="tab" data-view="functions">Функции CPU</button><button type="button" role="tab" data-view="graph">Граф вызовов</button><button type="button" role="tab" data-view="code">Строки кода CPU</button><button type="button" role="tab" data-view="memory">Память</button><button type="button" role="tab" data-view="stages">Задержки запросов</button><button type="button" role="tab" data-view="network">Сеть HTTP</button><button type="button" role="tab" data-view="goroutines">Текущие ожидания</button><button type="button" role="tab" data-view="blocking">Блокировки за замер</button>
    </nav>
    <div class="profiler-toolbar profiler-filters" data-profiler-filters>
     <label class="profiler-search">Фильтр <input type="search" data-profiler-search placeholder="Функция или файл" autocomplete="off"></label>

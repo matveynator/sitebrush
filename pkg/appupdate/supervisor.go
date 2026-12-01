@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -55,6 +56,8 @@ type catalogResult struct {
 	digest   string
 	err      error
 }
+
+const ControlWriterStalledExitCode = 75
 
 func Run(options Options, stop <-chan struct{}) error {
 	options.shutdown = stop
@@ -218,6 +221,7 @@ func Run(options Options, stop <-chan struct{}) error {
 	var operationCancel chan struct{}
 	starting := true
 	initialAddress := ""
+	var controlWriterRestarts []time.Time
 	logOperation := func() {
 		sequence, _ := WriteOperationEvents(options.Output, state.Progress, loggedSequence)
 		loggedSequence = sequence
@@ -226,6 +230,27 @@ func Run(options Options, stop <-chan struct{}) error {
 		select {
 		case err := <-worker.failures:
 			if !state.Busy && !options.Stopped {
+				var childExit interface{ ExitCode() int }
+				if errors.As(err, &childExit) && childExit.ExitCode() == ControlWriterStalledExitCode {
+					now := time.Now()
+					controlWriterRestarts = slices.DeleteFunc(controlWriterRestarts, func(at time.Time) bool {
+						return now.Sub(at) >= 10*time.Minute
+					})
+					if len(controlWriterRestarts) < 3 {
+						controlWriterRestarts = append(controlWriterRestarts, now)
+						if options.PublicState != nil {
+							_ = options.PublicState("", true)
+						}
+						fmt.Fprintf(options.Output, "CONTROL DB supervisor restarting application attempt=%d\n", len(controlWriterRestarts))
+						if restartErr := worker.exchange("start", state.Current, false); restartErr == nil {
+							continue
+						} else {
+							err = fmt.Errorf("control writer restart: %w", restartErr)
+						}
+					} else {
+						err = errors.New("control writer restart limit exceeded")
+					}
+				}
 				if options.PublicState != nil {
 					options.PublicState("", true)
 					state.RecoveryRequired = true

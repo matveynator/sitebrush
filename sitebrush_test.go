@@ -1247,7 +1247,7 @@ func TestServerControlDatabaseDispatcherLimitsAccessAndCancelsReply(t *testing.T
 	releaseReaders := make(chan struct{})
 	readerResults := make(chan error, serverControlDatabaseReaderCount)
 	readerStarted := make(chan struct{}, serverControlDatabaseReaderCount)
-	for range serverControlDatabaseReaderCount {
+	for range dispatcher.readerCount {
 		go func() {
 			readerResults <- dispatcher.execute(context.Background(), serverControlDatabaseRead, "held-reader", func(*sql.DB) error {
 				readerStarted <- struct{}{}
@@ -1256,7 +1256,7 @@ func TestServerControlDatabaseDispatcherLimitsAccessAndCancelsReply(t *testing.T
 			})
 		}()
 	}
-	for range serverControlDatabaseReaderCount {
+	for range dispatcher.readerCount {
 		<-readerStarted
 	}
 	sixthReaderRan := make(chan struct{})
@@ -1281,7 +1281,7 @@ func TestServerControlDatabaseDispatcherLimitsAccessAndCancelsReply(t *testing.T
 	case <-time.After(time.Second):
 		t.Fatal("sixth reader did not run after one reader released access")
 	}
-	for range serverControlDatabaseReaderCount {
+	for range dispatcher.readerCount {
 		if err := <-readerResults; err != nil {
 			t.Fatal(err)
 		}
@@ -22416,7 +22416,9 @@ func TestIgniteEmailLinkReturnsToIgnite(t *testing.T) {
 }
 
 func TestIgniteBrowserCodeCreatesSite(t *testing.T) {
+	t.Setenv("SITEBRUSH_SERVICE_MAIL_MODE", "local")
 	application := newPartitionedTestApplication(t)
+	application.emailDelivery = make(chan mailout.DeliveryJob, 2)
 	confirmationContext, stopConfirmations := context.WithCancel(context.Background())
 	defer stopConfirmations()
 	application.registrationConfirmations = startEmailConfirmationMemoryWorker(confirmationContext)
@@ -22466,7 +22468,7 @@ func TestIgniteBrowserCodeCreatesSite(t *testing.T) {
 	formRequest.Header.Set("Accept", "text/html")
 	formResponse := httptest.NewRecorder()
 	handler.ServeHTTP(formResponse, formRequest)
-	if formResponse.Code != http.StatusOK || !strings.Contains(formResponse.Body.String(), `name="code"`) || application.hasAdmin(contextWithDomain(context.Background(), siteDomain), siteDomain) {
+	if formResponse.Code != http.StatusOK || !strings.Contains(formResponse.Body.String(), `name="code"`) || !strings.Contains(formResponse.Body.String(), `name="resend"`) || application.hasAdmin(contextWithDomain(context.Background(), siteDomain), siteDomain) {
 		t.Fatalf("browser confirmation form: status=%d body=%s", formResponse.Code, formResponse.Body.String())
 	}
 	foreignRequest := httptest.NewRequest(http.MethodPost, confirmationURL, strings.NewReader("code=000000"))
@@ -22476,6 +22478,22 @@ func TestIgniteBrowserCodeCreatesSite(t *testing.T) {
 	handler.ServeHTTP(foreignResponse, foreignRequest)
 	if foreignResponse.Code != http.StatusForbidden || foreignResponse.Body.Len() == 0 {
 		t.Fatalf("foreign browser origin: status=%d body=%q", foreignResponse.Code, foreignResponse.Body.String())
+	}
+	resend := httptest.NewRequest(http.MethodPost, confirmationURL, strings.NewReader("resend=1"))
+	resend.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resend.Header.Set("Origin", "https://"+ownerDomain)
+	resendResponse := httptest.NewRecorder()
+	handler.ServeHTTP(resendResponse, resend)
+	if resendResponse.Code != http.StatusSeeOther {
+		t.Fatalf("Ignite resend failed: status=%d body=%s", resendResponse.Code, resendResponse.Body.String())
+	}
+	select {
+	case delivery := <-application.emailDelivery:
+		if delivery.Message.To != ownerEmail || !strings.Contains(delivery.Message.Body, confirmation.Code) {
+			t.Fatal("resend did not preserve the registration address and code")
+		}
+	default:
+		t.Fatal("resend did not enqueue a confirmation email")
 	}
 	for _, test := range []struct {
 		code   string
@@ -38703,7 +38721,7 @@ func TestCanceledControlQueueSkipsWorkAndRecordsExecutionSeparately(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	if report.Stages[requesttiming.ControlDBQueue].Count != serverControlDatabaseReaderCount || report.Stages[requesttiming.ControlDBExecution].Count != serverControlDatabaseReaderCount {
+	if report.Stages[requesttiming.ControlDBQueue].Count != uint64(dispatcher.readerCount) || report.Stages[requesttiming.ControlDBExecution].Count != uint64(dispatcher.readerCount) {
 		t.Fatal("missing independent control DB observations")
 	}
 }
@@ -39175,5 +39193,274 @@ async function check(failure) {
 check(false).then(() => check(true)).catch(error => { console.error(error); process.exitCode=1; });`)
 	if output, err := command.CombinedOutput(); err != nil {
 		t.Fatalf("profiler browser export: %v\n%s", err, output)
+	}
+}
+
+func (a *App) runAutomaticBillingOnce(ctx context.Context, store hostingandsupport.Store, snapshot hostingAndSupportPanelSnapshot, now time.Time) {
+	for _, delivery := range a.prepareAutomaticInvoices(ctx, store, snapshot, now) {
+		status, detail := a.deliverAutomaticInvoice(ctx, delivery.message)
+		_ = store.MarkInvoiceDelivery(ctx, delivery.invoiceID, status, detail)
+	}
+}
+
+func TestControlWriterRestartsAfterProgressStops(t *testing.T) {
+	events := make(chan string, 16)
+	policy := controlWriterPolicy{
+		warnAfter: 80 * time.Millisecond, stallAfter: 220 * time.Millisecond,
+		finalizeAfter: time.Second, cancelGrace: 2 * time.Second,
+		incident: func(event string, _ controlWriteProgress) { events <- event },
+	}
+	dispatcher, err := startServerControlDatabaseDispatcher(filepath.Join(t.TempDir(), "control.db"), false, policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dispatcher.Close()
+	result := make(chan error, 1)
+	progress := make(chan int)
+	started := make(chan struct{})
+	go func() {
+		result <- dispatcher.submitControlDatabase(context.Background(), serverControlDatabaseWrite, "test-progress", nil, func(ctx context.Context, db *sql.DB, report func(string, int, int)) error {
+			if _, err := db.ExecContext(ctx, "CREATE TEMP TABLE generation_test (id INT)"); err != nil {
+				return err
+			}
+			close(started)
+			for {
+				select {
+				case completed := <-progress:
+					report("writing", completed, 1000)
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+		})
+	}()
+	select {
+	case <-started:
+	case err := <-result:
+		t.Fatal(err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("writer did not start")
+	}
+	for completed := 1; completed <= 10; completed++ {
+		select {
+		case progress <- completed:
+		case err := <-result:
+			t.Fatalf("ongoing work was cancelled: %v", err)
+		case <-time.After(3 * time.Second):
+			t.Fatal("progress was not accepted")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("watchdog did not cancel stalled work")
+	}
+	timer := time.NewTimer(3 * time.Second)
+	defer timer.Stop()
+	recovered := false
+	for !recovered {
+		select {
+		case event := <-events:
+			recovered = event == "recovered"
+		case <-timer.C:
+			t.Fatal("writer did not recover")
+		}
+	}
+	err = dispatcher.execute(context.Background(), serverControlDatabaseWrite, "new-generation", func(db *sql.DB) error {
+		_, err := db.Exec("CREATE TEMP TABLE generation_test (id INT)")
+		return err
+	})
+	if err != nil {
+		t.Fatalf("writer did not release its previous connection: %v", err)
+	}
+}
+
+func TestControlDatabaseReadersCannotWrite(t *testing.T) {
+	dispatcher, err := startServerControlDatabaseDispatcher(filepath.Join(t.TempDir(), "control.db"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dispatcher.Close()
+	if err := dispatcher.execute(context.Background(), serverControlDatabaseRead, "write-through-reader", func(db *sql.DB) error {
+		_, err := db.Exec("CREATE TABLE unexpected_write (id INT)")
+		return err
+	}); err == nil {
+		t.Fatal("reader was allowed to write")
+	}
+}
+
+func TestControlIncidentReviewSurvivesRestart(t *testing.T) {
+	root := t.TempDir()
+	application := &App{storagePath: root, storageRealRoot: root}
+	if err := os.MkdirAll(application.storageRootDir(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	launch := func() (chan struct{}, <-chan struct{}) {
+		application.controlIncidents = make(chan controlIncidentRequest)
+		stop, done := make(chan struct{}), make(chan struct{})
+		go func(requests <-chan controlIncidentRequest) {
+			defer close(done)
+			application.runControlIncidentJournal(stop, requests)
+		}(application.controlIncidents)
+		return stop, done
+	}
+	stop, done := launch()
+	application.recordControlIncident("test-incident", "save-registration-settings", "test queue failure")
+	review := application.exchangeControlIncident(controlIncidentRequest{reviewID: "test-incident", reviewer: "admin@example.com"}, nil)
+	close(stop)
+	<-done
+	if review.Error != "" || len(review.Incidents) != 1 || review.Incidents[0].ReviewedBy != "admin@example.com" {
+		t.Fatalf("review result: %+v", review)
+	}
+	stop, done = launch()
+	restored := application.exchangeControlIncident(controlIncidentRequest{}, nil)
+	close(stop)
+	<-done
+	if restored.Error != "" || len(restored.Incidents) != 1 || restored.Incidents[0].ReviewedAt.IsZero() {
+		t.Fatalf("review did not survive restart: %+v", restored)
+	}
+}
+
+func TestAutomaticBillingReleasesWriterBeforeWaitingForMail(t *testing.T) {
+	application := newPartitionedTestApplication(t)
+	application.durableMailTasks = make(chan mailout.Task)
+	const ownerEmail = "invoice-test@example.com"
+	err := application.writeServerControlDatabase(context.Background(), "test-billing-customer", func(ctx context.Context, database *sql.DB) error {
+		store := hostingandsupport.Store{DB: database}
+		customer, err := store.EnsureBillingCustomer(ctx, ownerEmail, nil)
+		if err != nil {
+			return err
+		}
+		return store.SaveBillingCustomerSchedule(ctx, customer.ID, 23, 7, "UTC")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot := hostingAndSupportPanelSnapshot{
+		MainDomain: "sitebrush.com",
+		LocalCostPolicy: expenses.ServerPolicy{
+			InstallationID: "local", Mode: expenses.ModeActual, ActualMonthlyExpenseMinor: 100,
+			DiskRatePer100GBMinor: 1500, Currency: "EUR", DiskTotalBytes: 10_000_000_000,
+		},
+		Sites: []hostingandsupport.Site{{Domain: "invoice-test.example.com", UsedBytes: 1_600_000_000, AdminEmails: ownerEmail}},
+	}
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	defer func() { close(stop); <-done }()
+	go func() {
+		defer close(done)
+		application.billAndDeliverInvoices(stop, snapshot, time.Date(2026, 7, 23, 12, 0, 0, 0, time.UTC))
+	}()
+	var task mailout.Task
+	select {
+	case task = <-application.durableMailTasks:
+	case <-time.After(4 * time.Second):
+		t.Fatal("billing did not produce an outbox task")
+	}
+	boundary, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := application.writeServerControlDatabase(boundary, "registration-while-mail-waits", func(ctx context.Context, database *sql.DB) error {
+		_, err := database.ExecContext(ctx, "CREATE TEMP TABLE registration_progress (id INT)")
+		return err
+	}); err != nil {
+		t.Fatalf("outbox acknowledgement held the database writer: %v", err)
+	}
+	task.Accepted <- nil
+	<-done
+}
+
+func TestSMTPSourceSPFCoverage(t *testing.T) {
+	const domain = "example.com"
+	primary := net.ParseIP("192.0.2.10")
+	secondary := net.ParseIP("2001:db8::10")
+	ctx := context.Background()
+	onlyPrimary := []string{"v=spf1 ip4:192.0.2.10 -all"}
+	if !smtpSPFAllows(ctx, domain, onlyPrimary, primary) || smtpSPFAllows(ctx, domain, onlyPrimary, secondary) {
+		t.Fatal("SPF did not distinguish the primary and secondary address")
+	}
+	both := []string{"v=spf1 ip4:192.0.2.10 ip6:2001:db8::/64 -all"}
+	if !smtpSPFAllows(ctx, domain, both, primary) || !smtpSPFAllows(ctx, domain, both, secondary) {
+		t.Fatal("SPF did not recognize both authorized addresses")
+	}
+	excluded := []string{"v=spf1 -ip4:192.0.2.10 ip4:192.0.2.0/24 -all"}
+	if smtpSPFAllows(ctx, domain, excluded, primary) || smtpSPFAllows(ctx, domain, append(onlyPrimary, both...), primary) {
+		t.Fatal("SPF accepted a denied address or duplicate record")
+	}
+}
+
+func TestMailHealthReportsMissingSecondaryIPAndGmailFailure(t *testing.T) {
+	root := t.TempDir()
+	requests := make(chan controlIncidentRequest)
+	application := &App{storagePath: root, storageRealRoot: root, controlIncidents: requests}
+	if err := os.MkdirAll(application.storageRootDir(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		application.runControlIncidentJournal(stop, requests)
+	}()
+	defer func() { close(stop); <-done }()
+	const domain = "example.com"
+	const primary = "46.4.4.46"
+	const secondary = "2a01:4f8:13b:4224::2"
+	inventory := serverip.Snapshot{Settings: serverip.Settings{Preferred: primary}, Addresses: []serverip.Address{
+		{IP: primary, Public: true, Active: true},
+		{IP: secondary, Public: true, Active: true},
+	}}
+	application.checkSystemMailSPF(context.Background(), domain, inventory, nil, []string{"v=spf1 ip4:" + primary + " -all"}, nil)
+	message := mailout.Message{From: "sitebrush@" + domain, To: "private@gmail.com"}
+	application.recordGmailDelivery(message, mailout.SMTPReport{Source: "[2a01:4f8:13b:4224::2]:25", Stage: "acceptance", Code: "550", Reply: "5.7.1 · Delivery not authorized"}, errors.New("delivery failed"))
+	current := application.exchangeControlIncident(controlIncidentRequest{}, nil)
+	if len(current.Incidents) != 2 || !current.Incidents[0].Active || !current.Incidents[1].Active ||
+		!strings.Contains(current.Incidents[0].Detail, "smtp=550") || strings.Contains(current.Incidents[0].Detail, message.To) ||
+		!strings.Contains(current.Incidents[1].Detail, "covered=1/2") || !strings.Contains(current.Incidents[1].Detail, secondary) {
+		t.Fatalf("mail health incidents: %+v", current)
+	}
+	application.recordGmailDelivery(message, mailout.SMTPReport{}, nil)
+	recovered := application.exchangeControlIncident(controlIncidentRequest{}, nil)
+	if len(recovered.Incidents) != 2 || recovered.Incidents[0].Active || !recovered.Incidents[1].Active {
+		t.Fatalf("Gmail recovery closed the wrong incident: %+v", recovered)
+	}
+}
+
+func TestControlWriterRejectsCommandsWhileCancelledWorkerStillOwnsConnection(t *testing.T) {
+	hardStall := make(chan struct{}, 1)
+	release := make(chan struct{})
+	policy := controlWriterPolicy{
+		warnAfter: 30 * time.Millisecond, stallAfter: 80 * time.Millisecond,
+		finalizeAfter: time.Second, cancelGrace: 80 * time.Millisecond,
+		incident:    func(string, controlWriteProgress) {},
+		hardFailure: func() { hardStall <- struct{}{} },
+	}
+	dispatcher, err := startServerControlDatabaseDispatcher(filepath.Join(t.TempDir(), "control.db"), false, policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dispatcher.Close()
+	defer close(release)
+	go func() {
+		_ = dispatcher.execute(context.Background(), serverControlDatabaseWrite, "uninterruptible", func(*sql.DB) error {
+			<-release
+			return nil
+		})
+	}()
+	select {
+	case <-hardStall:
+	case <-time.After(3 * time.Second):
+		t.Fatal("watchdog did not escalate the stall")
+	}
+	boundary, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	err = dispatcher.execute(boundary, serverControlDatabaseWrite, "during-recovery", func(*sql.DB) error {
+		t.Error("second writer started before release")
+		return nil
+	})
+	if !errors.Is(err, errControlWriterRecovering) {
+		t.Fatalf("recovery admission: %v", err)
 	}
 }

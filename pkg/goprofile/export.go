@@ -88,6 +88,23 @@ func exportText(report Report) string {
 		text.line("%s: наблюдений %d; среднее %.3f мс; p90 <= %.3f мс; p95 <= %.3f мс; p99 <= %.3f мс", stage.Name, stage.Count, stage.MeanMS, stage.P90MS, stage.P95MS, stage.P99MS)
 	}
 	text.line("handler_complete — завершение обработчика; body_write — суммарное время вызовов записи тела; http1_response_complete — HTTP/1 keep-alive Active→Idle после финального flush net/http. Это серверные границы, а не подтверждение получения клиентом. HTTP/2 и оборванные соединения в последнюю стадию не входят.")
+	if report.DatabaseActivity != "" {
+		text.line("Служебная БД на момент снимка · %s", report.DatabaseActivity)
+	}
+	text.line("\n### Состояния goroutine: сгруппированные стеки")
+	for _, stack := range groupedStacks(report.Goroutines) {
+		text.line("%s", stack)
+	}
+
+	if report.BlockingCaptured {
+		text.line("\n### Завершившиеся ожидания за замер")
+		for _, wait := range report.Waits[:min(12, len(report.Waits))] {
+			text.line("%s: %d ожиданий, %.3f мс\n%s", wait.Kind, wait.Count, float64(wait.Delay)/1e6, wait.Stack)
+		}
+		if report.BlockingPartial || len(report.Waits) > 12 {
+			text.line("Показана часть профиля ожиданий. Подробности доступны в панели.")
+		}
+	}
 	functions := append([]Function(nil), report.Functions...)
 	sortFunctions(functions, "self", false)
 	text.functions("Функции по собственному CPU, нс", functions, 50)
@@ -101,10 +118,6 @@ func exportText(report Report) string {
 	text.functions("Функции по CPU с вызовами, нс", functions, 50)
 	text.functions("Строки кода по собственному CPU, нс", report.Code, 50)
 	text.functions("Удерживаемая память по функциям, байт", report.Memory, 30)
-	text.line("\n### Состояния goroutine: сгруппированные стеки")
-	for _, stack := range groupedStacks(report.Goroutines) {
-		text.line("%s", stack)
-	}
 	return text.finish()
 }
 

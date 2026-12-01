@@ -11,6 +11,7 @@ type Diagnostic struct {
 	Transport   string `json:"transport,omitempty"`
 	ClientIP    string `json:"client_ip,omitempty"`
 	SMTPServer  string `json:"smtp_server,omitempty"`
+	SMTPStage   string `json:"smtp_stage,omitempty"`
 	SMTPReply   string `json:"smtp_reply,omitempty"`
 	SMTPCode    string `json:"smtp_code,omitempty"`
 	Failure     string `json:"failure,omitempty"`
@@ -22,6 +23,7 @@ func (diagnostic Diagnostic) String() string {
 	diagnostic.ClientIP = boundedField(diagnostic.ClientIP, 45)
 	diagnostic.SMTPServer = boundedField(diagnostic.SMTPServer, 253)
 	diagnostic.SMTPCode = boundedField(diagnostic.SMTPCode, 3)
+	diagnostic.SMTPStage = boundedField(diagnostic.SMTPStage, 16)
 	diagnostic.SMTPReply = boundedField(diagnostic.SMTPReply, 64)
 	diagnostic.Failure = boundedField(diagnostic.Failure, 64)
 	if diagnostic.SMTPReply != "" {

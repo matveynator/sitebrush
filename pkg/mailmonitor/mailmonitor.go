@@ -291,14 +291,14 @@ func ValidateBatch(events []Event) error {
 	return nil
 }
 
-func (store Store) Import(ctx context.Context, installationID string, events []Event) error {
+func (store Store) Import(ctx context.Context, installationID string, events []Event, progress ...func(string, int, int)) error {
 	if strings.TrimSpace(installationID) == "" || strings.EqualFold(strings.TrimSpace(installationID), "local") {
 		return errors.New("remote installation ID is required")
 	}
 	if err := ValidateBatch(events); err != nil {
 		return err
 	}
-	for _, event := range events {
+	for index, event := range events {
 		if event.ID == "" || event.Kind == "" || event.Stage == "" || event.CreatedAt == "" {
 			return errors.New("mail monitor event is incomplete")
 		}
@@ -309,6 +309,9 @@ func (store Store) Import(ctx context.Context, installationID string, events []E
 		event.Detail = SafeError(errors.New(event.Detail))
 		if err := store.Append(ctx, event); err != nil {
 			return err
+		}
+		if len(progress) > 0 {
+			progress[0]("import", index+1, len(events)+1)
 		}
 	}
 	return nil

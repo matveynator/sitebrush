@@ -54,6 +54,7 @@ func StartDeliveryWorker(ctx context.Context, sender Sender) chan DeliveryJob {
 
 type DirectSender struct {
 	Hostname    string
+	SourceIP    net.IP
 	DialTimeout time.Duration
 	dialContext func(context.Context, string, string) (net.Conn, error)
 	lookupHosts func(context.Context, string) ([]string, error)
@@ -166,7 +167,7 @@ func legacySMTPConfig(targetHost string) *tls.Config {
 }
 
 func (sender DirectSender) sendSMTP(ctx context.Context, targetHost, endpoint, fromAddress, toAddress string, payload []byte, mode string) (deliveryErr error) {
-	report := SMTPReport{Failure: "SMTP connection failed"}
+	report := SMTPReport{Stage: "connect", Failure: "SMTP connection failed"}
 	defer func() {
 		if deliveryErr != nil {
 			report = smtpFailure(report, deliveryErr)
@@ -189,11 +190,19 @@ func (sender DirectSender) sendSMTP(ctx context.Context, targetHost, endpoint, f
 		hostName = "sitebrush.local"
 	}
 	dialer := &net.Dialer{Timeout: timeout}
+	network := "tcp"
+	if sender.SourceIP != nil {
+		dialer.LocalAddr = &net.TCPAddr{IP: sender.SourceIP}
+		network = "tcp6"
+		if sender.SourceIP.To4() != nil {
+			network = "tcp4"
+		}
+	}
 	dial := sender.dialContext
 	if dial == nil {
 		dial = dialer.DialContext
 	}
-	connection, err := dial(ctx, "tcp", endpoint)
+	connection, err := dial(ctx, network, endpoint)
 	if err != nil {
 		return fmt.Errorf("%s: %w", targetHost, err)
 	}
@@ -203,7 +212,7 @@ func (sender DirectSender) sendSMTP(ctx context.Context, targetHost, endpoint, f
 	report.Source = connection.LocalAddr().String()
 	report.Destination = connection.RemoteAddr().String()
 	report.Protocol = "plaintext"
-	report.Failure = "SMTP greeting failed"
+	report.Stage, report.Failure = "greeting", "SMTP greeting failed"
 	deadline := time.Now().Add(timeout)
 	if contextDeadline, ok := ctx.Deadline(); ok && contextDeadline.Before(deadline) {
 		deadline = contextDeadline
@@ -227,7 +236,7 @@ func (sender DirectSender) sendSMTP(ctx context.Context, targetHost, endpoint, f
 		return fmt.Errorf("%s hello: %w", targetHost, err)
 	}
 	if ok, _ := client.Extension("STARTTLS"); ok && mode != "plaintext" {
-		report.Failure = "SMTP TLS negotiation failed"
+		report.Stage, report.Failure = "starttls", "SMTP TLS negotiation failed"
 		tlsConfig := &tls.Config{ServerName: targetHost, MinVersion: tls.VersionTLS12}
 		if mode == "legacy" {
 			tlsConfig = legacySMTPConfig(targetHost)
@@ -246,15 +255,15 @@ func (sender DirectSender) sendSMTP(ctx context.Context, targetHost, endpoint, f
 			report.Protocol = "starttls"
 		}
 	}
-	report.Failure = "SMTP sender rejected"
+	report.Stage, report.Failure = "mail_from", "SMTP sender rejected"
 	if err := client.Mail(fromAddress); err != nil {
 		return fmt.Errorf("%s mail from: %w", targetHost, err)
 	}
-	report.Failure = "SMTP recipient rejected"
+	report.Stage, report.Failure = "rcpt_to", "SMTP recipient rejected"
 	if err := client.Rcpt(toAddress); err != nil {
 		return fmt.Errorf("%s rcpt to: %w", targetHost, err)
 	}
-	report.Failure = "SMTP DATA failed"
+	report.Stage, report.Failure = "data", "SMTP DATA failed"
 	// smtp.Client.Data discards the final successful reply. Use its public text
 	// connection for the same DATA exchange so the actual acceptance is retained.
 	commandID, err := client.Text.Cmd("DATA")
@@ -274,6 +283,7 @@ func (sender DirectSender) sendSMTP(ctx context.Context, targetHost, endpoint, f
 	if err := writer.Close(); err != nil {
 		return fmt.Errorf("%s close data: %w", targetHost, err)
 	}
+	report.Stage = "acceptance"
 	code, reply, err := client.Text.ReadResponse(250)
 	if err != nil {
 		return fmt.Errorf("%s acceptance: %w", targetHost, err)
