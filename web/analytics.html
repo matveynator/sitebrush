@@ -2202,11 +2202,13 @@ SiteBrushAnalytics.formResult('contact', true);</code></pre><p class="small">{{i
             <div class="expense-mail-monitor-events" data-mail-journal="{{$server.ID}}">
               {{range $expenseServer.MailOperations}}
               <div class="expense-mail-monitor-event text-break">
-                <strong>{{with index $.T (printf "mail_monitor_stage_%s" .Stage)}}{{.}}{{else}}{{.Stage}}{{end}}</strong> · {{.Recipient}}
+                <strong>{{with index $.T (printf "mail_monitor_stage_%s" .Stage)}}{{.}}{{else}}{{.Stage}}{{end}}</strong>
+                <div>{{with index $.T "mail_journal_sender"}}{{.}}{{else}}From{{end}}: {{if .Sender}}{{.Sender}}{{else}}{{index $.T "mail_journal_unknown"}}{{end}} · {{index $.T "mail_monitor_recipient"}}: {{if .Recipient}}{{.Recipient}}{{else}}{{index $.T "mail_journal_unknown"}}{{end}}</div>
+                <small>{{index $.T "mail_monitor_kind"}}: {{$kind := .Kind}}{{if .MessageKind}}{{$kind = .MessageKind}}{{end}}{{with index $.T (printf "mail_monitor_kind_%s" $kind)}}{{.}}{{else}}{{$kind}}{{end}}</small>
                 <small><time datetime="{{.UpdatedAt}}">{{.UpdatedAt}}</time> · {{.Domain}}</small>
                 <small>{{index $.T "mail_journal_initiator"}}: {{if .InitiatorIP}}{{.InitiatorIP}}{{with index $.MailJournalIPDetails .InitiatorIP}} · {{.Location}}{{end}}{{else}}{{index $.T "mail_journal_unknown"}}{{end}} · {{index $.T "mail_journal_installation"}}: {{.OriginInstallationID}}{{if .InstallationIP}} ({{.InstallationIP}}){{end}}</small>
                 <details><summary>{{index $.T "mail_journal_steps"}}</summary>{{range .Steps}}
-                  <p class="small mb-1"><time datetime="{{.CreatedAt}}">{{.CreatedAt}}</time> · {{with index $.T (printf "mail_monitor_stage_%s" .Stage)}}{{.}}{{else}}{{.Stage}}{{end}}{{if .AcceptedBy}} · {{.AcceptedBy}}{{end}}{{if .Transport}} · {{.Transport}}{{end}}{{if .SMTPCode}} · SMTP {{.SMTPCode}}{{end}}{{if .Detail}} · {{.Detail}}{{end}}</p>
+                  <p class="small mb-1"><time datetime="{{.CreatedAt}}">{{.CreatedAt}}</time> · {{with index $.T (printf "mail_monitor_stage_%s" .Stage)}}{{.}}{{else}}{{.Stage}}{{end}}{{if .AcceptedBy}} · {{.AcceptedBy}}{{end}}{{if .Transport}} · {{.Transport}}{{end}}{{if .SMTPCode}} · SMTP {{.SMTPCode}}{{end}}{{with .Diagnostic}}{{if .SMTPServer}} · {{.SMTPServer}}{{end}}{{if .SMTPStage}} · {{with index $.T (printf "mail_journal_smtp_%s" .SMTPStage)}}{{.}}{{else}}{{.SMTPStage}}{{end}}{{end}}{{if .SMTPReply}} · {{.SMTPReply}}{{else if .Failure}} · {{.Failure}}{{end}}{{end}}</p>
                 {{end}}</details>
               </div>
               {{else}}<div class="text-muted">{{index $.T "mail_monitor_empty"}}</div>{{end}}

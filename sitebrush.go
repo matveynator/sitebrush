@@ -31146,6 +31146,9 @@ func (a *App) hostingAndSupportPanelView(r *http.Request, snapshot hostingAndSup
 			expenseServers[serverIndex].MailPagination = pagination
 			mailFilter.Offset = (pagination.Page - 1) * 50
 			expenseServers[serverIndex].MailOperations, _, err = store.Journal(r.Context(), mailFilter)
+			for index := range expenseServers[serverIndex].MailOperations {
+				expenseServers[serverIndex].MailOperations[index].PrepareDeliveryView()
+			}
 			if err != nil {
 				return err
 			}
@@ -38549,6 +38552,7 @@ func appendMailMonitorTask(ctx context.Context, database mailmonitor.Database, t
 		diagnostic = (mailmonitor.Event{Detail: transport[1]}).Diagnostic()
 	}
 	diagnostic.ClientIP = task.Message.Metadata().InitiatorIP
+	diagnostic.Sender = mailmonitor.JournalMailbox(task.Message.From)
 	if deliveryErr != nil && diagnostic.SMTPReply == "" && diagnostic.Failure == "" {
 		diagnostic.Failure = mailDeliveryFailure(deliveryErr)
 	}
@@ -42116,11 +42120,15 @@ func postServiceMailRelayPayload(ctx context.Context, relayURL string, payload, 
 	status := 0
 	peerVersion := "unknown"
 	transport := "https"
-	if parsed, parseErr := url.Parse(relayURL); parseErr == nil && parsed.Scheme == "http" {
-		transport = "http"
+	relayHost := ""
+	if parsed, parseErr := url.Parse(relayURL); parseErr == nil {
+		relayHost = parsed.Hostname()
+		if parsed.Scheme == "http" {
+			transport = "http"
+		}
 	}
 	defer func() {
-		details := fmt.Sprintf("transport=%s netchan_sender=%s netchan_receiver=%s fallback=%t protocol=%s network=tcp", transport, netChanVersionLabel(netchantransport.LibraryVersion()), peerVersion, fallback, protocol)
+		details := fmt.Sprintf("transport=%s netchan_sender=%s netchan_receiver=%s fallback=%t protocol=%s network=tcp host=%s", transport, netChanVersionLabel(netchantransport.LibraryVersion()), peerVersion, fallback, protocol, relayHost)
 		logMailTransportPayload(plainPayload, len(payload), details, status, deliveryErr)
 		label := transport
 		if len(connections) == 1 {
@@ -43115,6 +43123,25 @@ func mailDeliveryFailure(err error) string {
 	if errors.Is(err, context.Canceled) {
 		return "Delivery canceled"
 	}
+	if errors.Is(err, errSMTPSourceSPF) {
+		return "SMTP source is not authorized by SPF"
+	}
+	if errors.Is(err, errSMTPSourceReverseDNS) {
+		return "SMTP source is missing matching reverse DNS"
+	}
+	var relayRejection serviceMailRelayRejection
+	if errors.As(err, &relayRejection) {
+		switch {
+		case relayRejection.StatusCode == http.StatusTooManyRequests:
+			return "Mail relay rate limit reached"
+		case relayRejection.StatusCode == http.StatusUnauthorized || relayRejection.StatusCode == http.StatusForbidden:
+			return "Mail relay refused authorization"
+		case relayRejection.StatusCode >= 500:
+			return "Mail relay unavailable"
+		default:
+			return "Mail relay rejected the request"
+		}
+	}
 	var dnsError *net.DNSError
 	if errors.As(err, &dnsError) {
 		return "Mail server DNS lookup failed"
@@ -43480,17 +43507,20 @@ func (a *App) defaultEmailSender() mailout.Sender {
 	}
 }
 
+var errSMTPSourceSPF = errors.New("SMTP source is not authorized by SPF")
+var errSMTPSourceReverseDNS = errors.New("SMTP source is missing matching reverse DNS")
+
 func verifyDirectSMTPSource(ctx context.Context, domain string, source net.IP) error {
 	records, err := net.DefaultResolver.LookupTXT(ctx, domain)
 	if err != nil {
 		return fmt.Errorf("lookup SMTP envelope sender SPF: %w", err)
 	}
 	if !smtpSPFAllows(ctx, domain, records, source) {
-		return fmt.Errorf("SMTP source %s is not authorized by the sender domain SPF", source)
+		return fmt.Errorf("%w: %s", errSMTPSourceSPF, source)
 	}
 	names, err := net.DefaultResolver.LookupAddr(ctx, source.String())
 	if err != nil {
-		return fmt.Errorf("lookup SMTP source PTR: %w", err)
+		return fmt.Errorf("%w: %v", errSMTPSourceReverseDNS, err)
 	}
 	for _, name := range names {
 		addresses, err := net.DefaultResolver.LookupIPAddr(ctx, name)
@@ -43503,7 +43533,7 @@ func verifyDirectSMTPSource(ctx context.Context, domain string, source net.IP) e
 			}
 		}
 	}
-	return fmt.Errorf("SMTP source %s does not match the forward DNS of its PTR", source)
+	return fmt.Errorf("%w: %s", errSMTPSourceReverseDNS, source)
 }
 
 func (a *App) emailFromAddress(domain string) string {

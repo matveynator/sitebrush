@@ -161,7 +161,7 @@ func (store Store) Append(ctx context.Context, event Event) error {
 		event.Detail = diagnostic.String()
 	}
 	if event.Detail != "" {
-		event.Detail = SafeError(errors.New(event.Detail))
+		event.Detail = safeEventDetail(event.Detail)
 	}
 	// Later attempts are reconstructed from the outbox; inherit non-secret flow
 	// metadata from the first event so it survives process restarts.
@@ -306,7 +306,7 @@ func (store Store) Import(ctx context.Context, installationID string, events []E
 		if event.Metadata != nil && event.Metadata.OriginInstallationID != "" && event.Metadata.OriginInstallationID != installationID {
 			return errors.New("mail origin does not belong to reporting installation")
 		}
-		event.Detail = SafeError(errors.New(event.Detail))
+		event.Detail = safeEventDetail(event.Detail)
 		if err := store.Append(ctx, event); err != nil {
 			return err
 		}

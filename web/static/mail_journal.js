@@ -9,7 +9,7 @@
   const dateFormatter = new Intl.DateTimeFormat(settingsElement.dataset.language || navigator.language, { dateStyle: 'long', timeStyle: 'long' });
   const securityView = settingsElement.dataset.mode === 'security';
 
-  function label(labelName) { return journalModel.labels[labelName] || labelName; }
+  function label(labelName, fallback) { return journalModel.labels[labelName] || fallback || labelName; }
   function normalizeSnapshot(snapshot) {
     // Journal operations use Go field names; their embedded events use explicit JSON names.
     (snapshot.Servers || []).forEach(function normalizeServer(server) {
@@ -87,21 +87,33 @@
         if (separator > 0) fields.set(transportField.slice(0, separator), transportField.slice(separator + 1));
       });
       if ((fields.get('transport') || '').startsWith('netchan')) return 'NetChan ' + (fields.get('netchan_sender') || '') + ' / ' + (fields.get('protocol') || '').toUpperCase() + ' / ' + (fields.get('network') || '').toUpperCase() + (fields.get('destination') ? ' → ' + fields.get('destination') : '');
-      if (fields.get('transport') === 'smtp') return 'SMTP ' + (fields.get('mx') || '') + (fields.get('destination') ? ' → ' + fields.get('destination') : '') + (fields.get('protocol') === 'starttls' ? ' / STARTTLS' : '');
-      if (fields.get('transport') === 'https') return 'HTTPS / ' + (fields.get('protocol') || '');
-      return connectionReport;
+      if (fields.get('transport') === 'smtp') {
+        return ['SMTP', fields.get('source') ? label('mail_journal_source', 'Outgoing IP') + ': ' + fields.get('source') : '',
+          fields.get('mx'), fields.get('destination'), fields.get('protocol') === 'starttls' ? 'STARTTLS' : fields.get('protocol')].filter(Boolean).join(' · ');
+      }
+      if (['http', 'https'].includes(fields.get('transport'))) return [fields.get('transport').toUpperCase(), fields.get('host'), fields.get('destination'), fields.get('protocol')].filter(Boolean).join(' · ');
+      return '';
     }).filter(Boolean).join(' → ');
   }
-  function readableDetail(detail) {
+  function deliveryDiagnostic(detail) {
     try {
       const diagnostic = JSON.parse(detail);
-      if (diagnostic && typeof diagnostic === 'object' && !Array.isArray(diagnostic)) {
-        return [diagnostic.smtp_server, diagnostic.smtp_code, diagnostic.smtp_reply || diagnostic.failure].filter(Boolean).join(' · ');
-      }
+      return diagnostic && typeof diagnostic === 'object' && !Array.isArray(diagnostic) ? diagnostic : {};
     } catch (parseError) {
-      return detail;
+      return {};
     }
-    return detail;
+  }
+  function smtpStage(stage) {
+    const names = {connect: 'Connect', greeting: 'Greeting', starttls: 'STARTTLS', mail_from: 'MAIL FROM', rcpt_to: 'RCPT TO', data: 'DATA', acceptance: 'Final acceptance'};
+    return Object.hasOwn(names, stage) ? label('mail_journal_smtp_' + stage, names[stage]) : '';
+  }
+  function deliveryRoute(step, diagnostic) {
+    const connection = humanTransport(step.Transport);
+    if (connection) return connection;
+    if (diagnostic.smtp_server) return 'SMTP · ' + diagnostic.smtp_server;
+    if (step.Route === 'relay') return label('mail_journal_relay', 'Via mail relay');
+    if (step.Route === 'local') return label('mail_journal_direct', 'Direct SMTP');
+    return '';
   }
   function stepLabel(step) {
     if (step.Stage === 'accepted' && step.AcceptedBy === 'central_relay') return label('mail_monitor_stage_relay_accepted');
@@ -109,12 +121,25 @@
   }
   function renderOperation(operation) {
     const operationElement = element('div', undefined, 'expense-mail-monitor-event border-bottom py-2');
-    operationElement.append(element('strong', label('mail_monitor_stage_' + operation.Stage) + ' · ' + operation.Recipient));
+    operationElement.append(element('strong', label('mail_monitor_stage_' + operation.Stage)));
+    operationElement.append(element('div', label('mail_journal_sender', 'From') + ': ' + (operation.Sender || label('mail_journal_unknown')) +
+      ' · ' + label('mail_monitor_recipient', 'Recipient') + ': ' + (operation.Recipient || label('mail_journal_unknown'))));
+    const messageKind = operation.MessageKind || operation.Kind;
+    if (messageKind) operationElement.append(element('div', label('mail_monitor_kind', 'Type') + ': ' + label('mail_monitor_kind_' + messageKind, messageKind), 'small'));
     operationElement.append(element('div', readableTime(operation.UpdatedAt) + ' · ' + operation.Domain, 'small text-muted'));
     operationElement.append(element('div', label('mail_journal_initiator') + ': ' + addressDescription(operation.InitiatorIP) + ' · ' + label('mail_journal_installation') + ': ' + (operation.InstallationIP ? addressDescription(operation.InstallationIP) + ' (' + label('mail_journal_reported_ip') + ')' : operation.OriginInstallationID.slice(0, 12) || label('mail_journal_unknown')), 'small'));
     const steps = [...operation.Steps].sort(function compareSteps(firstStep, secondStep) { return (firstStep.CreatedAt || '\uffff').localeCompare(secondStep.CreatedAt || '\uffff'); });
-    const summaries = [...new Set(steps.filter(function selectProgress(step) { return step.Stage !== 'queued' && step.Stage !== 'retry' && (step.Stage !== 'attempt' || step.Route === 'local'); }).map(function summarizeStep(step) { return step.Stage === 'attempt' ? label('mail_journal_smtp_started') : stepLabel(step) + (step.Transport ? ' (' + humanTransport(step.Transport) + ')' : ''); }))];
-    operationElement.append(element('div', summaries.join(' → '), 'small'));
+    const mostRecentTransport = steps.findLast(function hasConnection(step) { return Boolean(step.Transport || deliveryDiagnostic(step.Detail).smtp_server); });
+    const deliveryStep = mostRecentTransport || steps.findLast(function hasRoute(step) { return Boolean(step.Route); });
+    if (deliveryStep) {
+      operationElement.append(element('div', label('mail_journal_route', 'Delivery route') + ': ' + deliveryRoute(deliveryStep, deliveryDiagnostic(deliveryStep.Detail)), 'small'));
+    }
+    const failedStep = steps.findLast(function wasFailure(step) { return ['failed', 'retry'].includes(step.Stage) || step.Stage.endsWith('_failed'); });
+    if (failedStep && (['failed', 'retry'].includes(operation.Stage) || operation.Stage.endsWith('_failed'))) {
+      const diagnostic = deliveryDiagnostic(failedStep.Detail);
+      const reason = [smtpStage(diagnostic.smtp_stage), failedStep.SMTPCode ? 'SMTP ' + failedStep.SMTPCode : '', diagnostic.smtp_reply || diagnostic.failure].filter(Boolean).join(' · ');
+      if (reason) operationElement.append(element('p', label('mail_journal_reason', 'Failure reason') + ': ' + reason, 'small text-danger mb-1'));
+    }
     const detailsElement = element('details');
     detailsElement.open = journalModel.expanded.has(operation.ID);
     detailsElement.addEventListener('toggle', function rememberExpandedOperation() { if (detailsElement.open) journalModel.expanded.add(operation.ID); else journalModel.expanded.delete(operation.ID); });
@@ -122,10 +147,15 @@
     detailsElement.append(element('p', operation.OriginInstallationID + ' · ' + operation.MessageID + ' · ' + operation.FlowID, 'small text-muted'));
     steps.forEach(function renderStep(step) {
       const fields = [readableTime(step.CreatedAt), stepLabel(step)];
-      if (step.Transport) fields.push(humanTransport(step.Transport));
+      const diagnostic = deliveryDiagnostic(step.Detail);
+      const route = deliveryRoute(step, diagnostic);
+      if (route) fields.push(route);
+      if (diagnostic.sender && diagnostic.sender !== operation.Sender) fields.push(label('mail_journal_sender', 'From') + ': ' + diagnostic.sender);
+      const stage = smtpStage(diagnostic.smtp_stage);
+      if (stage) fields.push(stage);
       if (step.Attempt) fields.push(label('mail_monitor_attempt_label') + ' ' + step.Attempt);
       if (step.SMTPCode) fields.push('SMTP ' + step.SMTPCode);
-      if (step.Detail) fields.push(readableDetail(step.Detail));
+      if (diagnostic.smtp_reply || diagnostic.failure) fields.push(diagnostic.smtp_reply || diagnostic.failure);
       detailsElement.append(element('p', fields.join(' · '), 'small mb-1'));
     });
     operationElement.append(detailsElement);

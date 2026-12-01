@@ -23,6 +23,8 @@ type Operation struct {
 	Kind                    string
 	Domain                  string
 	Recipient               string
+	Sender                  string `json:",omitempty"`
+	MessageKind             string `json:",omitempty"`
 	InitiatorIP             string
 	InstallationIP          string
 	CreatedAt               string
