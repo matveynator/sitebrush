@@ -1219,6 +1219,9 @@ func (dispatcher *serverControlDatabaseDispatcher) runControlWriter(database *sq
 			restarts = slices.DeleteFunc(restarts, func(at time.Time) bool { return now.Sub(at) >= 10*time.Minute })
 			if len(restarts) >= 3 {
 				policy.incident("restart_limit", dispatcher.withWriteQueueDepth(state))
+				if policy.hardFailure != nil {
+					policy.hardFailure()
+				}
 				return
 			}
 			restarts = append(restarts, now)
@@ -38952,10 +38955,16 @@ func (a *App) checkSystemMailSPF(ctx context.Context, domain string, inventory s
 // Use the address and MX mechanisms advertised by the system mail domain.
 func smtpSPFAllows(ctx context.Context, domain string, records []string, source net.IP) bool {
 	lookups := 10
-	return smtpSPFMatch(ctx, domain, records, source, &lookups)
+	return smtpSPFMatch(ctx, net.DefaultResolver, domain, records, source, &lookups)
 }
 
-func smtpSPFMatch(ctx context.Context, domain string, records []string, source net.IP, lookups *int) bool {
+type smtpSPFResolver interface {
+	LookupIP(context.Context, string, string) ([]net.IP, error)
+	LookupMX(context.Context, string) ([]*net.MX, error)
+	LookupTXT(context.Context, string) ([]string, error)
+}
+
+func smtpSPFMatch(ctx context.Context, resolver smtpSPFResolver, domain string, records []string, source net.IP, lookups *int) bool {
 	if source == nil {
 		return false
 	}
@@ -38980,6 +38989,10 @@ func smtpSPFMatch(ctx context.Context, domain string, records []string, source n
 			mechanism = mechanism[1:]
 		}
 		name, target, _ := strings.Cut(mechanism, ":")
+		addressMechanism, _, _ := strings.Cut(name, "/")
+		if addressMechanism == "a" || addressMechanism == "mx" {
+			name = addressMechanism
+		}
 		if target == "" {
 			target = domain
 		}
@@ -38997,21 +39010,24 @@ func smtpSPFMatch(ctx context.Context, domain string, records []string, source n
 			matches = source.To4() != nil && spfIPMechanismMatches(target, source)
 		case "ip6":
 			matches = source.To4() == nil && spfIPMechanismMatches(target, source)
-		case "a":
-			matches = smtpDNSHostMatches(ctx, target, source)
-		case "mx":
-			hosts, err := net.DefaultResolver.LookupMX(ctx, target)
-			if err == nil {
-				for _, host := range hosts[:min(10, len(hosts))] {
-					if smtpDNSHostMatches(ctx, host.Host, source) {
+		case "a", "mx":
+			host, prefix, valid := smtpSPFAddressTarget(mechanism, domain, source.To4() != nil)
+			if !valid {
+				return false
+			}
+			if name == "a" {
+				matches = smtpDNSHostMatches(ctx, resolver, host, source, prefix)
+			} else if hosts, err := resolver.LookupMX(ctx, host); err == nil {
+				for _, mx := range hosts[:min(10, len(hosts))] {
+					if smtpDNSHostMatches(ctx, resolver, mx.Host, source, prefix) {
 						matches = true
 						break
 					}
 				}
 			}
 		case "include":
-			included, err := net.DefaultResolver.LookupTXT(ctx, target)
-			matches = err == nil && smtpSPFMatch(ctx, target, included, source, lookups)
+			included, err := resolver.LookupTXT(ctx, target)
+			matches = err == nil && smtpSPFMatch(ctx, resolver, target, included, source, lookups)
 		default:
 			if target, found := strings.CutPrefix(name, "redirect="); found {
 				redirect = target
@@ -39023,19 +39039,74 @@ func smtpSPFMatch(ctx context.Context, domain string, records []string, source n
 	}
 	if redirect != "" && *lookups > 0 {
 		*lookups--
-		redirectRecords, err := net.DefaultResolver.LookupTXT(ctx, redirect)
-		return err == nil && smtpSPFMatch(ctx, redirect, redirectRecords, source, lookups)
+		redirectRecords, err := resolver.LookupTXT(ctx, redirect)
+		return err == nil && smtpSPFMatch(ctx, resolver, redirect, redirectRecords, source, lookups)
 	}
 	return false
 }
 
-func smtpDNSHostMatches(ctx context.Context, host string, source net.IP) bool {
-	addresses, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+// Address mechanisms allow an IPv4 mask, an IPv6 mask, or both, independently of the DNS name.
+func smtpSPFAddressTarget(mechanism, domain string, ipv4 bool) (string, int, bool) {
+	addressTerm, masks, hasMasks := strings.Cut(mechanism, "/")
+	_, host, hasHost := strings.Cut(addressTerm, ":")
+	if !hasHost {
+		host = domain
+	} else if host == "" {
+		return "", 0, false
+	}
+
+	prefix4, prefix6 := 32, 128
+	if hasMasks {
+		if suffix6, onlyIPv6 := strings.CutPrefix(masks, "/"); onlyIPv6 {
+			mask, valid := smtpSPFPrefix(suffix6, 128)
+			if !valid {
+				return "", 0, false
+			}
+			prefix6 = mask
+		} else {
+			suffix4, suffix6, hasIPv6 := strings.Cut(masks, "//")
+			mask, valid := smtpSPFPrefix(suffix4, 32)
+			if !valid {
+				return "", 0, false
+			}
+			prefix4 = mask
+			if hasIPv6 {
+				mask, valid := smtpSPFPrefix(suffix6, 128)
+				if !valid {
+					return "", 0, false
+				}
+				prefix6 = mask
+			}
+		}
+	}
+	if ipv4 {
+		return host, prefix4, true
+	}
+	return host, prefix6, true
+}
+
+func smtpSPFPrefix(raw string, maximum int) (int, bool) {
+	prefix, err := strconv.Atoi(raw)
+	return prefix, err == nil && prefix >= 0 && prefix <= maximum && strconv.Itoa(prefix) == raw
+}
+
+func smtpDNSHostMatches(ctx context.Context, resolver smtpSPFResolver, host string, source net.IP, prefix int) bool {
+	network, bits := "ip6", 128
+	if source.To4() != nil {
+		network, bits = "ip4", 32
+	}
+	addresses, err := resolver.LookupIP(ctx, network, host)
 	if err != nil {
 		return false
 	}
 	for _, address := range addresses {
-		if address.IP.Equal(source) {
+		if bits == 32 {
+			address = address.To4()
+		} else if address.To4() != nil {
+			continue
+		}
+		subnet := net.IPNet{IP: address, Mask: net.CIDRMask(prefix, bits)}
+		if subnet.Contains(source) {
 			return true
 		}
 	}

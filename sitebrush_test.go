@@ -38667,7 +38667,7 @@ func TestCanceledControlQueueSkipsWorkAndRecordsExecutionSeparately(t *testing.T
 	stop := make(chan struct{})
 	defer close(stop)
 	timings := requesttiming.New(stop)
-	started := make(chan struct{}, serverControlDatabaseReaderCount)
+	started := make(chan struct{}, dispatcher.readerCount)
 	release := make(chan struct{})
 	defer func() {
 		select {
@@ -38676,14 +38676,18 @@ func TestCanceledControlQueueSkipsWorkAndRecordsExecutionSeparately(t *testing.T
 			close(release)
 		}
 	}()
-	results := make(chan error, serverControlDatabaseReaderCount)
-	for index := 0; index < serverControlDatabaseReaderCount; index++ {
+	results := make(chan error, dispatcher.readerCount)
+	for index := 0; index < dispatcher.readerCount; index++ {
 		go func() {
 			results <- dispatcher.execute(requesttiming.WithCollector(context.Background(), timings), serverControlDatabaseRead, "barrier", func(*sql.DB) error { started <- struct{}{}; <-release; return nil })
 		}()
 	}
-	for index := 0; index < serverControlDatabaseReaderCount; index++ {
-		<-started
+	for index := 0; index < dispatcher.readerCount; index++ {
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("control reader did not reach the barrier")
+		}
 	}
 	boundary, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -38704,7 +38708,7 @@ func TestCanceledControlQueueSkipsWorkAndRecordsExecutionSeparately(t *testing.T
 	}
 	dispatcher.readRequests <- queued
 	close(release)
-	for index := 0; index < serverControlDatabaseReaderCount; index++ {
+	for index := 0; index < dispatcher.readerCount; index++ {
 		if err := <-results; err != nil {
 			t.Fatal(err)
 		}
@@ -39462,5 +39466,104 @@ func TestControlWriterRejectsCommandsWhileCancelledWorkerStillOwnsConnection(t *
 	})
 	if !errors.Is(err, errControlWriterRecovering) {
 		t.Fatalf("recovery admission: %v", err)
+	}
+}
+
+type smtpSPFTestResolver struct{}
+
+func (smtpSPFTestResolver) LookupIP(_ context.Context, network, host string) ([]net.IP, error) {
+	switch host {
+	case "example.test", "mail.example.test", "mx.example.test.":
+		if network == "ip4" {
+			return []net.IP{net.ParseIP("192.0.2.10")}, nil
+		}
+		if network == "ip6" {
+			return []net.IP{net.ParseIP("2001:db8:1::10")}, nil
+		}
+	}
+	return nil, nil
+}
+
+func (smtpSPFTestResolver) LookupMX(_ context.Context, host string) ([]*net.MX, error) {
+	if host == "example.test" || host == "relay.example.test" {
+		return []*net.MX{{Host: "mx.example.test."}}, nil
+	}
+	return nil, nil
+}
+
+func (smtpSPFTestResolver) LookupTXT(context.Context, string) ([]string, error) {
+	return nil, nil
+}
+
+func TestSMTPSourceSPFAddressAndMXPrefixes(t *testing.T) {
+	for _, test := range []struct {
+		mechanism string
+		source    string
+		allowed   bool
+	}{
+		{"a/24", "192.0.2.50", true},
+		{"a:mail.example.test/24", "192.0.2.50", true},
+		{"a:mail.example.test/24", "192.0.3.50", false},
+		{"a", "192.0.2.50", false},
+		{"mx/24", "192.0.2.50", true},
+		{"mx:relay.example.test//64", "2001:db8:1::50", true},
+		{"mx:relay.example.test//64", "192.0.2.50", false},
+		{"mx:relay.example.test/24//64", "192.0.2.50", true},
+		{"mx:relay.example.test/24//64", "2001:db8:1::50", true},
+		{"mx:relay.example.test/24//64", "2001:db8:2::50", false},
+		{"mx:relay.example.test/33//64", "2001:db8:1::10", false},
+		{"a//129", "192.0.2.10", false},
+	} {
+		t.Run(test.mechanism+"/"+test.source, func(t *testing.T) {
+			lookups := 10
+			records := []string{"v=spf1 " + test.mechanism + " -all"}
+			if allowed := smtpSPFMatch(context.Background(), smtpSPFTestResolver{}, "example.test", records, net.ParseIP(test.source), &lookups); allowed != test.allowed {
+				t.Fatalf("allowed = %t, want %t", allowed, test.allowed)
+			}
+		})
+	}
+}
+
+func TestControlWriterEscalatesWhenRestartLimitIsReached(t *testing.T) {
+	recovered := make(chan struct{}, 3)
+	escalated := make(chan struct{}, 1)
+	policy := controlWriterPolicy{
+		warnAfter: 20 * time.Millisecond, stallAfter: 60 * time.Millisecond,
+		finalizeAfter: time.Second, cancelGrace: 2 * time.Second,
+		incident: func(event string, _ controlWriteProgress) {
+			if event == "recovered" {
+				recovered <- struct{}{}
+			}
+		},
+		hardFailure: func() { escalated <- struct{}{} },
+	}
+	dispatcher, err := startServerControlDatabaseDispatcher(filepath.Join(t.TempDir(), "control.db"), false, policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dispatcher.Close()
+	boundary, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for attempt := 0; attempt < 4; attempt++ {
+		err := dispatcher.submitControlDatabase(boundary, serverControlDatabaseWrite, "stall", nil, func(ctx context.Context, _ *sql.DB, _ func(string, int, int)) error {
+			<-ctx.Done()
+			return ctx.Err()
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("attempt %d: %v", attempt, err)
+		}
+		if attempt == 3 {
+			break
+		}
+		select {
+		case <-recovered:
+		case <-boundary.Done():
+			t.Fatal("writer failed to recover")
+		}
+	}
+	select {
+	case <-escalated:
+	case <-boundary.Done():
+		t.Fatal("writer did not escalate after exhausting restarts")
 	}
 }

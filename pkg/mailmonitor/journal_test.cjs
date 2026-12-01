@@ -6,7 +6,12 @@ const root = path.resolve(__dirname, '../..');
 const labels = JSON.parse(fs.readFileSync(path.join(root, 'web/translations.json'), 'utf8')).ru;
 class Element {
   constructor(tag, text = '') { this.tagName = tag; this.textContent = text; this.children = []; this.dataset = {}; this.listeners = {}; this.disabled = false; }
-  append(child) { if (child.tagName === '#fragment') this.children.push(...child.children); else this.children.push(child); }
+  append(...children) {
+    for (const child of children) {
+      if (child.tagName === '#fragment') this.children.push(...child.children);
+      else this.children.push(child);
+    }
+  }
   replaceChildren(...children) { this.children = []; children.forEach(child => this.append(child)); }
   addEventListener(name, handler) { this.listeners[name] = handler; }
   setAttribute(name, contents) { this[name] = contents; }
