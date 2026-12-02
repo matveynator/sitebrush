@@ -231,6 +231,7 @@ var sitebrushComNetChanTLSPublicKey = ""
 // App keeps only explicit dependencies to stay readable and easy to swap.
 type App struct {
 	controlIncidents      chan controlIncidentRequest
+	mailRecipientDNS      mailout.RecipientResolver
 	workspace             *sitefreeze.Gate
 	publicProxy           bool
 	publicStreamer        *publicsite.Streamer
@@ -366,10 +367,11 @@ type systemMailRouteSnapshot struct {
 }
 
 type mailDeliveryCompletion struct {
-	diagnostic string
-	record     mailout.Record
-	err        error
-	transport  string
+	recipientCheckFailed bool
+	diagnostic           string
+	record               mailout.Record
+	err                  error
+	transport            string
 }
 
 type mailDeliveryObserver struct {
@@ -4872,14 +4874,28 @@ func (a *App) logDomainEvent(domain string, format string, args ...any) {
 	log.Printf("domain=%s %s", diagnosticlog.SafeLogValue(cleanDomain), diagnosticlog.SafeLogValue(fmt.Sprintf(format, args...)))
 }
 
+type controlIncidentDay struct {
+	Date  string `json:"date"`
+	Count int    `json:"count"`
+}
+
 type controlIncident struct {
-	ID         string    `json:"id"`
-	Event      string    `json:"event"`
-	Detail     string    `json:"detail"`
-	Updated    time.Time `json:"updated"`
-	ReviewedBy string    `json:"reviewedBy,omitempty"`
-	ReviewedAt time.Time `json:"reviewedAt,omitzero"`
-	Active     bool      `json:"active"`
+	FirstSeen     time.Time            `json:"firstSeen,omitzero"`
+	Code          string               `json:"code,omitempty"`
+	LastSeen      time.Time            `json:"lastSeen,omitzero"`
+	Count         int                  `json:"count,omitempty"`
+	Days          []controlIncidentDay `json:"days,omitempty"`
+	Domain        string               `json:"domain,omitempty"`
+	Source        string               `json:"source,omitempty"`
+	SPF           string               `json:"spf,omitempty"`
+	SPFNeedsMerge bool                 `json:"spfNeedsMerge,omitempty"`
+	ID            string               `json:"id"`
+	Event         string               `json:"event"`
+	Detail        string               `json:"detail"`
+	Updated       time.Time            `json:"updated"`
+	ReviewedBy    string               `json:"reviewedBy,omitempty"`
+	ReviewedAt    time.Time            `json:"reviewedAt,omitzero"`
+	Active        bool                 `json:"active"`
 }
 
 type controlIncidentRequest struct {
@@ -4896,15 +4912,95 @@ type controlIncidentResponse struct {
 	Error     string            `json:"error,omitempty"`
 }
 
+// A grouped observation gets a fresh daily slice before the journal publishes it.
+func mergeControlIncident(previous, observation controlIncident) controlIncident {
+	observation.FirstSeen, observation.LastSeen = previous.FirstSeen, previous.LastSeen
+	observation.Count, observation.Days = previous.Count, previous.Days
+	if !observation.Active && observation.Detail == "" {
+		observation.Detail = previous.Detail
+	}
+	if observation.Active {
+		if observation.FirstSeen.IsZero() {
+			observation.FirstSeen = observation.Updated
+		}
+		observation.LastSeen = observation.Updated
+		observation.Count++
+		date := observation.Updated.In(time.Local).Format(time.DateOnly)
+		cutoff := observation.Updated.In(time.Local).AddDate(0, 0, -29).Format(time.DateOnly)
+		observation.Days = slices.Clone(observation.Days)
+		observation.Days = slices.DeleteFunc(observation.Days, func(day controlIncidentDay) bool { return day.Date < cutoff })
+		index := slices.IndexFunc(observation.Days, func(day controlIncidentDay) bool { return day.Date == date })
+		if index < 0 {
+			observation.Days = append(observation.Days, controlIncidentDay{Date: date, Count: 1})
+		} else {
+			observation.Days[index].Count++
+		}
+	}
+	if previous.Active || !observation.Active {
+		observation.ReviewedAt, observation.ReviewedBy = previous.ReviewedAt, previous.ReviewedBy
+	}
+	return observation
+}
+
+func smtpSourceIncident(domain, source, check string) controlIncident {
+	return controlIncident{ID: "smtp-source/" + domain + "/" + source + "/" + check, Event: "smtp-source", Domain: domain, Source: source, Code: check}
+}
+
+func migrateSMTPSourceIncidents(records []controlIncident) ([]controlIncident, bool) {
+	changed := false
+	groups := make(map[string]controlIncident)
+	retained := make([]controlIncident, 0, len(records))
+	for index := len(records) - 1; index >= 0; index-- {
+		observation := records[index]
+		if observation.Event == "smtp-spf" && observation.Active && observation.Count == 0 {
+			reviewedAt, reviewedBy := observation.ReviewedAt, observation.ReviewedBy
+			observation = mergeControlIncident(controlIncident{}, observation)
+			observation.ReviewedAt, observation.ReviewedBy = reviewedAt, reviewedBy
+			changed = true
+		}
+		if observation.Event == "smtp-source" && observation.Count == 0 && !strings.HasPrefix(observation.ID, "smtp-source/") {
+			fields := strings.Fields(observation.Detail)
+			if len(fields) >= 2 && strings.HasPrefix(fields[0], "sender_domain=") && strings.HasPrefix(fields[1], "source=") {
+				domain := normalizeDomainName(strings.TrimPrefix(fields[0], "sender_domain="))
+				source := net.ParseIP(strings.TrimPrefix(fields[1], "source="))
+				if domain != "" && source != nil {
+					check := "rdns"
+					if strings.Contains(strings.ToLower(observation.Detail), "spf") {
+						check = "spf"
+					}
+					group := smtpSourceIncident(domain, source.String(), check)
+					group.Detail, group.Updated, group.Active = observation.Detail, observation.Updated, true
+					group = mergeControlIncident(groups[group.ID], group)
+					group.ReviewedAt, group.ReviewedBy = observation.ReviewedAt, observation.ReviewedBy
+					groups[group.ID] = group
+					continue
+				}
+			}
+		}
+		retained = append(retained, observation)
+	}
+	for _, group := range groups {
+		retained = append(retained, group)
+	}
+	slices.SortStableFunc(retained, func(first, second controlIncident) int { return second.Updated.Compare(first.Updated) })
+	return retained, changed || len(groups) > 0
+}
+
 func (a *App) runControlIncidentJournal(stop <-chan struct{}, requests <-chan controlIncidentRequest) {
 	filename := filepath.Join(a.storageRootDir(), "control-database-incidents.json")
 	var records []controlIncident
 	if file, err := a.openFileInsideStorage(filename); err == nil {
-		err = json.NewDecoder(io.LimitReader(file, 256<<10)).Decode(&records)
+		err = json.NewDecoder(io.LimitReader(file, 1<<20)).Decode(&records)
 		_ = file.Close()
 		if err != nil {
 			log.Printf("CONTROL DB incident journal load failed: %v", err)
 			records = nil
+		}
+	}
+	if migrated, changed := migrateSMTPSourceIncidents(records); changed {
+		records = migrated
+		if err := a.saveControlIncidentJournal(filename, records); err != nil {
+			log.Printf("CONTROL incident journal migration failed: %v", err)
 		}
 	}
 	for {
@@ -4937,23 +5033,27 @@ func (a *App) runControlIncidentJournal(stop <-chan struct{}, requests <-chan co
 				next := slices.Clone(records)
 				if request.event.ID != "" {
 					index := slices.IndexFunc(next, func(event controlIncident) bool { return event.ID == request.event.ID })
+					event := request.event
+					var previous controlIncident
+					if index >= 0 {
+						previous = next[index]
+					}
 					if request.transition {
-						if index < 0 && !request.event.Active || index >= 0 && next[index].Active == request.event.Active && next[index].Detail == request.event.Detail {
+						if !event.Active && !previous.Active {
 							request.reply <- controlIncidentResponse{}
 							continue
 						}
-						log.Print(diagnosticlog.BoundedLine(fmt.Sprintf("CONTROL INCIDENT id=%s event=%s active=%t %s", request.event.ID, request.event.Event, request.event.Active, request.event.Detail)))
+						if previous.Active != event.Active || previous.Detail != event.Detail {
+							log.Print(diagnosticlog.BoundedLine(fmt.Sprintf("CONTROL INCIDENT id=%s event=%s active=%t %s", event.ID, event.Event, event.Active, event.Detail)))
+						}
+						event = mergeControlIncident(previous, event)
+					} else {
+						event.ReviewedAt, event.ReviewedBy = previous.ReviewedAt, previous.ReviewedBy
 					}
 					if index >= 0 {
-						event := request.event
-						if !request.transition || !event.Active || next[index].Active && next[index].Detail == event.Detail {
-							event.ReviewedAt, event.ReviewedBy = next[index].ReviewedAt, next[index].ReviewedBy
-						}
 						next = slices.Delete(next, index, index+1)
-						next = append([]controlIncident{event}, next...)
-					} else {
-						next = append([]controlIncident{request.event}, next...)
 					}
+					next = append([]controlIncident{event}, next...)
 				} else {
 					index := slices.IndexFunc(next, func(event controlIncident) bool { return event.ID == request.reviewID })
 					if index < 0 {
@@ -4973,6 +5073,9 @@ func (a *App) runControlIncidentJournal(stop <-chan struct{}, requests <-chan co
 				}
 			}
 			response.Incidents = slices.Clone(records)
+			for index := range response.Incidents {
+				response.Incidents[index].Days = slices.Clone(response.Incidents[index].Days)
+			}
 			request.reply <- response
 		}
 	}
@@ -5026,12 +5129,16 @@ func (a *App) publishControlIncident(incident controlIncident) {
 }
 
 func (a *App) recordMailHealth(id, event, detail string, active bool) {
+	a.recordMailIncident(controlIncident{ID: id, Event: event, Detail: detail, Active: active})
+}
+
+func (a *App) recordMailIncident(incident controlIncident) {
 	if a.controlIncidents == nil {
 		return
 	}
-	incident := controlIncident{ID: id, Event: event, Detail: detail, Updated: time.Now().UTC(), Active: active}
+	incident.Updated = time.Now().UTC()
 	if response := a.exchangeControlIncident(controlIncidentRequest{event: incident, transition: true}, nil); response.Error != "" {
-		log.Print(diagnosticlog.BoundedLine(fmt.Sprintf("MAIL incident=%s active=%t %s journal=%s", event, active, detail, response.Error)))
+		log.Print(diagnosticlog.BoundedLine(fmt.Sprintf("MAIL incident=%s active=%t %s journal=%s", incident.Event, incident.Active, incident.Detail, response.Error)))
 	}
 }
 
@@ -11622,6 +11729,7 @@ func runSitebrushServer(ctx context.Context, config serverRunConfig) error {
 			}
 		}
 	}()
+	application.mailRecipientDNS = net.DefaultResolver
 	application.centralNetChanIdentity = application.startCentralNetChanIdentity(ctx.Done())
 	startBackground := func() {
 		application.startAnnouncementSubsystems(config.UpdateChild, ctx.Done())
@@ -38170,7 +38278,7 @@ func (a *App) runDurableMailProcess(stop <-chan struct{}, tasks <-chan mailout.T
 				if err != nil || !claimed {
 					return err
 				}
-				return appendMailMonitorTask(context.Background(), database, dueRecord.Task, "attempt", dueRecord.Attempts+1, "", nil)
+				return nil
 			})
 			if claimErr != nil || !claimed {
 				if claimErr != nil {
@@ -38178,21 +38286,29 @@ func (a *App) runDurableMailProcess(stop <-chan struct{}, tasks <-chan mailout.T
 				}
 				continue
 			}
-			mailDiagnosticLog("MAIL attempt id=%s kind=%s route=%s attempt=%d recipient=%q recipient_domain=%s",
-				diagnosticlog.SafeLogValue(dueRecord.ID),
-				diagnosticlog.SafeLogValue(dueRecord.Kind),
-				diagnosticlog.SafeLogValue(dueRecord.Route),
-				dueRecord.Attempts+1,
-				diagnosticlog.SafeLogValue(dueRecord.Message.To),
-				diagnosticlog.SafeLogValue(emailAddressDomain(dueRecord.Message.To)))
+
 			activeDeliveries++
 			go func(record mailout.Record) {
 				transportReports := make(chan string, 16)
 				smtpReports := make(chan mailout.SMTPReport, 1)
 				record.Message.Reports = smtpReports
 				finished := make(chan error, 1)
-				go func() { finished <- a.deliverMailRecord(stop, record, transportReports) }()
 				completion := mailDeliveryCompletion{record: record}
+				checkErr := a.checkMailRecipient(stop, record.Message, false)
+				completion.recipientCheckFailed = checkErr != nil
+				go func() {
+					if checkErr != nil {
+						finished <- checkErr
+						return
+					}
+					if err := a.withMailOutboxTransaction(context.Background(), "mail-outbox-attempt", func(database *sql.Tx) error {
+						return appendMailMonitorTask(context.Background(), database, record.Task, "attempt", record.Attempts+1, "", nil)
+					}); err != nil {
+						finished <- err
+						return
+					}
+					finished <- a.deliverMailRecord(stop, record, transportReports)
+				}()
 				for {
 					select {
 					case <-stop:
@@ -38212,14 +38328,28 @@ func (a *App) runDurableMailProcess(stop <-chan struct{}, tasks <-chan mailout.T
 						select {
 						case report := <-smtpReports:
 							smtpReport = report
-							completion.diagnostic = (mailmonitor.Diagnostic{SMTPServer: report.Server, SMTPCode: report.Code, SMTPStage: report.Stage, SMTPReply: report.Reply, Failure: report.Failure}).String()
+							failure := report.Failure
+							var recipientError mailout.RecipientRouteError
+							if errors.As(completion.err, &recipientError) {
+								failure = recipientError.Reason
+							}
+							completion.diagnostic = (mailmonitor.Diagnostic{SMTPServer: report.Server, SMTPCode: report.Code, SMTPStage: report.Stage, SMTPReply: report.Reply, Failure: failure}).String()
 							if details := report.TransportDetails(); details != "" {
 								completion.transport = details
 							}
 						default:
 						}
-						if record.Route == mailout.RouteLocal || completion.err != nil {
-							a.recordGmailDelivery(record.Message, smtpReport, completion.err)
+						if record.Route == mailout.RouteLocal && smtpReport.Stage != "" {
+							domain := emailAddressDomain(record.Message.To)
+							var refusal mailout.RecipientRouteError
+							if errors.As(completion.err, &refusal) && refusal.Reason == mailout.RecipientConnectionRefused {
+								a.recordMailHealth("mail-recipient-port-"+domain, "mail-recipient", domain+" · "+refusal.Reason+" · "+smtpReport.Server, true)
+							} else if completion.err == nil {
+								a.recordMailHealth("mail-recipient-port-"+domain, "mail-recipient", domain, false)
+							}
+							if smtpReport.Code != "" || completion.err == nil {
+								a.recordGmailDelivery(record.Message, smtpReport, completion.err)
+							}
 						}
 						select {
 						case completions <- completion:
@@ -38321,7 +38451,10 @@ func (a *App) runDurableMailProcess(stop <-chan struct{}, tasks <-chan mailout.T
 		case completion := <-completions:
 			activeDeliveries--
 			now := time.Now().UTC()
-			attempts := completion.record.Attempts + 1
+			attempts := completion.record.Attempts
+			if !completion.recipientCheckFailed {
+				attempts++
+			}
 			result := mailout.Result{ID: completion.record.ID, Attempts: attempts}
 			terminal := false
 			writeErr := a.withMailOutboxTransaction(context.Background(), "mail-outbox-complete", func(database *sql.Tx) error {
@@ -38353,7 +38486,13 @@ func (a *App) runDurableMailProcess(stop <-chan struct{}, tasks <-chan mailout.T
 					return appendMailMonitorTask(context.Background(), database, completion.record.Task, "failed", attempts, "", completion.err, completion.transport, completion.diagnostic)
 				default:
 					result.Status = mailout.StatusPending
-					result.NextAttempt = now.Add(mailout.RetryDelayWithJitter(attempts))
+					result.NextAttempt = now.Add(mailout.RetryDelayWithJitter(max(1, attempts)))
+					if completion.recipientCheckFailed {
+						result.NextAttempt = now.Add(time.Minute)
+					}
+					if result.NextAttempt.After(completion.record.ExpiresAt) {
+						result.NextAttempt = completion.record.ExpiresAt
+					}
 					if err := mailout.MarkPending(context.Background(), database, completion.record.ID, attempts, result.NextAttempt, safeMailDeliveryError(completion.err)); err != nil {
 						return err
 					}
@@ -38438,9 +38577,42 @@ func (a *App) runDurableMailProcess(stop <-chan struct{}, tasks <-chan mailout.T
 	}
 }
 
+func (a *App) checkMailRecipient(stop <-chan struct{}, message mailout.Message, newMail bool) error {
+	if a.mailRecipientDNS == nil {
+		return nil
+	}
+	dnsContext, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	go func() {
+		select {
+		case <-stop:
+			cancel()
+		case <-dnsContext.Done():
+		}
+	}()
+	_, err := mailout.ResolveRecipient(dnsContext, a.mailRecipientDNS, message.To)
+	if dnsContext.Err() == nil || errors.Is(dnsContext.Err(), context.DeadlineExceeded) {
+		domain := emailAddressDomain(message.To)
+		if domain != "" {
+			a.recordMailHealth("mail-recipient-"+domain, "mail-recipient", domain+" · "+mailDeliveryFailure(err), err != nil)
+		}
+	}
+	if err != nil && newMail && mailout.IsPermanentFailure(err) {
+		a.recordMailMonitorEvent(dnsContext, mailmonitor.Event{
+			FlowID: message.MonitorFlowID, Kind: message.Kind, Stage: "failed",
+			Domain: mailMonitorDomainForMessage(message), Recipient: message.To,
+			Detail: (mailmonitor.Diagnostic{Sender: mailmonitor.JournalMailbox(message.From), Failure: mailDeliveryFailure(err)}).String(),
+		})
+	}
+	return err
+}
+
 func (a *App) submitDurableMailTask(stop <-chan struct{}, task mailout.Task) error {
 	if a.durableMailTasks == nil {
 		return errors.New("durable mail process is not running")
+	}
+	if err := a.checkMailRecipient(stop, task.Message, true); err != nil {
+		return err
 	}
 	accepted := make(chan error, 1)
 	task.Accepted = accepted
@@ -38929,27 +39101,92 @@ func (a *App) inspectSystemMailRoute() systemMailRouteSnapshot {
 }
 
 func (a *App) checkSystemMailSPF(ctx context.Context, domain string, inventory serverip.Snapshot, domainIPs []net.IP, records []string, lookupErr error) {
-	id := "smtp-spf-" + domain
 	addresses := inventory.Candidates()
-	primary := inventory.Primary(domainIPs)
-	if lookupErr != nil {
-		a.recordMailHealth(id, "smtp-spf", fmt.Sprintf("SPF lookup failed · domain=%s primary=%s reason=%s", domain, primary, mailmonitor.SafeError(lookupErr)), true)
+	if len(addresses) == 0 {
 		return
 	}
+	primary := inventory.Primary(domainIPs)
+	recommendation, needsMerge, invalid := recommendedMailSPF(records, addresses)
+	incident := controlIncident{ID: "smtp-spf-" + domain, Event: "smtp-spf", Domain: domain, Source: primary, SPF: recommendation, SPFNeedsMerge: needsMerge || lookupErr != nil}
 	var missing []string
 	for _, address := range addresses {
-		if !smtpSPFAllows(ctx, domain, records, address) {
+		if lookupErr == nil && !smtpSPFAllows(ctx, domain, records, address) {
 			missing = append(missing, address.String())
 		}
 	}
-	if len(missing) > 0 {
-		detail := fmt.Sprintf("SPF does not cover every server IP · domain=%s primary=%s covered=%d/%d missing=%s", domain, primary, len(addresses)-len(missing), len(addresses), strings.Join(missing, ","))
-		a.recordMailHealth(id, "smtp-spf", detail, true)
+	switch {
+	case lookupErr != nil:
+		incident.Detail = "SPF lookup failed · domain=" + domain
+	case len(missing) > 0 || invalid:
+		incident.Detail = fmt.Sprintf("SPF needs attention · domain=%s primary=%s covered=%d/%d missing=%s", domain, primary, len(addresses)-len(missing), len(addresses), strings.Join(missing, ","))
+	default:
+		incident.Detail = "SPF covers the public addresses of " + domain
+		a.recordMailIncident(incident)
 		return
 	}
-	if len(addresses) > 0 {
-		a.recordMailHealth(id, "smtp-spf", "SPF covers the public addresses of "+domain, false)
+	incident.Active = true
+	a.recordMailIncident(incident)
+}
+
+func recommendedMailSPF(records []string, addresses []net.IP) (record string, needsMerge, invalid bool) {
+	if len(addresses) == 0 {
+		return "", false, false
 	}
+	terms := []string{"v=spf1"}
+	for _, address := range addresses {
+		mechanism := "ip6:"
+		if address.To4() != nil {
+			mechanism = "ip4:"
+		}
+		terms = append(terms, mechanism+address.String())
+	}
+	fallback := strings.Join(append(slices.Clone(terms), "~all"), " ")
+	var published []string
+	for _, entry := range records {
+		fields := strings.Fields(entry)
+		if len(fields) == 0 || !strings.EqualFold(fields[0], "v=spf1") {
+			continue
+		}
+		if published != nil {
+			return fallback, true, true
+		}
+		published = fields
+	}
+	if published == nil {
+		return fallback, false, false
+	}
+	for _, term := range published[1:] {
+		mechanism := strings.TrimLeft(term, "+-~?")
+		name, target, _ := strings.Cut(mechanism, ":")
+		if name == "ip" {
+			address, err := netip.ParseAddr(target)
+			if prefix, prefixErr := netip.ParsePrefix(target); prefixErr == nil {
+				address, err = prefix.Addr(), nil
+			}
+			if err != nil {
+				return fallback, true, true
+			}
+			replacement := "ip6:"
+			if address.Is4() {
+				replacement = "ip4:"
+			}
+			term = strings.TrimSuffix(term, mechanism) + replacement + target
+			invalid = true
+		} else {
+			name, _, _ = strings.Cut(name, "/")
+			switch strings.ToLower(name) {
+			case "all", "a", "mx", "ip4", "ip6", "include", "exists", "ptr":
+			default:
+				if !strings.Contains(mechanism, "=") {
+					return fallback, true, true
+				}
+			}
+		}
+		if !slices.Contains(terms, strings.TrimPrefix(term, "+")) {
+			terms = append(terms, term)
+		}
+	}
+	return strings.Join(terms, " "), false, invalid
 }
 
 // Use the address and MX mechanisms advertised by the system mail domain.
@@ -39115,10 +39352,6 @@ func smtpDNSHostMatches(ctx context.Context, resolver smtpSPFResolver, host stri
 
 func localSystemMailFromAddress(systemDomain string) string {
 	systemDomain = normalizeDomainName(systemDomain)
-	configuredFrom := strings.TrimSpace(os.Getenv("SITEBRUSH_SMTP_FROM"))
-	if configuredFrom != "" && emailAddressDomain(configuredFrom) == systemDomain {
-		return configuredFrom
-	}
 	return "SiteBrush <sitebrush@" + systemDomain + ">"
 }
 
@@ -43188,6 +43421,10 @@ func safeMailDeliveryError(err error) error {
 }
 
 func mailDeliveryFailure(err error) string {
+	var recipientError mailout.RecipientRouteError
+	if errors.As(err, &recipientError) {
+		return recipientError.Reason
+	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return "Delivery timed out"
 	}
@@ -43542,6 +43779,13 @@ func (a *App) defaultEmailSender() mailout.Sender {
 			}
 		}
 		sender = func(ctx context.Context, message mailout.Message) error {
+			if a.mailRecipientDNS != nil {
+				domain := a.systemMailOwnerDomain(ctx)
+				if domain == "" {
+					return errors.New("main SMTP sender domain is unavailable")
+				}
+				message.From = localSystemMailFromAddress(domain)
+			}
 			direct := mailout.DirectSender{Hostname: hostName}
 			if a.webPublicIPs != nil {
 				address, err := a.webPrimaryIP(ctx.Done(), emailAddressDomain(message.From))
@@ -43552,9 +43796,24 @@ func (a *App) defaultEmailSender() mailout.Sender {
 				if direct.SourceIP == nil {
 					return errors.New("main external SMTP source is unavailable")
 				}
-				if err := verifyDirectSMTPSource(ctx, emailAddressDomain(message.From), direct.SourceIP); err != nil {
-					a.recordControlIncident(randomAccessToken(), "smtp-source", fmt.Sprintf("sender_domain=%s source=%s reason=%s", emailAddressDomain(message.From), direct.SourceIP, mailmonitor.SafeError(err)))
-					return err
+				domain := emailAddressDomain(message.From)
+				spf := smtpSourceIncident(domain, direct.SourceIP.String(), "spf")
+				reverse := smtpSourceIncident(domain, direct.SourceIP.String(), "rdns")
+				sourceErr := verifyDirectSMTPSource(ctx, domain, direct.SourceIP)
+				switch {
+				case sourceErr == nil:
+					a.recordMailIncident(spf)
+					a.recordMailIncident(reverse)
+				case errors.Is(sourceErr, errSMTPSourceReverseDNS):
+					a.recordMailIncident(spf)
+					reverse.Detail, reverse.Active = mailmonitor.SafeError(sourceErr), true
+					a.recordMailIncident(reverse)
+				default:
+					spf.Detail, spf.Active = mailmonitor.SafeError(sourceErr), true
+					a.recordMailIncident(spf)
+				}
+				if sourceErr != nil {
+					return sourceErr
 				}
 			}
 			return direct.Send(ctx, message)
@@ -43593,24 +43852,31 @@ func verifyDirectSMTPSource(ctx context.Context, domain string, source net.IP) e
 	if err != nil {
 		return fmt.Errorf("%w: %v", errSMTPSourceReverseDNS, err)
 	}
+	var checked []string
 	for _, name := range names {
 		addresses, err := net.DefaultResolver.LookupIPAddr(ctx, name)
 		if err != nil {
+			checked = append(checked, name+" → DNS lookup failed")
 			continue
 		}
+		var resolved []string
 		for _, address := range addresses {
 			if address.IP.Equal(source) {
 				return nil
 			}
+			resolved = append(resolved, address.IP.String())
 		}
+		checked = append(checked, name+" → "+strings.Join(resolved, ","))
 	}
-	return fmt.Errorf("%w: %s", errSMTPSourceReverseDNS, source)
+	return fmt.Errorf("%w: %s PTR/A/AAAA %s", errSMTPSourceReverseDNS, source, strings.Join(checked, "; "))
 }
 
 func (a *App) emailFromAddress(domain string) string {
-	configuredFrom := strings.TrimSpace(os.Getenv("SITEBRUSH_SMTP_FROM"))
-	if configuredFrom != "" {
-		return configuredFrom
+	if a.mailRecipientDNS == nil {
+		configuredFrom := strings.TrimSpace(os.Getenv("SITEBRUSH_SMTP_FROM"))
+		if configuredFrom != "" {
+			return configuredFrom
+		}
 	}
 	normalizedDomain := normalizeDomainName(domain)
 	if normalizedDomain == "" {
@@ -62918,6 +63184,12 @@ func (a *App) drainMailAccountEvents(ctx context.Context) {
 }
 
 type mailJournalCommand struct {
+	ServerID             string
+	MessageID            string
+	Stage                string
+	Days                 int
+	Page                 int
+	RequestID            int
 	Source               string
 	Action               string
 	OperationID          string
@@ -63002,7 +63274,22 @@ func (a *App) applyMailJournalCommand(r *http.Request, command mailJournalComman
 			if !found || operation.MessageID == "" {
 				return errors.New("mail operation unavailable")
 			}
-			status, err = cancelStoredMail(r.Context(), database, operation.OriginInstallationID, operation.MessageID)
+			if command.Scope != "" && ((command.Scope == "local" && !operation.HandledLocally) ||
+				(command.Scope != "local" && command.Scope != operation.OriginInstallationID)) {
+				return errors.New("mail operation unavailable")
+			}
+			messageID := operation.MessageID
+			if command.MessageID != "" {
+				found, err := store.HasMessage(r.Context(), operation, command.MessageID)
+				if err != nil {
+					return err
+				}
+				if !found {
+					return errors.New("mail message unavailable")
+				}
+				messageID = command.MessageID
+			}
+			status, err = cancelStoredMail(r.Context(), database, operation.OriginInstallationID, messageID)
 			return err
 		case "block", "unblock":
 			if command.Source == "account_mail" {
@@ -63194,6 +63481,39 @@ func (a *App) mailJournalSnapshot(r *http.Request) (map[string]any, error) {
 	return result, err
 }
 
+type mailCounterResponse struct {
+	RequestID    int
+	Count        int
+	Page         int
+	Operations   []mailmonitor.Operation
+	CounterError string `json:",omitempty"`
+}
+
+func (a *App) inspectMailCounter(r *http.Request, command mailJournalCommand, installation string) mailCounterResponse {
+	response := mailCounterResponse{RequestID: command.RequestID, Page: command.Page}
+	if command.CSRF == "" || command.CSRF != accountCSRF(r) || installation == "" ||
+		(command.Days != 1 && command.Days != 90) || command.Page < 1 || command.Page > 10000 ||
+		(command.Stage != "queued" && command.Stage != "accepted" && command.Stage != "failed") {
+		response.CounterError = "mail_journal_invalid_counter"
+		return response
+	}
+	since := time.Now().UTC().Add(-time.Duration(command.Days) * 24 * time.Hour)
+	err := a.withServerControlDatabaseRead(r.Context(), "mail-journal-counter", func(database *sql.DB) error {
+		store := mailmonitor.Store{DB: database}
+		var err error
+		response.Operations, response.Count, err = store.CounterPage(r.Context(), installation, command.Stage, since, command.Page)
+		if err == nil && response.Count == 0 && command.Page > 1 {
+			response.Page = 1
+			response.Operations, response.Count, err = store.CounterPage(r.Context(), installation, command.Stage, since, response.Page)
+		}
+		return err
+	})
+	if err != nil {
+		response.CounterError = "mail_journal_counter_unavailable"
+	}
+	return response
+}
+
 func (a *App) mailJournalWebSocket(w http.ResponseWriter, r *http.Request) {
 	if !a.isServerManagerRequest(r) {
 		http.Error(w, "forbidden", http.StatusForbidden)
@@ -63235,6 +63555,7 @@ func (a *App) mailJournalWebSocket(w http.ResponseWriter, r *http.Request) {
 		}()
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
+		visibleServers := make(map[string]string)
 		previous := ""
 		send := func(payload any) bool {
 			if err := connection.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
@@ -63248,7 +63569,20 @@ func (a *App) mailJournalWebSocket(w http.ResponseWriter, r *http.Request) {
 			}
 			snapshot, err := a.mailJournalSnapshot(r)
 			if err != nil {
+				clear(visibleServers)
 				return send(map[string]any{"Error": "mail journal temporarily unavailable"})
+			}
+			clear(visibleServers)
+			servers, _ := snapshot["Servers"].([]simplifiedExpenseServerView)
+			for _, row := range servers {
+				if !row.MailAvailable {
+					continue
+				}
+				installation := row.Server.ID
+				if row.Server.Local {
+					installation = "local"
+				}
+				visibleServers[row.Server.ID] = installation
 			}
 			encoded, err := json.Marshal(snapshot)
 			if err != nil {
@@ -63277,7 +63611,22 @@ func (a *App) mailJournalWebSocket(w http.ResponseWriter, r *http.Request) {
 				if !a.isServerManagerRequest(r) {
 					return
 				}
-				if !mailJournalSecurityView(r) {
+				if command.Action == "inspect" {
+					if !send(a.inspectMailCounter(r, command, visibleServers[command.ServerID])) {
+						return
+					}
+					continue
+				}
+				if command.Action == "cancel" && !mailJournalSecurityView(r) {
+					if visibleServers[command.ServerID] == "" || command.MessageID == "" {
+						if !send(map[string]any{"Error": "mail operation unavailable"}) {
+							return
+						}
+						continue
+					}
+					command.Scope = visibleServers[command.ServerID]
+				}
+				if command.Action != "cancel" && !mailJournalSecurityView(r) {
 					if !send(map[string]any{"Error": "mail actions are available in security analytics"}) {
 						return
 					}

@@ -213,13 +213,16 @@
           </section>
           <section class="expense-simple-summary server-overview-mail">
             <h3>{{if eq $.LanguageCode "ru"}}Почта и регистрации{{else}}Mail and registration{{end}}</h3>
+          {{if and $server.Local $.ShowControlDiagnostics}}
+          <div class="server-control-diagnostics" data-mail-incidents hidden><ul></ul></div>
+          {{end}}
           <section class="expense-mail-monitor" id="mail-monitor-{{$serverIndex}}">
             <strong>{{index $.T "mail_monitor_title"}}</strong>
             {{if $expenseServer.MailAvailable}}
             <div class="expense-mail-monitor-counts">
-              <span>{{index $.T "mail_monitor_queued_count"}}: <span data-mail-count="Queued" data-mail-server="{{$server.ID}}">{{$expenseServer.MailLastDay.Queued}} / {{$expenseServer.MailLast90Days.Queued}}</span></span>
-              <span>{{index $.T "mail_monitor_accepted_count"}}: <span data-mail-count="Accepted" data-mail-server="{{$server.ID}}">{{$expenseServer.MailLastDay.Accepted}} / {{$expenseServer.MailLast90Days.Accepted}}</span></span>
-              <span class="{{if gt $expenseServer.MailLastDay.Failed 0}}server-mail-error{{else if gt $expenseServer.MailLast90Days.Failed 0}}server-mail-warning{{end}}">{{index $.T "mail_monitor_failed_count"}}: <span data-mail-count="Failed" data-mail-server="{{$server.ID}}">{{$expenseServer.MailLastDay.Failed}} / {{$expenseServer.MailLast90Days.Failed}}</span></span>
+              <span>{{index $.T "mail_monitor_queued_count"}}: <button type="button" class="mail-counter-link" data-mail-count="Queued" data-mail-server="{{$server.ID}}" data-mail-stage="queued" data-mail-days="1" aria-label="{{index $.T "mail_monitor_queued_count"}} · {{if eq $.LanguageCode "ru"}}24 часа{{else}}24 hours{{end}}">{{$expenseServer.MailLastDay.Queued}}</button> / <button type="button" class="mail-counter-link" data-mail-count="Queued" data-mail-server="{{$server.ID}}" data-mail-stage="queued" data-mail-days="90" aria-label="{{index $.T "mail_monitor_queued_count"}} · {{if eq $.LanguageCode "ru"}}90 дней{{else}}90 days{{end}}">{{$expenseServer.MailLast90Days.Queued}}</button></span>
+              <span>{{index $.T "mail_monitor_accepted_count"}}: <button type="button" class="mail-counter-link" data-mail-count="Accepted" data-mail-server="{{$server.ID}}" data-mail-stage="accepted" data-mail-days="1" aria-label="{{index $.T "mail_monitor_accepted_count"}} · {{if eq $.LanguageCode "ru"}}24 часа{{else}}24 hours{{end}}">{{$expenseServer.MailLastDay.Accepted}}</button> / <button type="button" class="mail-counter-link" data-mail-count="Accepted" data-mail-server="{{$server.ID}}" data-mail-stage="accepted" data-mail-days="90" aria-label="{{index $.T "mail_monitor_accepted_count"}} · {{if eq $.LanguageCode "ru"}}90 дней{{else}}90 days{{end}}">{{$expenseServer.MailLast90Days.Accepted}}</button></span>
+              <span class="{{if gt $expenseServer.MailLastDay.Failed 0}}server-mail-error{{else if gt $expenseServer.MailLast90Days.Failed 0}}server-mail-warning{{end}}">{{index $.T "mail_monitor_failed_count"}}: <button type="button" class="mail-counter-link" data-mail-count="Failed" data-mail-server="{{$server.ID}}" data-mail-stage="failed" data-mail-days="1" aria-label="{{index $.T "mail_monitor_failed_count"}} · {{if eq $.LanguageCode "ru"}}24 часа{{else}}24 hours{{end}}">{{$expenseServer.MailLastDay.Failed}}</button> / <button type="button" class="mail-counter-link" data-mail-count="Failed" data-mail-server="{{$server.ID}}" data-mail-stage="failed" data-mail-days="90" aria-label="{{index $.T "mail_monitor_failed_count"}} · {{if eq $.LanguageCode "ru"}}90 дней{{else}}90 days{{end}}">{{$expenseServer.MailLast90Days.Failed}}</button></span>
             </div>
             <details class="server-mail-details">
               <summary>{{if eq $.LanguageCode "ru"}}Дополнительные показатели · 24 часа / 90 дней{{else}}Additional metrics · 24 hours / 90 days{{end}}</summary>
@@ -742,6 +745,22 @@
   <option value="UTC"><option value="Europe/Moscow"><option value="Europe/Berlin"><option value="Europe/London">
   <option value="Asia/Almaty"><option value="Asia/Dubai"><option value="Asia/Tokyo"><option value="America/New_York"><option value="America/Los_Angeles">
 </datalist>
+<dialog data-mail-counter-dialog aria-labelledby="mail-counter-title">
+  <header>
+    <h2 id="mail-counter-title"></h2>
+    <form method="dialog"><button class="btn-close" aria-label="{{if eq .LanguageCode "ru"}}Закрыть{{else}}Close{{end}}"></button></form>
+  </header>
+  <p class="text-muted">{{index .T "mail_monitor_boundary"}}</p>
+  <p data-mail-counter-status role="status"></p>
+  <p data-mail-feedback role="status"></p>
+  <div data-mail-counter-results></div>
+  <nav data-mail-counter-pages aria-label="{{index .T "mail_monitor_page"}}"></nav>
+</dialog>
+<dialog data-mail-copy-dialog aria-labelledby="mail-copy-title">
+  <h2 id="mail-copy-title" class="h5">{{index .T "mail_journal_copy"}}</h2>
+  <textarea readonly rows="12" aria-label="{{index .T "mail_journal_copy"}}"></textarea>
+  <form method="dialog"><button class="btn btn-outline-secondary">{{if eq .LanguageCode "ru"}}Закрыть{{else}}Close{{end}}</button></form>
+</dialog>
 <script type="application/json" id="mail-journal-labels">{{.MailJournalLabelsJSON}}</script>
 <div data-mail-settings data-mode="statistics" data-csrf="{{.AccountCSRF}}" data-language="{{.LanguageCode}}" hidden></div>
 <p class="small" data-mail-feedback role="status"></p>

@@ -67,6 +67,12 @@ assert.ok(!descendants(journal).some(element => element.tagName === 'button' && 
 assert.match(text(journal), /2026/); assert.ok(!text(journal).includes('2026-10-21T'), 'timestamps are formatted for humans');
 assert.match(text(journal), /SMTP 250/);
 assert.ok(!text(journal).includes('mail_monitor_stage_undefined'), 'JSON event stages use their wire names');
+connection.handlers.message({data: JSON.stringify(snapshot('accepted', [
+ {stage: 'accepted', accepted_by: 'recipient_smtp', created_at: '2026-10-21T12:00:20Z', route: 'local', transport: 'transport=smtp mx=mx.example.com'},
+ {stage: 'accepted', accepted_by: 'central_relay', created_at: '2026-10-21T12:00:30Z', route: 'relay'}
+]))});
+assert.equal(descendants(journal).find(element => element.className === 'mail-journal-status').textContent, labels.mail_monitor_stage_accepted);
+assert.equal(descendants(journal).find(element => element.tagName === 'article').dataset.tone, 'success');
 connection.handlers.message({data: JSON.stringify(snapshot('attempt', [null, {stage: 'attempt', route: 'local'}, {stage: 'accepted', accepted_by: 'central_relay', created_at: '2026-10-21T12:00:10Z'}, {stage: 'queued', created_at: null}]))});
 assert.ok(!feedback.textContent.includes('TypeError'), 'missing timestamps do not break the journal');
 assert.match(text(journal), new RegExp(labels.mail_journal_unknown));

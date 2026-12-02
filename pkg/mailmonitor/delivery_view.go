@@ -2,6 +2,8 @@ package mailmonitor
 
 import (
 	"net"
+
+	"github.com/matveynator/sitebrush/v2/pkg/mailout"
 	"strconv"
 	"strings"
 )
@@ -59,11 +61,15 @@ func journalDeliveryReason(step Event, diagnostic Diagnostic) (string, string) {
 		"5.1.1 · User unknown", "4.2.2 · Mailbox full", "5.2.2 · Mailbox full",
 		"5.7.1 · Delivery not authorized", "5.7.1 · Reverse DNS or IPv6 authentication",
 		"5.7.1 · Source IP disallowed for direct sending", "5.7.1 · Sender reputation",
-		"5.7.25 · Reverse DNS does not match", "5.7.26 · Sender unauthenticated":
+		"4.7.23 · Reverse DNS does not match", "5.7.25 · Reverse DNS does not match",
+		"4.7.24 · SPF record needs review", "4.7.27 · SPF validation failed", "5.7.27 · SPF validation failed",
+		"4.7.26 · Sender unauthenticated", "5.7.26 · Sender unauthenticated":
 		return diagnostic.SMTPReply, ""
 	}
 	switch diagnostic.Failure {
-	case "Delivery timed out", "Delivery canceled", "Mail server DNS lookup failed",
+	case mailout.RecipientDomainInvalid, mailout.RecipientNoMail, mailout.RecipientNoRoute,
+		mailout.RecipientDNSUnavailable, mailout.RecipientConnectionRefused,
+		"Delivery timed out", "Delivery canceled", "Mail server DNS lookup failed",
 		"Connection timed out", "Mail server connection failed", "SMTP connection failed",
 		"SMTP greeting failed", "SMTP TLS negotiation failed", "SMTP sender rejected",
 		"SMTP recipient rejected", "SMTP DATA failed", "registration-mail-abuse",

@@ -1,3 +1,28 @@
+function mailDeliveryHelp(diagnosis, russian) {
+  const reason = String(diagnosis || '').toLowerCase();
+  if (!reason) return '';
+  const instructions = [
+    [/reverse dns|ptr record|4\.7\.23|5\.7\.25/, 'Проверьте PTR исходящего IP у провайдера и совпадение с A/AAAA имени из PTR.', 'Check the outbound IP’s PTR at the provider and its matching A/AAAA record.'],
+    [/not authorized by spf|spf validation|spf record|[45]\.7\.27/, 'Проверьте SPF домена отправителя и добавьте фактический исходящий IP.', 'Review the sender domain’s SPF and authorize the actual outbound IP.'],
+    [/sender unauthenticated|[45]\.7\.26/, 'Проверьте SPF, подпись DKIM и соответствие домена From политике DMARC.', 'Check SPF, DKIM signing and alignment with the From domain’s DMARC policy.'],
+    [/disallowed for direct sending/, 'Проверьте, разрешена ли прямая отправка с этого IP. Используйте разрешённый IP или настроенный релей.', 'Check whether direct sending is allowed for this IP. Use an authorized IP or a configured relay.'],
+    [/reputation|rate limit|sending limit/, 'Проверьте репутацию домена и IP в Google Postmaster Tools и снизьте темп отправки.', 'Check domain and IP reputation in Google Postmaster Tools and reduce the sending rate.'],
+    [/user unknown|5\.1\.1/, 'Проверьте написание адреса и существует ли ящик у получателя.', 'Verify the address and whether the recipient mailbox exists.'],
+    [/mailbox full|[45]\.2\.2/, 'Попросите получателя освободить место в почтовом ящике.', 'Ask the recipient to free space in their mailbox.'],
+    [/does not accept mail|no mail route|domain is invalid/, 'Исправьте адрес получателя. Если домен ваш, проверьте его MX и A/AAAA.', 'Correct the recipient address. If you manage the domain, check its MX and A/AAAA records.'],
+    [/dns lookup/, 'Проверьте DNS с отправляющего сервера. При временном сбое повторите после восстановления DNS.', 'Check DNS from the sending server and retry after DNS recovers.'],
+    [/refused the connection/, 'Проверьте, слушает ли почтовый сервер получателя указанный SMTP-порт.', 'Check whether the recipient mail server listens on the listed SMTP port.'],
+    [/tls|starttls/, 'Проверьте STARTTLS, сертификат и имя сервера в маршруте доставки.', 'Check STARTTLS, the certificate and the route hostname.'],
+    [/connection|timed out/, 'Проверьте маршрут и доступность исходящего SMTP-порта с отправляющего сервера.', 'Check routing and outbound SMTP reachability from the sending server.'],
+    [/relay denied|relay refused|authentication failed/, 'Проверьте настройки и право отправки через выбранный релей.', 'Check relay settings and its sending authorization.'],
+    [/5\.7\.1|smtp sender rejected|message rejected/, 'Точная причина отказа не указана. Сверьте исходящий IP, PTR, SPF, DKIM и DMARC с настройками отправки.', 'The exact rejection reason is unknown. Verify the outbound IP, PTR, SPF, DKIM and DMARC.']
+  ];
+  for (const [pattern, russianText, englishText] of instructions) {
+    if (pattern.test(reason)) return russian ? russianText : englishText;
+  }
+  return russian ? 'Проверьте указанную стадию SMTP, маршрут и состояние почтового сервера.' : 'Check the reported SMTP stage, route and mail server status.';
+}
+
 (function startMailJournal() {
   'use strict';
   const settingsElement = document.querySelector('[data-mail-settings]');
@@ -8,6 +33,9 @@
   catch (parseError) { document.querySelector('[data-mail-feedback]').textContent = String(parseError); return; }
   const dateFormatter = new Intl.DateTimeFormat(settingsElement.dataset.language || navigator.language, { dateStyle: 'long', timeStyle: 'long' });
   const securityView = settingsElement.dataset.mode === 'security';
+  const counterDialog = document.querySelector('[data-mail-counter-dialog]');
+  journalModel.counter = null;
+  journalModel.counterSequence = 0;
 
   function label(labelName, fallback) { return journalModel.labels[labelName] || fallback || labelName; }
   function normalizeSnapshot(snapshot) {
@@ -68,12 +96,12 @@
   }
   function addressDescription(address) {
     if (!address) return label('mail_journal_unknown');
-    const geography = (journalModel.snapshot.IPDetails || {})[address];
+    const geography = ((journalModel.snapshot && journalModel.snapshot.IPDetails) || {})[address];
     return address + ' · ' + (geography && geography.Location ? geography.Location : label('mail_journal_geography_unknown'));
   }
   function blockButton(originID, address, operationID) {
     const blockedEntry = blockFor(originID, address);
-    const geography = (journalModel.snapshot.IPDetails || {})[address];
+    const geography = ((journalModel.snapshot && journalModel.snapshot.IPDetails) || {})[address];
     if (!securityView || (!blockedEntry && (!geography || !geography.CanBlock))) return null;
     const buttonElement = actionButton(label(blockedEntry ? 'mail_journal_unblock' : 'mail_journal_block'), { Action: blockedEntry ? 'unblock' : 'block', OperationID: operationID || '', OriginInstallationID: originID, IP: address, Source: blockedEntry ? blockedEntry.Source || '' : '' });
     if (blockedEntry && !journalModel.snapshot.Central && blockedEntry.Scope !== 'installation') { buttonElement.disabled = true; buttonElement.textContent = label('mail_journal_central_managed'); }
@@ -192,9 +220,12 @@
     controls.append(buttonElement, feedback);
     return controls;
   }
-  function renderOperation(operation) {
+  function renderOperation(operation, inspection) {
     const steps = [...operation.Steps].sort(function compareSteps(firstStep, secondStep) { return (firstStep.CreatedAt || '\uffff').localeCompare(secondStep.CreatedAt || '\uffff'); });
-    const statusStep = steps.findLast(function sameStatus(step) { return step.Stage === operation.Stage; });
+    const statusStep = steps.findLast(function sameStatus(step) {
+      const relayAcceptance = step.Stage === 'accepted' && step.AcceptedBy === 'central_relay';
+      return relayAcceptance ? operation.Stage === 'relay_accepted' : step.Stage === operation.Stage;
+    });
     const status = statusStep ? stepLabel(statusStep) : label('mail_monitor_stage_' + operation.Stage);
     const tone = stageTone(operation.Stage, statusStep && statusStep.AcceptedBy);
     const operationElement = element('article', undefined, 'expense-mail-monitor-event mail-journal-card');
@@ -202,8 +233,10 @@
     const heading = element('div', undefined, 'mail-journal-card-heading');
     heading.append(element('strong', status, 'mail-journal-status'), element('small', readableTime(operation.UpdatedAt), 'mail-journal-time'));
     operationElement.append(heading);
-    const mostRecentTransport = steps.findLast(function hasConnection(step) { return Boolean(step.Transport || deliveryDiagnostic(step.Detail).smtp_server); });
-    const deliveryStep = mostRecentTransport || steps.findLast(function hasRoute(step) { return Boolean(step.Route); });
+    function hasConnection(step) { return Boolean(step.Transport || deliveryDiagnostic(step.Detail).smtp_server); }
+    const deliveryStep = statusStep && hasConnection(statusStep)
+      ? statusStep
+      : steps.findLast(hasConnection) || steps.findLast(function hasRoute(step) { return Boolean(step.Route); });
     const facts = operationFacts(operation, deliveryStep);
     const factsElement = element('dl', undefined, 'mail-journal-facts');
     facts.forEach(function renderFact(fact) {
@@ -218,12 +251,15 @@
       const errorElement = element('div', undefined, 'mail-journal-error');
       const reasonLabel = tone === 'error' ? label('mail_journal_reason', 'Failure reason') : label('mail_journal_previous_failure', 'Previous failed attempt');
       errorElement.append(element('p', reason ? reasonLabel + ': ' + reason : reasonLabel));
+      const guidance = mailDeliveryHelp(reason, settingsElement.dataset.language === 'ru');
+      if (guidance) errorElement.append(element('p', guidance));
       errorElement.append(copyButton(operation, status, facts, steps, reason));
       operationElement.append(errorElement);
     }
     const detailsElement = element('details', undefined, 'mail-journal-details');
-    detailsElement.open = journalModel.expanded.has(operation.ID);
-    detailsElement.addEventListener('toggle', function rememberExpandedOperation() { if (detailsElement.open) journalModel.expanded.add(operation.ID); else journalModel.expanded.delete(operation.ID); });
+    const expandedID = inspection ? operation.ID + '/' + operation.MessageID : operation.ID;
+    detailsElement.open = journalModel.expanded.has(expandedID);
+    detailsElement.addEventListener('toggle', function rememberExpandedOperation() { if (detailsElement.open) journalModel.expanded.add(expandedID); else journalModel.expanded.delete(expandedID); });
     detailsElement.append(element('summary', label('mail_journal_steps')));
     const timeline = element('ol', undefined, 'mail-journal-timeline');
     steps.forEach(function renderStep(step) {
@@ -241,7 +277,7 @@
     const smtpStartedAt = smtpAttempts.length ? smtpAttempts[smtpAttempts.length - 1].CreatedAt : '';
     const retryAt = retrySteps.length ? retrySteps[retrySteps.length - 1].CreatedAt : '';
     const smtpAttemptActive = smtpAttempts.length > 0 && (!smtpStartedAt || !retryAt || retryAt <= smtpStartedAt);
-    if (!smtpAttemptActive && !['accepted', 'failed', 'cancelled', 'recovery_complete', 'registration_complete', 'cancel_requested', 'cancel_too_late'].includes(operation.Stage) && operation.MessageID) operationElement.append(actionButton(label('mail_journal_cancel'), { Action: 'cancel', OperationID: operation.ID }));
+    if (!smtpAttemptActive && !['accepted', 'failed', 'cancelled', 'recovery_complete', 'registration_complete', 'cancel_requested', 'cancel_too_late'].includes(operation.Stage) && operation.MessageID) operationElement.append(actionButton(label('mail_journal_cancel'), { Action: 'cancel', OperationID: operation.ID, MessageID: inspection ? operation.MessageID : '', ServerID: inspection ? inspection.server : '' }));
     if (operation.InitiatorIP) {
       const blockAction = blockButton(operation.OriginInstallationID, operation.InitiatorIP, operation.ID);
       if (blockAction) operationElement.append(blockAction);
@@ -304,6 +340,75 @@
       containerElement.append(linkElement);
     });
   }
+  function requestCounterPage(page) {
+    const inspection = journalModel.counter;
+    if (!inspection) return;
+    if (!journalModel.connection || journalModel.connection.readyState !== WebSocket.OPEN) {
+      counterDialog.querySelector('[data-mail-counter-status]').textContent = label('mail_journal_disconnected');
+      return;
+    }
+    inspection.request = ++journalModel.counterSequence;
+    inspection.page = page;
+    counterDialog.querySelector('[data-mail-counter-status]').textContent = label('mail_journal_working');
+    journalModel.connection.send(JSON.stringify({
+      Action: 'inspect', ServerID: inspection.server, Stage: inspection.stage, Days: inspection.days,
+      Page: page, RequestID: inspection.request, CSRF: settingsElement.dataset.csrf
+    }));
+  }
+  function openCounter(trigger) {
+    const scope = trigger.closest('[data-server-name]');
+    const inspection = {
+      trigger, server: trigger.dataset.mailServer, stage: trigger.dataset.mailStage,
+      days: Number(trigger.dataset.mailDays), page: 1
+    };
+    journalModel.counter = inspection;
+    counterDialog.querySelector('h2').textContent = [scope ? scope.dataset.serverName : inspection.server, trigger.getAttribute('aria-label')].join(' · ');
+    counterDialog.querySelector('[data-mail-counter-results]').replaceChildren();
+    counterDialog.querySelector('[data-mail-counter-pages]').replaceChildren();
+    journalModel.feedback = '';
+    showFeedback();
+    counterDialog.showModal();
+    requestCounterPage(1);
+  }
+  function renderCounter(response) {
+    const inspection = journalModel.counter;
+    if (!inspection || response.RequestID !== inspection.request) return;
+    const status = counterDialog.querySelector('[data-mail-counter-status]');
+    const results = counterDialog.querySelector('[data-mail-counter-results]');
+    const navigation = counterDialog.querySelector('[data-mail-counter-pages]');
+    if (response.CounterError) {
+      status.textContent = label(response.CounterError, settingsElement.dataset.language === 'ru' ? 'Не удалось загрузить список писем' : 'Could not load the message list');
+      results.replaceChildren();
+      navigation.replaceChildren();
+      return;
+    }
+    const normalized = normalizeSnapshot({ Servers: [{ MailOperations: response.Operations || [] }] });
+    const operations = normalized.Servers[0].MailOperations;
+    inspection.page = response.Page;
+    status.textContent = operations.length ? label('mail_monitor_total') + ' ' + response.Count : label('mail_monitor_empty');
+    results.replaceChildren(...operations.map(function renderCountedMessage(operation) { return renderOperation(operation, inspection); }));
+    const pages = Math.ceil(response.Count / 50);
+    navigation.replaceChildren();
+    if (pages <= 1) return;
+    for (const [page, key] of [[response.Page - 1, 'mail_monitor_previous'], [response.Page + 1, 'mail_monitor_next']]) {
+      const button = element('button', label(key), 'btn btn-outline-secondary btn-sm');
+      button.type = 'button';
+      button.disabled = page < 1 || page > pages;
+      button.addEventListener('click', function loadPage() { requestCounterPage(page); });
+      navigation.append(button);
+    }
+    navigation.append(element('span', label('mail_monitor_page') + ' ' + response.Page + ' / ' + pages));
+  }
+  if (counterDialog) {
+    document.querySelectorAll('[data-mail-stage][data-mail-days]').forEach(function bindCounter(trigger) {
+      trigger.addEventListener('click', function selectCounter() { openCounter(trigger); });
+    });
+    counterDialog.addEventListener('close', function closeCounter() {
+      const inspection = journalModel.counter;
+      journalModel.counter = null;
+      if (inspection) inspection.trigger.focus();
+    });
+  }
   function render() {
     if (!journalModel.snapshot) { showFeedback(); return; }
     (journalModel.snapshot.Servers || []).forEach(function renderServer(server) {
@@ -314,7 +419,7 @@
         const key = counterElement.dataset.mailCount;
         const day = Number(server.MailLastDay[key]) || 0;
         const history = Number(server.MailLast90Days[key]) || 0;
-        counterElement.textContent = day + ' / ' + history;
+        counterElement.textContent = counterElement.dataset.mailDays ? String(counterElement.dataset.mailDays === '1' ? day : history) : day + ' / ' + history;
         if (key === 'Failed') {
           const badge = counterElement.closest('span');
           if (badge) {
@@ -351,12 +456,19 @@
     }
     socketURL.hash = '';
     journalModel.connection = new WebSocket(socketURL);
-    journalModel.connection.addEventListener('open', function connected() { journalModel.feedback = ''; showFeedback(); });
+    journalModel.connection.addEventListener('open', function connected() { journalModel.feedback = ''; showFeedback(); if (journalModel.counter) requestCounterPage(journalModel.counter.page); });
     journalModel.connection.addEventListener('message', function receiveSnapshot(messageEvent) {
       try {
         const response = JSON.parse(messageEvent.data);
+        if (Object.hasOwn(response, 'RequestID')) {
+          renderCounter(response);
+          return;
+        }
         if (response.Error) journalModel.feedback = response.Error;
-        else if (response.Status) journalModel.feedback = label('mail_journal_result_' + response.Status);
+        else if (response.Status) {
+          journalModel.feedback = label('mail_journal_result_' + response.Status);
+          if (journalModel.counter) requestCounterPage(journalModel.counter.page);
+        }
         else {
           journalModel.snapshot = normalizeSnapshot(response);
           render();
