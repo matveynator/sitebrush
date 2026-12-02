@@ -56,6 +56,8 @@ func reportPage(report Report, command Command, more *bool) Report {
 	functions, frames, memory := report.Functions, report.Frames, report.Memory
 	code, goroutines, stages, calls := report.Code, report.Goroutines, report.Stages, report.Calls
 	httpCalls := report.HTTPCalls
+	waits := report.Waits
+	report.Waits = nil
 	report.HTTPCalls = nil
 	report.Code, report.Functions, report.Frames, report.Memory, report.Calls = nil, nil, nil, nil, nil
 	report.Goroutines, report.Stages, report.Detail = "", nil, nil
@@ -73,7 +75,16 @@ func reportPage(report Report, command Command, more *bool) Report {
 		report.Detail = functionDetail(functions, calls, command.Function)
 		return report
 	case "goroutines":
-		report.Goroutines = goroutines
+		report.Goroutines, *more = goroutinePage(goroutines, command.Page)
+		return report
+	case "blocking":
+		report.Matches = len(waits)
+		start := min(max(command.Page, 0), len(waits)/10+1) * 10
+		if start < len(waits) {
+			end := min(start+10, len(waits))
+			report.Waits = waits[start:end]
+			*more = end < len(waits)
+		}
 		return report
 	case "stages":
 		report.Stages = stages

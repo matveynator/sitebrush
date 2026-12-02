@@ -161,7 +161,7 @@ func (store Store) Append(ctx context.Context, event Event) error {
 		event.Detail = diagnostic.String()
 	}
 	if event.Detail != "" {
-		event.Detail = SafeError(errors.New(event.Detail))
+		event.Detail = safeEventDetail(event.Detail)
 	}
 	// Later attempts are reconstructed from the outbox; inherit non-secret flow
 	// metadata from the first event so it survives process restarts.
@@ -291,14 +291,14 @@ func ValidateBatch(events []Event) error {
 	return nil
 }
 
-func (store Store) Import(ctx context.Context, installationID string, events []Event) error {
+func (store Store) Import(ctx context.Context, installationID string, events []Event, progress ...func(string, int, int)) error {
 	if strings.TrimSpace(installationID) == "" || strings.EqualFold(strings.TrimSpace(installationID), "local") {
 		return errors.New("remote installation ID is required")
 	}
 	if err := ValidateBatch(events); err != nil {
 		return err
 	}
-	for _, event := range events {
+	for index, event := range events {
 		if event.ID == "" || event.Kind == "" || event.Stage == "" || event.CreatedAt == "" {
 			return errors.New("mail monitor event is incomplete")
 		}
@@ -306,9 +306,12 @@ func (store Store) Import(ctx context.Context, installationID string, events []E
 		if event.Metadata != nil && event.Metadata.OriginInstallationID != "" && event.Metadata.OriginInstallationID != installationID {
 			return errors.New("mail origin does not belong to reporting installation")
 		}
-		event.Detail = SafeError(errors.New(event.Detail))
+		event.Detail = safeEventDetail(event.Detail)
 		if err := store.Append(ctx, event); err != nil {
 			return err
+		}
+		if len(progress) > 0 {
+			progress[0]("import", index+1, len(events)+1)
 		}
 	}
 	return nil

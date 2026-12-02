@@ -22,6 +22,7 @@
   {{if or (eq .SelectedServerSection "clients") (and .ShowCentralRegistry (not .CentralClientsDeferred))}}<script defer src="/p/static/server_clients.js"></script>{{end}}
   {{if .CanConfigurePublicIPs}}<script defer src="/p/static/server_public_ips.js"></script>{{end}}
 <script defer src="/p/static/mail_journal.js"></script>
+{{if .ShowControlDiagnostics}}<script defer src="/p/static/server_control_diagnostics.js"></script>{{end}}
 </head>
 <body class="technical-page bg-body expenses-page server-settings-page">
 <main class="container billing-page">
@@ -44,6 +45,21 @@
   </header>
 
   {{if .Status}}<div class="alert alert-info billing-status" role="alert">{{.Status}}</div>{{end}}
+  {{if .ShowControlDiagnostics}}
+  <section class="server-control-diagnostics" data-control-diagnostics data-csrf="{{.AccountCSRF}}">
+    <div class="alert alert-danger" data-control-banner hidden>
+      <h2 class="h5">{{if eq .LanguageCode "ru"}}Важные ошибки сервера{{else}}Important server errors{{end}}</h2>
+      <ul data-control-incidents></ul>
+    </div>
+    <div data-control-activity></div>
+    <p data-control-status role="status"></p>
+    <details data-control-history hidden>
+      <summary>{{if eq .LanguageCode "ru"}}Просмотренные ошибки{{else}}Reviewed errors{{end}}</summary>
+      <ul></ul>
+    </details>
+  </section>
+  {{end}}
+
 
   {{if .UnavailableSites}}<div class="alert alert-warning" role="status">{{index .T "hosting_site_database_unavailable"}} {{range .UnavailableSites}}<span>{{.}}</span> {{end}}</div>{{end}}
 

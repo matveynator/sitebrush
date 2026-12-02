@@ -796,7 +796,7 @@
   element('[data-profiler-minimum]').disabled=model.view==='memory';
   element('[data-profiler-unit]').disabled=model.view==='memory';
   element('[data-profiler-filters]').hidden=!tabularView();
-  element('[data-profiler-pagination]').hidden=(!tabularView()&&model.view!=='network')||!report;
+  element('[data-profiler-pagination]').hidden=(!tabularView()&&!['network','goroutines','blocking'].includes(model.view))||!report;
   renderSummary(model.selectedRun?summary:null);
   renderOverview(summary);
   root.querySelectorAll('[data-view]').forEach(function tab(button){button.setAttribute('aria-selected',String(button.dataset.view===model.view));});
@@ -805,14 +805,27 @@
   if(!report){renderEmpty(content);return;}
   if(model.view==='graph')renderGraph(content,report);
   else if(model.view==='network')renderNetwork(content,report);
+  else if(model.view==='blocking') {
+   if(report.databaseActivity)appendParagraph(content,'Служебная БД · '+report.databaseActivity);
+   if(!report.blockingCaptured)appendParagraph(content,'Запись блокировок не включена.');
+   else if(!report.waits||!report.waits.length)appendParagraph(content,'Завершившихся ожиданий не зарегистрировано.');
+   if(report.blockingPartial)appendParagraph(content,'Профиль ожиданий получен частично.');
+   (report.waits||[]).forEach(function waitStack(wait) {
+    appendParagraph(content,wait.kind+' · '+wait.count+' · '+(wait.delay/1000000).toFixed(3)+' мс');
+    const stack=document.createElement('pre');
+    stack.textContent=wait.stack;
+    content.append(stack);
+   });
+  }
   else if(model.view==='goroutines') {
+   if(report.databaseActivity)appendParagraph(content,'Служебная БД · '+report.databaseActivity);
    const output=document.createElement('pre');
    output.textContent=report.goroutines||'Нет данных';
    content.appendChild(output);
    renderRuntime(content,report);
   } else if(model.view==='stages')renderStages(content,report);
   else renderFunctions(content,report);
-  element('[data-profiler-count]').textContent=(model.view==='network'?'Записано вызовов: ':'Функций по фильтру: ')+(report.matches||0);
+  element('[data-profiler-count]').textContent=(model.view==='network'?'Записано вызовов: ':model.view==='blocking'?'Стеков: ':model.view==='goroutines'?'':'Функций по фильтру: ')+(report.matches||0);
   element('[data-profiler-page]').textContent='Страница '+(model.page+1);
   element('[data-profiler-back]').disabled=model.page===0;
   element('[data-profiler-next]').disabled=!model.more;
@@ -843,7 +856,7 @@
    const part=recording[role];
    try {
     if((model.states[role]||{}).incompatible)throw new Error('Нужен полный перезапуск службы после обновления.');
-    const state=await request(role,{action:'start',runID:runID,durationSeconds:durationSeconds});
+    const state=await request(role,{action:'start',runID:runID,durationSeconds:durationSeconds,blocking:Boolean(element('[data-profiler-blocking]')?.checked)});
     if(state.error)throw new Error(state.error);
     if(state.runID!==runID||(state.durationSeconds||defaultDurationSeconds)!==durationSeconds) {
      await request(role,{action:'cancel'});

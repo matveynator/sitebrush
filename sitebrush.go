@@ -230,6 +230,7 @@ var sitebrushComNetChanTLSPublicKey = ""
 
 // App keeps only explicit dependencies to stay readable and easy to swap.
 type App struct {
+	controlIncidents      chan controlIncidentRequest
 	workspace             *sitefreeze.Gate
 	publicProxy           bool
 	publicStreamer        *publicsite.Streamer
@@ -1027,6 +1028,8 @@ type serverControlDatabaseAccessRequest struct {
 	purpose  string
 	queuedAt time.Time
 	timings  *requesttiming.Collector
+	boundary context.Context
+	write    func(context.Context, *sql.DB, func(string, int, int)) error
 	run      func(*sql.DB) error
 }
 
@@ -1036,17 +1039,22 @@ type serverControlDatabaseCloseRequest struct {
 }
 
 type serverControlDatabaseDispatcher struct {
-	readRequests  chan serverControlDatabaseAccessRequest
-	writeRequests chan serverControlDatabaseAccessRequest
-	stop          chan struct{}
-	workersDone   chan string
-	closeRequests chan serverControlDatabaseCloseRequest
-	stopped       chan struct{}
+	readerCount    int
+	writerDone     chan struct{}
+	writeSnapshots chan chan controlWriteProgress
+	queueFailures  chan controlQueueFailure
+	queueLogLoss   chan struct{}
+	readRequests   chan serverControlDatabaseAccessRequest
+	writeRequests  chan serverControlDatabaseAccessRequest
+	stop           chan struct{}
+	workersDone    chan string
+	closeRequests  chan serverControlDatabaseCloseRequest
+	stopped        chan struct{}
 }
 
-// The control database uses one write participant and five read participants.
+// The control database uses one write participant and up to five readers.
 // WAL keeps readers available while the writer owns the only write connection.
-func startServerControlDatabaseDispatcher(databasePath string, debug bool) (*serverControlDatabaseDispatcher, error) {
+func startServerControlDatabaseDispatcher(databasePath string, debug bool, policies ...controlWriterPolicy) (*serverControlDatabaseDispatcher, error) {
 	writerDatabase, err := openServerControlDatabaseHandle(databasePath, true)
 	if err != nil {
 		return nil, err
@@ -1056,9 +1064,10 @@ func startServerControlDatabaseDispatcher(databasePath string, debug bool) (*ser
 		return nil, err
 	}
 
-	readerDatabases := make([]*sql.DB, 0, serverControlDatabaseReaderCount)
-	for range serverControlDatabaseReaderCount {
-		readerDatabase, openErr := openServerControlDatabaseHandle(databasePath, false)
+	readerCount := min(serverControlDatabaseReaderCount, runtime.GOMAXPROCS(0))
+	readerDatabases := make([]*sql.DB, 0, readerCount)
+	for range readerCount {
+		readerDatabase, openErr := openControlDatabaseReader(databasePath)
 		if openErr != nil {
 			_ = writerDatabase.Close()
 			for _, openedDatabase := range readerDatabases {
@@ -1070,19 +1079,372 @@ func startServerControlDatabaseDispatcher(databasePath string, debug bool) (*ser
 	}
 
 	dispatcher := &serverControlDatabaseDispatcher{
-		readRequests:  make(chan serverControlDatabaseAccessRequest, 256),
-		writeRequests: make(chan serverControlDatabaseAccessRequest, 128),
-		stop:          make(chan struct{}),
-		workersDone:   make(chan string, serverControlDatabaseReaderCount+1),
-		closeRequests: make(chan serverControlDatabaseCloseRequest),
-		stopped:       make(chan struct{}),
+		readerCount:    readerCount,
+		writeSnapshots: make(chan chan controlWriteProgress),
+		writerDone:     make(chan struct{}),
+		queueFailures:  make(chan controlQueueFailure, 128),
+		queueLogLoss:   make(chan struct{}, 1),
+		readRequests:   make(chan serverControlDatabaseAccessRequest, 256),
+		writeRequests:  make(chan serverControlDatabaseAccessRequest, 128),
+		stop:           make(chan struct{}),
+		workersDone:    make(chan string, readerCount+1),
+		closeRequests:  make(chan serverControlDatabaseCloseRequest),
+		stopped:        make(chan struct{}),
 	}
-	go dispatcher.runWorker(writerDatabase, dispatcher.writeRequests, "writer", debug)
+	policy := defaultControlWriterPolicy()
+	if len(policies) > 0 {
+		policy = policies[0]
+	}
+	if policy.incident == nil {
+		policy.incident = logControlWriterIncident
+	}
+	go dispatcher.runControlWriter(writerDatabase, databasePath, policy)
+	go dispatcher.logQueueFailures()
 	for readerIndex, readerDatabase := range readerDatabases {
 		go dispatcher.runWorker(readerDatabase, dispatcher.readRequests, fmt.Sprintf("reader-%d", readerIndex+1), debug)
 	}
 	go dispatcher.runCloser()
 	return dispatcher, nil
+}
+
+var errControlWriterRecovering = errors.New("control database writer is recovering")
+
+type controlWriteProgress struct {
+	Operation string    `json:"operation"`
+	Phase     string    `json:"phase"`
+	Started   time.Time `json:"started"`
+	Advanced  time.Time `json:"advanced"`
+	Done      int       `json:"done"`
+	Total     int       `json:"total"`
+	Queued    int       `json:"queued"`
+	Capacity  int       `json:"capacity"`
+}
+
+type controlWriteJob struct {
+	boundary context.Context
+	request  serverControlDatabaseAccessRequest
+	progress chan controlWriteProgress
+	done     chan error
+}
+
+type controlWriterPolicy struct {
+	warnAfter, stallAfter, finalizeAfter, cancelGrace time.Duration
+	incident                                          func(string, controlWriteProgress)
+	hardFailure                                       func()
+}
+
+func defaultControlWriterPolicy() controlWriterPolicy {
+	return controlWriterPolicy{warnAfter: 30 * time.Second, stallAfter: 2 * time.Minute, finalizeAfter: 5 * time.Minute, cancelGrace: 10 * time.Second}
+}
+
+func (dispatcher *serverControlDatabaseDispatcher) writerProgress(stop <-chan struct{}) controlWriteProgress {
+	if dispatcher == nil || dispatcher.writeSnapshots == nil {
+		return controlWriteProgress{}
+	}
+	reply := make(chan controlWriteProgress, 1)
+	timer := time.NewTimer(25 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case dispatcher.writeSnapshots <- reply:
+	case <-dispatcher.stop:
+		return controlWriteProgress{}
+	case <-stop:
+		return controlWriteProgress{}
+	case <-timer.C:
+		return controlWriteProgress{}
+	}
+	select {
+	case snapshot := <-reply:
+		return snapshot
+	case <-timer.C:
+	case <-stop:
+	case <-dispatcher.stop:
+	}
+	return controlWriteProgress{}
+}
+
+func (dispatcher *serverControlDatabaseDispatcher) runControlWriter(database *sql.DB, path string, policy controlWriterPolicy) {
+	defer func() { close(dispatcher.writerDone); dispatcher.workersDone <- "writer" }()
+	jobs, released := startControlWriteConnection(database)
+	var lastCompletion controlWriteProgress
+	var restarts []time.Time
+	defer func() {
+		if jobs != nil {
+			close(jobs)
+			<-released
+		}
+	}()
+	for {
+		select {
+		case <-dispatcher.stop:
+			return
+		case reply := <-dispatcher.writeSnapshots:
+			if time.Since(lastCompletion.Advanced) > 5*time.Second {
+				lastCompletion = controlWriteProgress{}
+			}
+			reply <- dispatcher.withWriteQueueDepth(lastCompletion)
+		case request := <-dispatcher.writeRequests:
+			select {
+			case <-request.session:
+				continue
+			default:
+			}
+			select {
+			case request.claimed <- struct{}{}:
+			case <-request.session:
+				continue
+			case <-dispatcher.stop:
+				return
+			}
+			restart, state := dispatcher.watchControlWrite(jobs, request, policy)
+			if !restart {
+				if state.Phase == "complete" && state.Total > 0 {
+					lastCompletion = state
+				}
+				continue
+			}
+			close(jobs)
+			dispatcher.awaitWriterRelease(released, state, policy)
+			jobs = nil
+			for pending := len(dispatcher.writeRequests); pending > 0; pending-- {
+				queued := <-dispatcher.writeRequests
+				queued.reply <- errControlWriterRecovering
+			}
+			select {
+			case <-dispatcher.stop:
+				return
+			default:
+			}
+			now := time.Now()
+			restarts = slices.DeleteFunc(restarts, func(at time.Time) bool { return now.Sub(at) >= 10*time.Minute })
+			if len(restarts) >= 3 {
+				policy.incident("restart_limit", dispatcher.withWriteQueueDepth(state))
+				if policy.hardFailure != nil {
+					policy.hardFailure()
+				}
+				return
+			}
+			restarts = append(restarts, now)
+			database, err := dispatcher.reopenControlWriter(path, state, policy)
+			if err != nil {
+				policy.incident("reopen_failed", dispatcher.withWriteQueueDepth(state))
+				if policy.hardFailure != nil {
+					policy.hardFailure()
+				}
+				return
+			}
+			jobs, released = startControlWriteConnection(database)
+			policy.incident("recovered", dispatcher.withWriteQueueDepth(state))
+		}
+	}
+}
+
+// A generation owns exactly one connection. Release is observable only after Close returns.
+func startControlWriteConnection(database *sql.DB) (chan controlWriteJob, <-chan struct{}) {
+	jobs := make(chan controlWriteJob, 1)
+	released := make(chan struct{})
+	go func() {
+		defer close(released)
+		defer database.Close()
+		for job := range jobs {
+			report := func(phase string, done, total int) {
+				select {
+				case job.progress <- controlWriteProgress{Phase: phase, Done: done, Total: total}:
+				case <-job.boundary.Done():
+				}
+			}
+			if job.request.write == nil {
+				job.done <- job.request.run(database)
+			} else {
+				job.done <- job.request.write(job.boundary, database, report)
+			}
+		}
+	}()
+	return jobs, released
+}
+
+func (dispatcher *serverControlDatabaseDispatcher) withWriteQueueDepth(progress controlWriteProgress) controlWriteProgress {
+	progress.Queued, progress.Capacity = len(dispatcher.writeRequests), cap(dispatcher.writeRequests)
+	return progress
+}
+
+func (dispatcher *serverControlDatabaseDispatcher) awaitWriterRelease(released <-chan struct{}, state controlWriteProgress, policy controlWriterPolicy) {
+	state.Phase = "closing"
+	timer := time.NewTimer(policy.cancelGrace)
+	defer timer.Stop()
+	for {
+		select {
+		case <-released:
+			return
+		case reply := <-dispatcher.writeSnapshots:
+			reply <- dispatcher.withWriteQueueDepth(state)
+		case queued := <-dispatcher.writeRequests:
+			queued.reply <- errControlWriterRecovering
+		case <-timer.C:
+			policy.incident("close_stalled", dispatcher.withWriteQueueDepth(state))
+			if policy.hardFailure != nil {
+				policy.hardFailure()
+			}
+			// The old generation still owns the connection, including during shutdown.
+			<-released
+			return
+		}
+	}
+}
+
+func (dispatcher *serverControlDatabaseDispatcher) reopenControlWriter(path string, state controlWriteProgress, policy controlWriterPolicy) (*sql.DB, error) {
+	type result struct {
+		database *sql.DB
+		err      error
+	}
+	opened := make(chan result)
+	abandoned := make(chan struct{})
+	defer close(abandoned)
+	go func() {
+		database, err := openServerControlDatabaseHandle(path, true)
+		select {
+		case opened <- result{database, err}:
+		case <-abandoned:
+			if database != nil {
+				_ = database.Close()
+			}
+		}
+	}()
+	state.Phase = "reopen"
+	timer := time.NewTimer(policy.cancelGrace)
+	defer timer.Stop()
+	for {
+		select {
+		case response := <-opened:
+			return response.database, response.err
+		case reply := <-dispatcher.writeSnapshots:
+			reply <- dispatcher.withWriteQueueDepth(state)
+		case queued := <-dispatcher.writeRequests:
+			queued.reply <- errControlWriterRecovering
+		case <-timer.C:
+			return nil, errors.New("opening the control writer did not finish")
+		case <-dispatcher.stop:
+			response := <-opened
+			return response.database, response.err
+		}
+	}
+}
+
+func (dispatcher *serverControlDatabaseDispatcher) watchControlWrite(jobs chan<- controlWriteJob, request serverControlDatabaseAccessRequest, policy controlWriterPolicy) (bool, controlWriteProgress) {
+	parent := request.boundary
+	if parent == nil {
+		parent = context.Background()
+	}
+	boundary, cancel := context.WithCancel(parent)
+	defer cancel()
+	now := time.Now()
+	snapshot := controlWriteProgress{Operation: request.purpose, Phase: "sql", Started: now, Advanced: now}
+	request.timings.RecordResult(requesttiming.ControlDBQueue, now.Sub(request.queuedAt), http.StatusOK)
+	job := controlWriteJob{boundary: boundary, request: request, progress: make(chan controlWriteProgress), done: make(chan error, 1)}
+	jobs <- job
+	timer := time.NewTimer(policy.warnAfter)
+	defer timer.Stop()
+	var rejected <-chan serverControlDatabaseAccessRequest
+	stop := dispatcher.stop
+	warned, recovering, stopping := false, false, false
+	finish := func(err error) (bool, controlWriteProgress) {
+		request.timings.RecordResult(requesttiming.ControlDBExecution, time.Since(now), databaseOperationStatus(err))
+		request.reply <- err
+		if warned && !recovering {
+			policy.incident("recovered", dispatcher.withWriteQueueDepth(snapshot))
+		}
+		if err == nil {
+			snapshot.Phase, snapshot.Done, snapshot.Advanced = "complete", snapshot.Total, time.Now()
+		}
+		return recovering && !stopping, snapshot
+	}
+	advance := func(progress controlWriteProgress) bool {
+		if recovering || (progress.Done <= snapshot.Done && progress.Phase == snapshot.Phase) {
+			return false
+		}
+		snapshot.Phase, snapshot.Done, snapshot.Total = progress.Phase, progress.Done, progress.Total
+		snapshot.Advanced = time.Now()
+		if warned {
+			policy.incident("resumed", dispatcher.withWriteQueueDepth(snapshot))
+		}
+		warned = false
+		timer.Reset(policy.warnAfter)
+		return true
+	}
+	for {
+		select {
+		case err := <-job.done:
+			return finish(err)
+		case progress := <-job.progress:
+			advance(progress)
+		case reply := <-dispatcher.writeSnapshots:
+			reply <- dispatcher.withWriteQueueDepth(snapshot)
+		case queued := <-rejected:
+			queued.reply <- errControlWriterRecovering
+		case <-stop:
+			stop = nil
+			stopping = true
+			cancel()
+		case <-timer.C:
+			// A completion or progress transfer that is already ready takes
+			// precedence over the timer becoming ready in the same turn.
+			select {
+			case err := <-job.done:
+				return finish(err)
+			default:
+			}
+			select {
+			case progress := <-job.progress:
+				if advance(progress) {
+					continue
+				}
+			default:
+			}
+			if recovering {
+				policy.incident("cancel_stalled", dispatcher.withWriteQueueDepth(snapshot))
+				if !stopping && policy.hardFailure != nil {
+					policy.hardFailure()
+				}
+				continue
+			}
+			if !warned {
+				warned = true
+				policy.incident("no_progress", dispatcher.withWriteQueueDepth(snapshot))
+				limit := policy.stallAfter
+				if snapshot.Phase == "commit" || snapshot.Phase == "rollback" {
+					limit = policy.finalizeAfter
+				}
+				timer.Reset(max(0, limit-time.Since(snapshot.Advanced)))
+				continue
+			}
+			recovering = true
+			rejected = dispatcher.writeRequests
+			policy.incident("cancel", dispatcher.withWriteQueueDepth(snapshot))
+			cancel()
+			timer.Reset(policy.cancelGrace)
+		}
+	}
+}
+
+func logControlWriterIncident(event string, progress controlWriteProgress) {
+	log.Print(diagnosticlog.BoundedLine(fmt.Sprintf("CONTROL DB writer event=%s operation=%s phase=%s progress=%d/%d queued=%d/%d started=%s last_progress=%s", event, progress.Operation, progress.Phase, progress.Done, progress.Total, progress.Queued, progress.Capacity, progress.Started.Format(time.RFC3339), progress.Advanced.Format(time.RFC3339))))
+}
+
+func openControlDatabaseReader(path string) (*sql.DB, error) {
+	address, err := siteDatabaseURL(path, "ro")
+	if err != nil {
+		return nil, err
+	}
+	database, err := sql.Open("sqlite", address+"&_pragma=busy_timeout(5000)&_pragma=query_only(ON)")
+	if err != nil {
+		return nil, err
+	}
+	database.SetMaxOpenConns(1)
+	if err := database.Ping(); err != nil {
+		_ = database.Close()
+		return nil, err
+	}
+	return database, nil
 }
 
 func openServerControlDatabaseHandle(databasePath string, writer bool) (*sql.DB, error) {
@@ -1157,6 +1519,10 @@ func (dispatcher *serverControlDatabaseDispatcher) runWorker(database *sql.DB, r
 }
 
 func (dispatcher *serverControlDatabaseDispatcher) execute(ctx context.Context, kind serverControlDatabaseAccessKind, purpose string, run func(*sql.DB) error) error {
+	return dispatcher.submitControlDatabase(ctx, kind, purpose, run, nil)
+}
+
+func (dispatcher *serverControlDatabaseDispatcher) submitControlDatabase(ctx context.Context, kind serverControlDatabaseAccessKind, purpose string, run func(*sql.DB) error, write func(context.Context, *sql.DB, func(string, int, int)) error) error {
 	if dispatcher == nil {
 		return errors.New("server control database dispatcher is not running")
 	}
@@ -1168,7 +1534,7 @@ func (dispatcher *serverControlDatabaseDispatcher) execute(ctx context.Context, 
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if run == nil {
+	if run == nil && write == nil {
 		return errors.New("server control database operation is required")
 	}
 	request := serverControlDatabaseAccessRequest{
@@ -1178,6 +1544,8 @@ func (dispatcher *serverControlDatabaseDispatcher) execute(ctx context.Context, 
 		purpose:  firstNonEmpty(strings.TrimSpace(purpose), "unspecified"),
 		queuedAt: time.Now(),
 		timings:  requesttiming.FromContext(ctx),
+		boundary: ctx,
+		write:    write,
 		run:      run,
 	}
 	queueClaimed := false
@@ -1186,13 +1554,21 @@ func (dispatcher *serverControlDatabaseDispatcher) execute(ctx context.Context, 
 			request.timings.RecordResult(requesttiming.ControlDBQueue, time.Since(request.queuedAt), databaseQueueStatus(ctx))
 		}
 	}()
+	var writerDone <-chan struct{}
 	requests := dispatcher.readRequests
 	if kind == serverControlDatabaseWrite {
 		requests = dispatcher.writeRequests
+		writerDone = dispatcher.writerDone
+	}
+	select {
+	case <-writerDone:
+		return errControlWriterRecovering
+	default:
 	}
 	select {
 	case requests <- request:
 	default:
+		dispatcher.reportFullQueue(kind, request.purpose, len(requests), cap(requests))
 		return errDatabaseQueueFull
 	case <-ctx.Done():
 		return ctx.Err()
@@ -1202,14 +1578,97 @@ func (dispatcher *serverControlDatabaseDispatcher) execute(ctx context.Context, 
 	select {
 	case <-request.claimed:
 		queueClaimed = true
-		request.timings.RecordResult(requesttiming.ControlDBQueue, time.Since(request.queuedAt), http.StatusOK)
+		if kind == serverControlDatabaseRead {
+			request.timings.RecordResult(requesttiming.ControlDBQueue, time.Since(request.queuedAt), http.StatusOK)
+		}
 		// Cancellation cannot reclaim captures while the worker still owns
 		// them. SQL cancellation remains the callback's boundary concern.
 		return <-request.reply
+	case err := <-request.reply:
+		return err
+	case <-writerDone:
+		return errControlWriterRecovering
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-dispatcher.stop:
 		return errors.New("server control database dispatcher stopped")
+	}
+}
+
+type controlQueueFailure struct {
+	Kind             serverControlDatabaseAccessKind
+	Purpose          string
+	Queued, Capacity int
+}
+
+func (dispatcher *serverControlDatabaseDispatcher) reportFullQueue(kind serverControlDatabaseAccessKind, purpose string, queued, capacity int) {
+	// The form records this failure with the same ID presented to the administrator.
+	if dispatcher.queueFailures == nil || purpose == "save-registration-settings" {
+		return
+	}
+	select {
+	case dispatcher.queueFailures <- controlQueueFailure{kind, purpose, queued, capacity}:
+	default:
+		select {
+		case dispatcher.queueLogLoss <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (dispatcher *serverControlDatabaseDispatcher) logQueueFailures() {
+	type queueLogKey struct {
+		kind    serverControlDatabaseAccessKind
+		purpose string
+	}
+	type queueLogEntry struct {
+		failure controlQueueFailure
+		repeats int
+	}
+	entries := make(map[queueLogKey]queueLogEntry)
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	overflow := false
+	write := func(failure controlQueueFailure, count int) {
+		queue := "read"
+		if failure.Kind == serverControlDatabaseWrite {
+			queue = "write"
+		}
+		active := dispatcher.writerProgress(dispatcher.stop)
+		log.Print(diagnosticlog.BoundedLine(fmt.Sprintf("CONTROL DB rejected operation=%s reason=queue_full queue=%s queued=%d/%d count=%d active_writer=%s phase=%s progress=%d/%d last_progress=%s", failure.Purpose, queue, failure.Queued, failure.Capacity, count, active.Operation, active.Phase, active.Done, active.Total, active.Advanced.Format(time.RFC3339))))
+	}
+	flush := func() {
+		for _, entry := range entries {
+			if entry.repeats > 0 {
+				write(entry.failure, entry.repeats)
+			}
+		}
+		clear(entries)
+		if overflow {
+			log.Print("CONTROL DB queue failure diagnostics capacity exceeded")
+			overflow = false
+		}
+	}
+	for {
+		select {
+		case <-dispatcher.stop:
+			flush()
+			return
+		case failure := <-dispatcher.queueFailures:
+			key := queueLogKey{failure.Kind, failure.Purpose}
+			entry, found := entries[key]
+			if !found {
+				write(failure, 1)
+			} else {
+				entry.repeats++
+			}
+			entry.failure = failure
+			entries[key] = entry
+		case <-dispatcher.queueLogLoss:
+			overflow = true
+		case <-ticker.C:
+			flush()
+		}
 	}
 }
 
@@ -1236,7 +1695,7 @@ func (dispatcher *serverControlDatabaseDispatcher) runCloser() {
 	// Normal shutdown waits for every owner to release its connection. An
 	// explicit diagnostic deadline reports unfinished workers without hiding it.
 	pending := map[string]bool{"writer": true}
-	for index := range serverControlDatabaseReaderCount {
+	for index := range dispatcher.readerCount {
 		pending[fmt.Sprintf("reader-%d", index+1)] = true
 	}
 	var deadline <-chan time.Time
@@ -1291,9 +1750,9 @@ const slowDatabaseOperationRepeatAfter = 5 * time.Second
 
 func siteDatabaseReaderCount() int {
 	if runtime.GOOS == "openbsd" {
-		return 2
+		return min(2, runtime.GOMAXPROCS(0))
 	}
-	return 5
+	return min(5, runtime.GOMAXPROCS(0))
 }
 
 func contextWithDomain(ctx context.Context, domain string) context.Context {
@@ -4411,6 +4870,229 @@ func (a *App) logDomainEvent(domain string, format string, args ...any) {
 		cleanDomain = "localhost"
 	}
 	log.Printf("domain=%s %s", diagnosticlog.SafeLogValue(cleanDomain), diagnosticlog.SafeLogValue(fmt.Sprintf(format, args...)))
+}
+
+type controlIncident struct {
+	ID         string    `json:"id"`
+	Event      string    `json:"event"`
+	Detail     string    `json:"detail"`
+	Updated    time.Time `json:"updated"`
+	ReviewedBy string    `json:"reviewedBy,omitempty"`
+	ReviewedAt time.Time `json:"reviewedAt,omitzero"`
+	Active     bool      `json:"active"`
+}
+
+type controlIncidentRequest struct {
+	writerReady bool
+	event       controlIncident
+	transition  bool
+	reviewID    string
+	reviewer    string
+	reply       chan controlIncidentResponse
+}
+
+type controlIncidentResponse struct {
+	Incidents []controlIncident `json:"incidents"`
+	Error     string            `json:"error,omitempty"`
+}
+
+func (a *App) runControlIncidentJournal(stop <-chan struct{}, requests <-chan controlIncidentRequest) {
+	filename := filepath.Join(a.storageRootDir(), "control-database-incidents.json")
+	var records []controlIncident
+	if file, err := a.openFileInsideStorage(filename); err == nil {
+		err = json.NewDecoder(io.LimitReader(file, 256<<10)).Decode(&records)
+		_ = file.Close()
+		if err != nil {
+			log.Printf("CONTROL DB incident journal load failed: %v", err)
+			records = nil
+		}
+	}
+	for {
+		select {
+		case <-stop:
+			return
+		case request := <-requests:
+			response := controlIncidentResponse{}
+			if request.writerReady {
+				next := slices.Clone(records)
+				changed := false
+				for index := range next {
+					if next[index].Active && strings.HasPrefix(next[index].ID, "writer-") {
+						next[index].Active = false
+						next[index].Updated = time.Now().UTC()
+						next[index].Detail += " · writer available after application startup"
+						changed = true
+						log.Printf("CONTROL INCIDENT id=%s event=writer_ready_after_restart", next[index].ID)
+					}
+				}
+				if changed {
+					if err := a.saveControlIncidentJournal(filename, next); err != nil {
+						log.Printf("CONTROL DB incident journal write failed: %v", err)
+					} else {
+						records = next
+					}
+				}
+			}
+			if request.event.ID != "" || request.reviewID != "" {
+				next := slices.Clone(records)
+				if request.event.ID != "" {
+					index := slices.IndexFunc(next, func(event controlIncident) bool { return event.ID == request.event.ID })
+					if request.transition {
+						if index < 0 && !request.event.Active || index >= 0 && next[index].Active == request.event.Active && next[index].Detail == request.event.Detail {
+							request.reply <- controlIncidentResponse{}
+							continue
+						}
+						log.Print(diagnosticlog.BoundedLine(fmt.Sprintf("CONTROL INCIDENT id=%s event=%s active=%t %s", request.event.ID, request.event.Event, request.event.Active, request.event.Detail)))
+					}
+					if index >= 0 {
+						event := request.event
+						if !request.transition || !event.Active || next[index].Active && next[index].Detail == event.Detail {
+							event.ReviewedAt, event.ReviewedBy = next[index].ReviewedAt, next[index].ReviewedBy
+						}
+						next = slices.Delete(next, index, index+1)
+						next = append([]controlIncident{event}, next...)
+					} else {
+						next = append([]controlIncident{request.event}, next...)
+					}
+				} else {
+					index := slices.IndexFunc(next, func(event controlIncident) bool { return event.ID == request.reviewID })
+					if index < 0 {
+						response.Error = "Incident not found"
+					} else if next[index].ReviewedBy == "" {
+						next[index].ReviewedBy, next[index].ReviewedAt = request.reviewer, time.Now().UTC()
+					}
+				}
+				if response.Error == "" {
+					next = next[:min(100, len(next))]
+					if err := a.saveControlIncidentJournal(filename, next); err != nil {
+						log.Printf("CONTROL DB incident journal write failed: %v", err)
+						response.Error = "Incident journal could not be saved"
+					} else {
+						records = next
+					}
+				}
+			}
+			response.Incidents = slices.Clone(records)
+			request.reply <- response
+		}
+	}
+}
+
+func (a *App) saveControlIncidentJournal(filename string, records []controlIncident) error {
+	encoded, err := json.Marshal(records)
+	if err != nil {
+		return err
+	}
+	temporary := filename + ".tmp"
+	if err := a.writeFileInsideStorage(temporary, encoded, 0600); err != nil {
+		return err
+	}
+	defer a.removeInsideStorage(temporary)
+	return a.renameInsideStorage(temporary, filename)
+}
+
+func (a *App) exchangeControlIncident(request controlIncidentRequest, stop <-chan struct{}) controlIncidentResponse {
+	request.reply = make(chan controlIncidentResponse, 1)
+	timer := time.NewTimer(250 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case a.controlIncidents <- request:
+	case <-stop:
+		return controlIncidentResponse{Error: "Incident request disconnected"}
+	case <-timer.C:
+		return controlIncidentResponse{Error: "Incident journal is busy"}
+	}
+	select {
+	case response := <-request.reply:
+		return response
+	case <-stop:
+		return controlIncidentResponse{Error: "Incident request disconnected"}
+	case <-timer.C:
+		return controlIncidentResponse{Error: "Incident journal is busy"}
+	}
+}
+
+func (a *App) recordControlIncident(id, event, detail string) {
+	a.publishControlIncident(controlIncident{ID: id, Event: event, Detail: detail, Updated: time.Now().UTC()})
+}
+
+func (a *App) publishControlIncident(incident controlIncident) {
+	log.Print(diagnosticlog.BoundedLine(fmt.Sprintf("CONTROL INCIDENT id=%s event=%s %s", incident.ID, incident.Event, incident.Detail)))
+	if a.controlIncidents != nil {
+		if response := a.exchangeControlIncident(controlIncidentRequest{event: incident}, nil); response.Error != "" {
+			log.Printf("CONTROL INCIDENT id=%s journal=%s", incident.ID, response.Error)
+		}
+	}
+}
+
+func (a *App) recordMailHealth(id, event, detail string, active bool) {
+	if a.controlIncidents == nil {
+		return
+	}
+	incident := controlIncident{ID: id, Event: event, Detail: detail, Updated: time.Now().UTC(), Active: active}
+	if response := a.exchangeControlIncident(controlIncidentRequest{event: incident, transition: true}, nil); response.Error != "" {
+		log.Print(diagnosticlog.BoundedLine(fmt.Sprintf("MAIL incident=%s active=%t %s journal=%s", event, active, detail, response.Error)))
+	}
+}
+
+func (a *App) recordGmailDelivery(message mailout.Message, smtp mailout.SMTPReport, deliveryErr error) {
+	recipientDomain := emailAddressDomain(message.To)
+	if recipientDomain != "gmail.com" && recipientDomain != "googlemail.com" {
+		return
+	}
+	domain := emailAddressDomain(message.From)
+	id := "gmail-delivery-" + domain
+	if deliveryErr == nil {
+		a.recordMailHealth(id, "gmail-delivery", "Gmail accepted a test or queued message from "+domain, false)
+		return
+	}
+	source := smtp.Source
+	if host, _, err := net.SplitHostPort(source); err == nil {
+		source = host
+	}
+	reason := firstNonEmpty(smtp.Reply, smtp.Failure, mailmonitor.SafeError(deliveryErr))
+	detail := fmt.Sprintf("Gmail delivery failed · sender_domain=%s source=%s stage=%s smtp=%s reason=%s", domain, source, smtp.Stage, smtp.Code, reason)
+	a.recordMailHealth(id, "gmail-delivery", detail, true)
+}
+
+func (a *App) serverControlDiagnosticsSocket(w http.ResponseWriter, r *http.Request) {
+	domain := domainFromRequest(r)
+	if a.controlIncidents == nil || !publicMenuOriginAllowed(r) || !a.updateAuthorized(r) {
+		http.Error(w, "Forbidden", http.StatusForbidden)
+		return
+	}
+	admin, found := a.currentAdminEmailForDomain(r, domain)
+	csrf := accountCSRF(r)
+	if !found || csrf == "" {
+		http.Error(w, "Forbidden", http.StatusForbidden)
+		return
+	}
+	websocket.Handler(func(connection *websocket.Conn) {
+		connection.MaxPayloadBytes = 2048
+		for {
+			_ = connection.SetDeadline(time.Now().Add(20 * time.Second))
+			var command struct {
+				Review string `json:"review"`
+				CSRF   string `json:"csrf"`
+			}
+			if err := websocket.JSON.Receive(connection, &command); err != nil {
+				return
+			}
+			if subtle.ConstantTimeCompare([]byte(csrf), []byte(command.CSRF)) != 1 || !a.updateAuthorized(r) {
+				return
+			}
+			reply := struct {
+				controlIncidentResponse
+				Progress controlWriteProgress `json:"progress"`
+			}{
+				a.exchangeControlIncident(controlIncidentRequest{reviewID: command.Review, reviewer: admin}, r.Context().Done()),
+				a.controlDatabase.writerProgress(r.Context().Done()),
+			}
+			if err := websocket.JSON.Send(connection, reply); err != nil {
+				return
+			}
+		}
+	}).ServeHTTP(w, r)
 }
 
 func (a *App) logProblemEvent(format string, args ...any) {
@@ -10789,7 +11471,7 @@ func runSitebrushServer(ctx context.Context, config serverRunConfig) error {
 	var siteDatabaseRouter *perSiteDBRouter
 	aiCapabilityStatePath := filepath.Join(storageRealRoot, "security", "ai-capabilities.json")
 	application := &App{storagePath: effectiveStoragePath, storageRealRoot: storageRealRoot, dbPath: effectiveDBPath, debug: config.Debug, desktopMode: config.DesktopMode, nativeFileDialog: desktop.NativeFileDialogSupported(), grabTracker: newGrabProgressTracker(), grabCancels: newGrabCancelTracker(), trialPreviews: newPublicTrialPreviewStore(), paidTrialSlots: make(chan struct{}, 2), publishTracker: newPublishProgressTracker(), analyticsEvents: make(chan siteAnalyticsEvent, 1024), analyticsLosses: make(chan string, 64), browserAnalyticsLosses: make(chan string, 64), browserAnalytics: make(chan browserAnalyticsEnvelope, 512), analyticsConnections: make(chan struct{}, publicsite.VisitorAnalyticsLimit), aiCapabilities: nil}
-	application.requestTimings = startRequestTimingCounters(config.RequestTimings || config.Profiler, ctx.Done(), "application")
+	application.requestTimings = startRequestTimingCounters(config.RequestTimings || config.Profiler, config.RequestTimings, ctx.Done(), "application")
 	application.profiler = profilerSession
 	profilerSession.SetTimings(application.requestTimings)
 	application.developmentMode = CompileVersion == "dev" && !config.UpdateChild
@@ -10860,11 +11542,28 @@ func runSitebrushServer(ctx context.Context, config serverRunConfig) error {
 	application.securityGlobalSignals = make(chan securitysync.Signal, 64)
 	application.securityGlobalWake = make(chan struct{}, 1)
 	application.securityGlobalStatus = make(chan chan securityGlobalSyncStatus)
-	controlDatabaseDispatcher, err := startServerControlDatabaseDispatcher(effectiveDBPath, config.Debug)
+	application.controlIncidents = make(chan controlIncidentRequest, 32)
+	go application.runControlIncidentJournal(ctx.Done(), application.controlIncidents)
+	writerPolicy := defaultControlWriterPolicy()
+	writerPolicy.incident = func(event string, state controlWriteProgress) {
+		id := "writer-" + strconv.FormatInt(state.Started.UnixNano(), 10)
+		detail := fmt.Sprintf("operation=%s phase=%s progress=%d/%d queued=%d/%d elapsed=%s since_progress=%s", state.Operation, state.Phase, state.Done, state.Total, state.Queued, state.Capacity, time.Since(state.Started).Round(time.Millisecond), time.Since(state.Advanced).Round(time.Millisecond))
+		application.publishControlIncident(controlIncident{ID: id, Event: event, Detail: detail, Updated: time.Now().UTC(), Active: event != "recovered" && event != "resumed"})
+	}
+	writerPolicy.hardFailure = func() { os.Exit(appupdate.ControlWriterStalledExitCode) }
+	controlDatabaseDispatcher, err := startServerControlDatabaseDispatcher(effectiveDBPath, config.Debug, writerPolicy)
 	if err != nil {
 		return fmt.Errorf("start server control database dispatcher: %w", err)
 	}
 	application.controlDatabase = controlDatabaseDispatcher
+	_ = application.exchangeControlIncident(controlIncidentRequest{writerReady: true}, ctx.Done())
+	application.profiler.SetDatabaseActivity(func(stop <-chan struct{}) string {
+		state := controlDatabaseDispatcher.writerProgress(stop)
+		if state.Operation == "" {
+			return fmt.Sprintf("queue=%d/%d", state.Queued, state.Capacity)
+		}
+		return fmt.Sprintf("%s · %s · %d/%d · queue=%d/%d · last progress %s", state.Operation, state.Phase, state.Done, state.Total, state.Queued, state.Capacity, state.Advanced.Format(time.RFC3339))
+	})
 	application.installCodes = bootstrapcode.Start(effectiveStoragePath, ctx.Done())
 	defer func() {
 		logShutdownStep("closing server control database dispatcher")
@@ -11325,11 +12024,14 @@ func newSitebrushHTTPServer(handler http.Handler, timings ...*requesttiming.Coll
 	return server
 }
 
-func startRequestTimingCounters(enabled bool, stop <-chan struct{}, role string) *requesttiming.Collector {
+func startRequestTimingCounters(enabled, logIntervals bool, stop <-chan struct{}, role string) *requesttiming.Collector {
 	if !enabled {
 		return nil
 	}
 	collector := requesttiming.New(stop)
+	if !logIntervals {
+		return collector
+	}
 	go func() {
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
@@ -13686,7 +14388,7 @@ func aiRequestAfterAdmission(r *http.Request, machine, owner bool) *http.Request
 
 func (a *App) migrateLegacyAIState(filename string) error {
 	var completed int
-	err := a.controlDatabase.execute(context.Background(), serverControlDatabaseWrite, "AI legacy migration journal", func(database *sql.DB) error {
+	err := a.writeServerControlDatabase(context.Background(), "AI legacy migration journal", func(sqlContext context.Context, database *sql.DB) error {
 		if _, err := database.Exec(`CREATE TABLE IF NOT EXISTS ai_legacy_migrations(source TEXT PRIMARY KEY,digest TEXT NOT NULL)`); err != nil {
 			return err
 		}
@@ -13807,7 +14509,7 @@ func (a *App) migrateLegacyAIState(filename string) error {
 			return err
 		}
 	}
-	err = a.controlDatabase.execute(context.Background(), serverControlDatabaseWrite, "commit AI legacy migration journal", func(database *sql.DB) error {
+	err = a.writeServerControlDatabase(context.Background(), "commit AI legacy migration journal", func(sqlContext context.Context, database *sql.DB) error {
 		_, err := database.Exec(`INSERT INTO ai_legacy_migrations(source,digest) VALUES(?,?)`, filename, digestText)
 		return err
 	})
@@ -13910,7 +14612,7 @@ func (a *App) refreshAIProviderRange(source aiingress.Source, stop <-chan struct
 	if err != nil || next.Created.Before(bundled.Created) {
 		return
 	}
-	err = a.controlDatabase.execute(boundary, serverControlDatabaseWrite, "refresh official AI provider ranges", func(database *sql.DB) error {
+	err = a.writeServerControlDatabase(boundary, "refresh official AI provider ranges", func(sqlContext context.Context, database *sql.DB) error {
 		if _, err := database.Exec(`CREATE TABLE IF NOT EXISTS ai_provider_ranges(provider TEXT PRIMARY KEY,document TEXT NOT NULL)`); err != nil {
 			return err
 		}
@@ -14319,6 +15021,10 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) {
 	}
 	if hasQueryFlag(r, "server_update") || hasQueryFlag(r, "server_update_ws") {
 		a.serverUpdatePage(w, r)
+		return
+	}
+	if hasQueryFlag(r, "server_control_diagnostics_ws") {
+		a.serverControlDiagnosticsSocket(w, r)
 		return
 	}
 	if hasQueryFlag(r, "server_profiler_ws") {
@@ -19661,10 +20367,10 @@ func (a *App) billingSchedulePage(w http.ResponseWriter, r *http.Request) {
 	token := strings.TrimSpace(r.URL.Query().Get("token"))
 	var customer hostingandsupport.BillingCustomer
 	status := ""
-	err := a.withServerControlDatabaseWrite(r.Context(), "billing-schedule-page", func(database *sql.DB) error {
+	err := a.writeServerControlDatabase(r.Context(), "billing-schedule-page", func(sqlContext context.Context, database *sql.DB) error {
 		store := hostingandsupport.Store{DB: database}
 		var queryErr error
-		customer, queryErr = store.BillingCustomerByAccessToken(r.Context(), token)
+		customer, queryErr = store.BillingCustomerByAccessToken(sqlContext, token)
 		if queryErr != nil {
 			return queryErr
 		}
@@ -19673,12 +20379,12 @@ func (a *App) billingSchedulePage(w http.ResponseWriter, r *http.Request) {
 		}
 		invoiceDay, _ := strconv.Atoi(strings.TrimSpace(r.FormValue("invoice_day")))
 		paymentTermDays, _ := strconv.Atoi(strings.TrimSpace(r.FormValue("payment_term_days")))
-		if saveErr := store.SaveBillingCustomerSchedule(r.Context(), customer.ID, invoiceDay, paymentTermDays, r.FormValue("timezone")); saveErr != nil {
+		if saveErr := store.SaveBillingCustomerSchedule(sqlContext, customer.ID, invoiceDay, paymentTermDays, r.FormValue("timezone")); saveErr != nil {
 			status = saveErr.Error()
 			return nil
 		}
 		status = translationOrDefault(translationsForRequest(r), "billing_schedule_saved", "Billing schedule saved.")
-		customer, _ = store.BillingCustomerByID(r.Context(), customer.ID)
+		customer, _ = store.BillingCustomerByID(sqlContext, customer.ID)
 		return nil
 	})
 	if err != nil {
@@ -20150,11 +20856,11 @@ func (a *App) registrationConfirmationForCode(ctx context.Context, domain, formT
 	if a.controlDatabase != nil {
 		var token, expectedCode string
 		var claimed bool
-		err := a.withServerControlDatabaseWrite(ctx, "verify-registration-code", func(database *sql.DB) error {
-			if err := database.QueryRowContext(ctx, `SELECT token,verification_code FROM registration_confirmations WHERE form_token=? AND domain=? AND action='register' AND expires_at>? AND attempts<5`, formToken, domain, time.Now().UTC().Format(time.RFC3339)).Scan(&token, &expectedCode); err != nil {
+		err := a.writeServerControlDatabase(ctx, "verify-registration-code", func(sqlContext context.Context, database *sql.DB) error {
+			if err := database.QueryRowContext(sqlContext, `SELECT token,verification_code FROM registration_confirmations WHERE form_token=? AND domain=? AND action='register' AND expires_at>? AND attempts<5`, formToken, domain, time.Now().UTC().Format(time.RFC3339)).Scan(&token, &expectedCode); err != nil {
 				return err
 			}
-			result, err := database.ExecContext(ctx, `UPDATE registration_confirmations SET attempts=attempts+1 WHERE token=? AND attempts<5`, token)
+			result, err := database.ExecContext(sqlContext, `UPDATE registration_confirmations SET attempts=attempts+1 WHERE token=? AND attempts<5`, token)
 			if err != nil {
 				return err
 			}
@@ -20451,8 +21157,8 @@ func (a *App) beginRegistrationAnalytics(r *http.Request, domain, workflow, rawI
 		return ""
 	}
 	id := browserstats.RegistrationIDHash(rawID)
-	err = a.withServerControlDatabaseWrite(r.Context(), "registration-analytics-start", func(database *sql.DB) error {
-		return browserstats.StartRegistration(r.Context(), database, id, scope, workflow, "", now, now.Add(domainregistration.UnfinishedTTL))
+	err = a.writeServerControlDatabase(r.Context(), "registration-analytics-start", func(sqlContext context.Context, database *sql.DB) error {
+		return browserstats.StartRegistration(sqlContext, database, id, scope, workflow, "", now, now.Add(domainregistration.UnfinishedTTL))
 	})
 	if err != nil {
 		return ""
@@ -20476,8 +21182,8 @@ func (a *App) recordRegistrationAnalytics(ctx context.Context, id, stage, detail
 	if a.controlDatabase == nil || id == "" {
 		return
 	}
-	_ = a.withServerControlDatabaseWrite(ctx, "registration-analytics-event", func(database *sql.DB) error {
-		return browserstats.RecordRegistration(ctx, database, id, stage, detail, time.Now().UTC())
+	_ = a.writeServerControlDatabase(ctx, "registration-analytics-event", func(sqlContext context.Context, database *sql.DB) error {
+		return browserstats.RecordRegistration(sqlContext, database, id, stage, detail, time.Now().UTC())
 	})
 }
 
@@ -20486,8 +21192,8 @@ func (a *App) linkRegistrationAnalytics(ctx context.Context, rawID, sourceRef st
 		return
 	}
 	id := browserstats.RegistrationIDHash(rawID)
-	_ = a.withServerControlDatabaseWrite(ctx, "registration-analytics-link", func(database *sql.DB) error {
-		return browserstats.LinkRegistrationSource(ctx, database, id, sourceRef)
+	_ = a.writeServerControlDatabase(ctx, "registration-analytics-link", func(sqlContext context.Context, database *sql.DB) error {
+		return browserstats.LinkRegistrationSource(sqlContext, database, id, sourceRef)
 	})
 }
 
@@ -20495,8 +21201,8 @@ func (a *App) linkRegistrationAnalyticsID(ctx context.Context, id, sourceRef str
 	if a.controlDatabase == nil || id == "" || sourceRef == "" {
 		return
 	}
-	_ = a.withServerControlDatabaseWrite(ctx, "registration-analytics-link", func(database *sql.DB) error {
-		return browserstats.LinkRegistrationSource(ctx, database, id, sourceRef)
+	_ = a.writeServerControlDatabase(ctx, "registration-analytics-link", func(sqlContext context.Context, database *sql.DB) error {
+		return browserstats.LinkRegistrationSource(sqlContext, database, id, sourceRef)
 	})
 }
 
@@ -20573,13 +21279,13 @@ func (a *App) registrationAnalyticsReport(ctx context.Context, domain string, da
 // Durable workflow rows repair analytics after a process restart or a failed
 // best-effort write. Event timestamps come from the workflow's committed state.
 func (a *App) reconcileRegistrationAnalytics(ctx context.Context) error {
-	return a.withServerControlDatabaseWrite(ctx, "registration-analytics-reconcile", func(database *sql.DB) error {
+	return a.writeServerControlDatabase(ctx, "registration-analytics-reconcile", func(sqlContext context.Context, database *sql.DB) error {
 		type outcome struct {
 			id, sourceRef, domain, startedAt, siteAt, completedAt, failedAt, workflow string
 		}
 		cutoff := time.Now().UTC().Add(-browserstats.RegistrationRetention).Format(time.RFC3339)
 		outcomes := []outcome{}
-		trialRows, err := database.QueryContext(ctx, `SELECT id,analytics_attempt_id,domain,created_at,COALESCE(analytics_activated_at,'') FROM public_trial_sites WHERE analytics_attempt_id<>'' AND created_at>=?`, cutoff)
+		trialRows, err := database.QueryContext(sqlContext, `SELECT id,analytics_attempt_id,domain,created_at,COALESCE(analytics_activated_at,'') FROM public_trial_sites WHERE analytics_attempt_id<>'' AND created_at>=?`, cutoff)
 		if err != nil {
 			return err
 		}
@@ -20601,7 +21307,7 @@ func (a *App) reconcileRegistrationAnalytics(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		igniteRows, err := database.QueryContext(ctx, `SELECT attempt_hash,domain,created_at,COALESCE(analytics_site_created_at,''),COALESCE(analytics_completed_at,'') FROM ignite_registrations WHERE created_at>=?`, cutoff)
+		igniteRows, err := database.QueryContext(sqlContext, `SELECT attempt_hash,domain,created_at,COALESCE(analytics_site_created_at,''),COALESCE(analytics_completed_at,'') FROM ignite_registrations WHERE created_at>=?`, cutoff)
 		if err != nil {
 			return err
 		}
@@ -20620,7 +21326,7 @@ func (a *App) reconcileRegistrationAnalytics(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		approvalRows, err := database.QueryContext(ctx, `SELECT id,status,updated_at FROM site_registration_requests WHERE created_at>=? AND status IN ('approved','rejected')`, cutoff)
+		approvalRows, err := database.QueryContext(sqlContext, `SELECT id,status,updated_at FROM site_registration_requests WHERE created_at>=? AND status IN ('approved','rejected')`, cutoff)
 		if err != nil {
 			return err
 		}
@@ -20649,7 +21355,7 @@ func (a *App) reconcileRegistrationAnalytics(ctx context.Context) error {
 			metadata, sentAt string
 		}
 		accepted := []acceptedMail{}
-		mailRows, err := database.QueryContext(ctx, `SELECT metadata.metadata,outbox.sent_at FROM mail_outbox outbox JOIN mail_outbox_metadata metadata ON metadata.message_id=outbox.message_id WHERE outbox.kind='email_confirm' AND outbox.status='sent' AND outbox.sent_at>=?`, cutoff)
+		mailRows, err := database.QueryContext(sqlContext, `SELECT metadata.metadata,outbox.sent_at FROM mail_outbox outbox JOIN mail_outbox_metadata metadata ON metadata.message_id=outbox.message_id WHERE outbox.kind='email_confirm' AND outbox.status='sent' AND outbox.sent_at>=?`, cutoff)
 		if err != nil {
 			return err
 		}
@@ -20670,19 +21376,19 @@ func (a *App) reconcileRegistrationAnalytics(ctx context.Context) error {
 		for _, result := range outcomes {
 			if result.id != "" && result.workflow == "test_drive" {
 				if startedAt, parseErr := time.Parse(time.RFC3339Nano, result.startedAt); parseErr == nil {
-					if err := browserstats.StartRegistration(ctx, database, result.id, browserstats.RegistrationScope(result.domain), result.workflow, result.sourceRef, startedAt, startedAt.Add(24*time.Hour)); err != nil {
+					if err := browserstats.StartRegistration(sqlContext, database, result.id, browserstats.RegistrationScope(result.domain), result.workflow, result.sourceRef, startedAt, startedAt.Add(24*time.Hour)); err != nil {
 						return err
 					}
 				}
 			}
 			if result.id == "" && result.sourceRef != "" {
-				result.id, err = browserstats.RegistrationIDForSource(ctx, database, result.sourceRef)
+				result.id, err = browserstats.RegistrationIDForSource(sqlContext, database, result.sourceRef)
 				if errors.Is(err, sql.ErrNoRows) {
 					if result.workflow != "ignite" || result.siteAt == "" && result.completedAt == "" {
 						continue
 					}
 					if startedAt, parseErr := time.Parse(time.RFC3339Nano, result.startedAt); parseErr == nil {
-						result.id, err = browserstats.RecoverRegistrationForSource(ctx, database, result.domain, result.workflow, result.sourceRef, startedAt)
+						result.id, err = browserstats.RecoverRegistrationForSource(sqlContext, database, result.domain, result.workflow, result.sourceRef, startedAt)
 					}
 				}
 				if err != nil {
@@ -20690,7 +21396,7 @@ func (a *App) reconcileRegistrationAnalytics(ctx context.Context) error {
 				}
 			}
 			if createdAt, parseErr := time.Parse(time.RFC3339Nano, result.siteAt); parseErr == nil {
-				if err := browserstats.RecordRegistration(ctx, database, result.id, "site_created", "", createdAt); err != nil {
+				if err := browserstats.RecordRegistration(sqlContext, database, result.id, "site_created", "", createdAt); err != nil {
 					return err
 				}
 			}
@@ -20698,18 +21404,18 @@ func (a *App) reconcileRegistrationAnalytics(ctx context.Context) error {
 				stages := []string{"email_confirmed", "user_created", "public_site_created", "registration_completed"}
 				if result.workflow == "approval" {
 					stages = []string{"user_created", "public_site_created", "registration_completed"}
-					if err := browserstats.RecordRegistration(ctx, database, result.id, "domain_check_completed", "available", completedAt); err != nil {
+					if err := browserstats.RecordRegistration(sqlContext, database, result.id, "domain_check_completed", "available", completedAt); err != nil {
 						return err
 					}
 				}
 				for _, stage := range stages {
-					if err := browserstats.RecordRegistration(ctx, database, result.id, stage, "", completedAt); err != nil {
+					if err := browserstats.RecordRegistration(sqlContext, database, result.id, stage, "", completedAt); err != nil {
 						return err
 					}
 				}
 			}
 			if rejectedAt, parseErr := time.Parse(time.RFC3339Nano, result.failedAt); parseErr == nil {
-				if err := browserstats.RecordRegistration(ctx, database, result.id, "registration_failed", "rejected", rejectedAt); err != nil {
+				if err := browserstats.RecordRegistration(sqlContext, database, result.id, "registration_failed", "rejected", rejectedAt); err != nil {
 					return err
 				}
 			}
@@ -20719,7 +21425,7 @@ func (a *App) reconcileRegistrationAnalytics(ctx context.Context) error {
 			if json.Unmarshal([]byte(result.metadata), &metadata) != nil || metadata.FlowID == "" {
 				continue
 			}
-			id, lookupErr := browserstats.RegistrationIDForSource(ctx, database, metadata.FlowID)
+			id, lookupErr := browserstats.RegistrationIDForSource(sqlContext, database, metadata.FlowID)
 			if errors.Is(lookupErr, sql.ErrNoRows) {
 				continue
 			}
@@ -20727,7 +21433,7 @@ func (a *App) reconcileRegistrationAnalytics(ctx context.Context) error {
 				return lookupErr
 			}
 			if sentAt, parseErr := time.Parse(time.RFC3339Nano, result.sentAt); parseErr == nil {
-				if err := browserstats.RecordRegistration(ctx, database, id, "email_confirmation_sent", "", sentAt); err != nil {
+				if err := browserstats.RecordRegistration(sqlContext, database, id, "email_confirmation_sent", "", sentAt); err != nil {
 					return err
 				}
 			}
@@ -20881,23 +21587,23 @@ func (a *App) createSiteRegistrationRequestFromForm(r *http.Request, domain, nam
 		return "Укажите телефон."
 	}
 	var requestID int
-	err := a.withServerControlDatabaseWrite(r.Context(), "site-registration-request", func(database *sql.DB) error {
+	err := a.writeServerControlDatabase(r.Context(), "site-registration-request", func(sqlContext context.Context, database *sql.DB) error {
 		store := hostingandsupport.Store{DB: database}
 		if planID <= 0 {
-			if defaultPlan, found := store.DefaultPlan(r.Context()); found {
+			if defaultPlan, found := store.DefaultPlan(sqlContext); found {
 				planID = defaultPlan.ID
 			}
 		}
 		if planID <= 0 {
 			return errors.New("Выберите тарифный план.")
 		}
-		if _, found := store.PlanByID(r.Context(), planID); !found {
+		if _, found := store.PlanByID(sqlContext, planID); !found {
 			return errors.New("Выбранный тариф не найден.")
 		}
-		if err := store.CreateSiteRequest(r.Context(), domain, name, email, phone, planID); err != nil {
+		if err := store.CreateSiteRequest(sqlContext, domain, name, email, phone, planID); err != nil {
 			return err
 		}
-		return database.QueryRowContext(r.Context(), `SELECT id FROM site_registration_requests WHERE domain=? AND email=? AND status='pending' ORDER BY id DESC LIMIT 1`, domain, email).Scan(&requestID)
+		return database.QueryRowContext(sqlContext, `SELECT id FROM site_registration_requests WHERE domain=? AND email=? AND status='pending' ORDER BY id DESC LIMIT 1`, domain, email).Scan(&requestID)
 	})
 	if err != nil {
 		return err.Error()
@@ -21746,13 +22452,13 @@ func (a *App) persistDemoSessionEventWithRetry(stop <-chan struct{}, event demoS
 }
 
 func (a *App) persistDemoSessionEvent(ctx context.Context, event demoSessionEvent) error {
-	return a.withServerControlDatabaseWrite(ctx, "demo-session-"+event.kind, func(database *sql.DB) error {
+	return a.writeServerControlDatabase(ctx, "demo-session-"+event.kind, func(sqlContext context.Context, database *sql.DB) error {
 		store := demo.Store{DB: database}
 		switch event.kind {
 		case "create":
-			return store.CreateSession(ctx, event.domain, event.sessionToken, event.userEmail, event.resetAfter)
+			return store.CreateSession(sqlContext, event.domain, event.sessionToken, event.userEmail, event.resetAfter)
 		case "logout":
-			return store.ScheduleSessionReset(ctx, event.sessionToken, event.resetAfter)
+			return store.ScheduleSessionReset(sqlContext, event.sessionToken, event.resetAfter)
 		default:
 			return fmt.Errorf("unsupported demo session event %q", event.kind)
 		}
@@ -22280,18 +22986,18 @@ func (a *App) demoGrabRefresh(w http.ResponseWriter, r *http.Request) {
 	demoCopyWholeSite := demoCopyWholeSiteFromRequest(r)
 	var demoLimitBytes int64
 	var invalidSizeErr error
-	err := a.withServerControlDatabaseWrite(r.Context(), "demo-refresh-settings", func(database *sql.DB) error {
+	err := a.writeServerControlDatabase(r.Context(), "demo-refresh-settings", func(sqlContext context.Context, database *sql.DB) error {
 		store := hostingandsupport.Store{DB: database}
-		if ownerDomain, found := store.OwnerDomain(r.Context()); found && normalizeDomainName(ownerDomain) == demoDomain {
+		if ownerDomain, found := store.OwnerDomain(sqlContext); found && normalizeDomainName(ownerDomain) == demoDomain {
 			return errors.New("Сайт владельца сервера нельзя использовать как публичный демо-сайт.")
 		}
 		demoStore := demo.Store{DB: database}
-		previous := demoStore.Settings(r.Context())
+		previous := demoStore.Settings(sqlContext)
 		demoLimitBytes, invalidSizeErr = parseCreationSize(r.FormValue("demo_site_max_size"), previous.MaxSiteBytes)
 		if invalidSizeErr != nil {
 			return invalidSizeErr
 		}
-		return demoStore.SaveSettingsWithLimit(r.Context(), demoDomain, demoSourceURL, demoCopyWholeSite, true, demoLimitBytes)
+		return demoStore.SaveSettingsWithLimit(sqlContext, demoDomain, demoSourceURL, demoCopyWholeSite, true, demoLimitBytes)
 	})
 	if err != nil {
 		if invalidSizeErr != nil || strings.Contains(err.Error(), "владельца сервера") {
@@ -22609,12 +23315,12 @@ func (a *App) restoreDemoSiteFromSnapshot(ctx context.Context, domain string) er
 	}); err != nil {
 		return err
 	}
-	return a.withServerControlDatabaseWrite(ctx, "demo-snapshot-restored", func(database *sql.DB) error {
+	return a.writeServerControlDatabase(ctx, "demo-snapshot-restored", func(sqlContext context.Context, database *sql.DB) error {
 		demoStore := demo.Store{DB: database}
-		if err := demoStore.RemoveSessionsForDomain(ctx, domain); err != nil {
+		if err := demoStore.RemoveSessionsForDomain(sqlContext, domain); err != nil {
 			return err
 		}
-		return demoStore.MarkContentRestored(ctx, domain, time.Now())
+		return demoStore.MarkContentRestored(sqlContext, domain, time.Now())
 	})
 }
 
@@ -24081,9 +24787,10 @@ func (a *App) verifyPublicTrialCaptcha(r *http.Request) bool {
 		return false
 	}
 	verified := false
+	requestSiteDomain := a.siteDomain(r.Context(), r)
 	err := a.withAccountMailTransaction(r, "trial-preview-captcha", func(transaction *sql.Tx) error {
 		var verifyErr error
-		verified, verifyErr = captcha.Verify(transaction, challengeToken, r.FormValue("captcha"), accountClientIP(r), a.siteDomain(r.Context(), r), "trial_preview", time.Now().UTC())
+		verified, verifyErr = captcha.Verify(transaction, challengeToken, r.FormValue("captcha"), accountClientIP(r), requestSiteDomain, "trial_preview", time.Now().UTC())
 		return verifyErr
 	})
 	return err == nil && verified
@@ -24607,9 +25314,10 @@ func (a *App) publicTrialSiteCaptcha(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	allowed := false
+	requestSiteDomain := a.siteDomain(r.Context(), r)
 	err = a.withAccountMailTransaction(r, "trial-captcha-issue", func(transaction *sql.Tx) error {
 		var saveErr error
-		allowed, saveErr = captcha.Save(transaction, challenge, accountClientIP(r), a.siteDomain(r.Context(), r), "trial_preview", time.Now().UTC())
+		allowed, saveErr = captcha.Save(transaction, challenge, accountClientIP(r), requestSiteDomain, "trial_preview", time.Now().UTC())
 		return saveErr
 	})
 	if err != nil {
@@ -25295,16 +26003,16 @@ func (a *App) cleanupExpiredPublicTrialSite(ctx context.Context, trialSite hosti
 		return
 	}
 	if trialSite.Status == "active" && (a.rawManagedSiteHasAdmin(ctx, domain) || a.registrationDomainClaimed(ctx, domain)) {
-		_ = a.withServerControlDatabaseWrite(ctx, "trial-cleanup-registered", func(database *sql.DB) error {
-			(hostingandsupport.Store{DB: database}).RemoveActivePublicTrialSites(ctx, domain)
+		_ = a.writeServerControlDatabase(ctx, "trial-cleanup-registered", func(sqlContext context.Context, database *sql.DB) error {
+			(hostingandsupport.Store{DB: database}).RemoveActivePublicTrialSites(sqlContext, domain)
 			return nil
 		})
 		return
 	}
 	if trialSite.Status == "private" || trialSite.Status == "email_pending" || trialSite.Status == "email_verified" {
 		claimed := false
-		if err := a.withServerControlDatabaseWrite(ctx, "trial-cleanup-claim", func(database *sql.DB) error {
-			result, updateErr := database.ExecContext(ctx, `UPDATE public_trial_sites SET status='expiring' WHERE id=? AND status IN ('private','email_pending','email_verified') AND delete_after<=?`, trialSite.ID, now.UTC().Format(time.RFC3339))
+		if err := a.writeServerControlDatabase(ctx, "trial-cleanup-claim", func(sqlContext context.Context, database *sql.DB) error {
+			result, updateErr := database.ExecContext(sqlContext, `UPDATE public_trial_sites SET status='expiring' WHERE id=? AND status IN ('private','email_pending','email_verified') AND delete_after<=?`, trialSite.ID, now.UTC().Format(time.RFC3339))
 			if updateErr != nil {
 				return updateErr
 			}
@@ -25332,26 +26040,26 @@ func (a *App) cleanupExpiredPublicTrialSite(ctx context.Context, trialSite hosti
 	}
 	if found {
 		if deleteErr := a.deleteManagedSiteFiles(ctx, row); deleteErr != nil {
-			_ = a.withServerControlDatabaseWrite(ctx, "trial-cleanup-error", func(database *sql.DB) error {
-				(hostingandsupport.Store{DB: database}).SavePublicTrialCleanupError(ctx, trialSite.ID, deleteErr)
+			_ = a.writeServerControlDatabase(ctx, "trial-cleanup-error", func(sqlContext context.Context, database *sql.DB) error {
+				(hostingandsupport.Store{DB: database}).SavePublicTrialCleanupError(sqlContext, trialSite.ID, deleteErr)
 				return nil
 			})
 			log.Printf("expired public trial cleanup failed domain=%s error=%v", domain, deleteErr)
 			return
 		}
 	}
-	if err := a.withServerControlDatabaseWrite(ctx, "trial-cleanup-archive", func(database *sql.DB) error {
+	if err := a.writeServerControlDatabase(ctx, "trial-cleanup-archive", func(sqlContext context.Context, database *sql.DB) error {
 		store := hostingandsupport.Store{DB: database}
-		if _, deleteErr := database.ExecContext(ctx, `DELETE FROM site_service_assignments WHERE domain=?`, domain); deleteErr != nil {
+		if _, deleteErr := database.ExecContext(sqlContext, `DELETE FROM site_service_assignments WHERE domain=?`, domain); deleteErr != nil {
 			return deleteErr
 		}
-		if _, deleteErr := database.ExecContext(ctx, `DELETE FROM server_managers WHERE domain=? AND role<>'owner'`, domain); deleteErr != nil {
+		if _, deleteErr := database.ExecContext(sqlContext, `DELETE FROM server_managers WHERE domain=? AND role<>'owner'`, domain); deleteErr != nil {
 			return deleteErr
 		}
-		if _, err := database.ExecContext(ctx, `DELETE FROM domain_registration_claims WHERE domain=? AND kind='trial'`, domain); err != nil {
+		if _, err := database.ExecContext(sqlContext, `DELETE FROM domain_registration_claims WHERE domain=? AND kind='trial'`, domain); err != nil {
 			return err
 		}
-		return store.ArchivePublicTrialSite(ctx, trialSite.ID, now)
+		return store.ArchivePublicTrialSite(sqlContext, trialSite.ID, now)
 	}); err != nil {
 		log.Printf("expired public trial archive failed domain=%s error=%v", domain, err)
 		return
@@ -25393,19 +26101,19 @@ func (a *App) activatePublicTrialAfterAdminRegistration(ctx context.Context, dom
 	}
 	var sourceURL, pendingAssetsJSON string
 	var paidContinuation int
-	err := a.withServerControlDatabaseWrite(ctx, "public-trial-activate", func(database *sql.DB) error {
+	err := a.writeServerControlDatabase(ctx, "public-trial-activate", func(sqlContext context.Context, database *sql.DB) error {
 		store := hostingandsupport.Store{DB: database}
-		readErr := database.QueryRowContext(ctx, `SELECT source_url,COALESCE(pending_assets_json,''),COALESCE(paid_continuation,0) FROM public_trial_sites WHERE domain=? AND status='active' ORDER BY id DESC LIMIT 1`, domain).Scan(&sourceURL, &pendingAssetsJSON, &paidContinuation)
+		readErr := database.QueryRowContext(sqlContext, `SELECT source_url,COALESCE(pending_assets_json,''),COALESCE(paid_continuation,0) FROM public_trial_sites WHERE domain=? AND status='active' ORDER BY id DESC LIMIT 1`, domain).Scan(&sourceURL, &pendingAssetsJSON, &paidContinuation)
 		if errors.Is(readErr, sql.ErrNoRows) {
 			return nil
 		}
 		if readErr != nil {
 			return readErr
 		}
-		if _, err := database.ExecContext(ctx, `UPDATE public_trial_sites SET status='registered' WHERE domain=? AND status='active'`, domain); err != nil {
+		if _, err := database.ExecContext(sqlContext, `UPDATE public_trial_sites SET status='registered' WHERE domain=? AND status='active'`, domain); err != nil {
 			return err
 		}
-		assignment, found := store.ServiceAssignments(ctx)[domain]
+		assignment, found := store.ServiceAssignments(sqlContext)[domain]
 		if !found {
 			return nil
 		}
@@ -25413,7 +26121,7 @@ func (a *App) activatePublicTrialAfterAdminRegistration(ctx context.Context, dom
 		if workflow == "trial_paid" && paidContinuation == 1 {
 			serviceStatus = "paid_pending"
 		}
-		return store.AssignSite(ctx, domain, assignment.PlanID, serviceStatus)
+		return store.AssignSite(sqlContext, domain, assignment.PlanID, serviceStatus)
 	})
 	if err != nil {
 		log.Printf("public trial activation failed domain=%s: %v", domain, err)
@@ -25429,8 +26137,8 @@ func (a *App) continuePaidPublicTrial(domain, sourceURL, pendingAssetsJSON strin
 	ctx, cancel := context.WithTimeout(contextWithDomain(context.Background(), domain), 24*time.Hour)
 	defer cancel()
 	claimed := false
-	claimErr := a.withServerControlDatabaseWrite(ctx, "paid-trial-import-claim", func(database *sql.DB) error {
-		result, err := database.ExecContext(ctx, `UPDATE public_trial_sites SET status='importing',last_error='' WHERE domain=? AND status='registered' AND paid_continuation=1`, domain)
+	claimErr := a.writeServerControlDatabase(ctx, "paid-trial-import-claim", func(sqlContext context.Context, database *sql.DB) error {
+		result, err := database.ExecContext(sqlContext, `UPDATE public_trial_sites SET status='importing',last_error='' WHERE domain=? AND status='registered' AND paid_continuation=1`, domain)
 		if err != nil {
 			return err
 		}
@@ -25534,8 +26242,8 @@ func (a *App) continuePaidPublicTrial(domain, sourceURL, pendingAssetsJSON strin
 			a.recordPaidTrialImportFailure(domain, marshalErr)
 			return
 		}
-		if err := a.withServerControlDatabaseWrite(ctx, "paid-trial-assets-progress", func(database *sql.DB) error {
-			_, updateErr := database.ExecContext(ctx, `UPDATE public_trial_sites SET pending_assets_json=? WHERE domain=? AND status='importing'`, string(remainingJSON), domain)
+		if err := a.writeServerControlDatabase(ctx, "paid-trial-assets-progress", func(sqlContext context.Context, database *sql.DB) error {
+			_, updateErr := database.ExecContext(sqlContext, `UPDATE public_trial_sites SET pending_assets_json=? WHERE domain=? AND status='importing'`, string(remainingJSON), domain)
 			return updateErr
 		}); err != nil {
 			a.recordPaidTrialImportFailure(domain, err)
@@ -25553,19 +26261,19 @@ func (a *App) continuePaidPublicTrial(domain, sourceURL, pendingAssetsJSON strin
 		serviceStatus = "paid"
 	}
 	startedAt := time.Now().UTC().Format(time.RFC3339)
-	if err := a.withServerControlDatabaseWrite(ctx, "paid-trial-complete", func(database *sql.DB) error {
+	if err := a.writeServerControlDatabase(ctx, "paid-trial-complete", func(sqlContext context.Context, database *sql.DB) error {
 		store := hostingandsupport.Store{DB: database}
-		assignment, assignmentFound := store.ServiceAssignments(ctx)[domain]
+		assignment, assignmentFound := store.ServiceAssignments(sqlContext)[domain]
 		if !assignmentFound {
 			return errors.New("site service assignment is missing")
 		}
-		if err := store.AssignSite(ctx, domain, assignment.PlanID, serviceStatus); err != nil {
+		if err := store.AssignSite(sqlContext, domain, assignment.PlanID, serviceStatus); err != nil {
 			return err
 		}
-		if _, err := database.ExecContext(ctx, `UPDATE site_service_assignments SET notes=? WHERE domain=?`, startedAt, domain); err != nil {
+		if _, err := database.ExecContext(sqlContext, `UPDATE site_service_assignments SET notes=? WHERE domain=?`, startedAt, domain); err != nil {
 			return err
 		}
-		_, err := database.ExecContext(ctx, `UPDATE public_trial_sites SET status='registered',paid_continuation=0,last_error='' WHERE domain=? AND status='importing'`, domain)
+		_, err := database.ExecContext(sqlContext, `UPDATE public_trial_sites SET status='registered',paid_continuation=0,last_error='' WHERE domain=? AND status='importing'`, domain)
 		return err
 	}); err != nil {
 		a.recordPaidTrialImportFailure(domain, err)
@@ -25579,8 +26287,8 @@ func (a *App) recordPaidTrialImportFailure(domain string, importErr error) {
 	if strings.Contains(importErr.Error(), "site quota exceeded") || strings.Contains(importErr.Error(), "hosting plan cannot hold") {
 		importErr = errors.New("hosting_limit_exceeded")
 	}
-	_ = a.withServerControlDatabaseWrite(context.Background(), "paid-trial-import-failure", func(database *sql.DB) error {
-		_, err := database.ExecContext(context.Background(), `UPDATE public_trial_sites SET status='registered',last_error=? WHERE domain=? AND status='importing'`, importErr.Error(), domain)
+	_ = a.writeServerControlDatabase(context.Background(), "paid-trial-import-failure", func(sqlContext context.Context, database *sql.DB) error {
+		_, err := database.ExecContext(sqlContext, `UPDATE public_trial_sites SET status='registered',last_error=? WHERE domain=? AND status='importing'`, importErr.Error(), domain)
 		return err
 	})
 }
@@ -25609,11 +26317,11 @@ func (a *App) resumeInterruptedPaidTrials(ctx context.Context) {
 		pendingAssetsJSON string
 	}
 	pending := make([]pendingImport, 0)
-	err := a.withServerControlDatabaseWrite(ctx, "recover-paid-trial-imports", func(database *sql.DB) error {
-		if _, err := database.ExecContext(ctx, `UPDATE public_trial_sites SET status='registered' WHERE status='importing' AND paid_continuation=1`); err != nil {
+	err := a.writeServerControlDatabase(ctx, "recover-paid-trial-imports", func(sqlContext context.Context, database *sql.DB) error {
+		if _, err := database.ExecContext(sqlContext, `UPDATE public_trial_sites SET status='registered' WHERE status='importing' AND paid_continuation=1`); err != nil {
 			return err
 		}
-		rows, err := database.QueryContext(ctx, `SELECT domain,source_url,COALESCE(pending_assets_json,'') FROM public_trial_sites WHERE status='registered' AND paid_continuation=1`)
+		rows, err := database.QueryContext(sqlContext, `SELECT domain,source_url,COALESCE(pending_assets_json,'') FROM public_trial_sites WHERE status='registered' AND paid_continuation=1`)
 		if err != nil {
 			return err
 		}
@@ -29078,12 +29786,28 @@ func (a *App) expensesPage(w http.ResponseWriter, r *http.Request) {
 	}
 	status := ""
 	if r.Method == http.MethodPost {
-		status = a.handleExpensesAction(r)
+		var actionErr error
+		_ = r.ParseMultipartForm(8 << 20)
+		action := r.FormValue("billing_action")
+		if action == "registration_settings" || action == "settings" {
+			status, actionErr = a.saveRegistrationSettingsAction(r, action)
+		} else {
+			status = a.handleExpensesAction(r)
+		}
+		if actionErr != nil && !errors.Is(actionErr, errRegistrationSettingsInvalid) {
+			status = a.registrationSettingsUnavailable(w, r, actionErr)
+			if !expensesActionWantsJSON(r) {
+				http.Error(w, status, http.StatusServiceUnavailable)
+				return
+			}
+		}
 		a.refreshHostingAndSupportPanel()
 		if expensesActionWantsJSON(r) {
 			saved := expensesActionStatusWasSaved(r, status)
 			w.Header().Set("Content-Type", "application/json")
-			if !saved {
+			if actionErr != nil && !errors.Is(actionErr, errRegistrationSettingsInvalid) {
+				w.WriteHeader(http.StatusServiceUnavailable)
+			} else if !saved {
 				w.WriteHeader(http.StatusBadRequest)
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"status": status, "saved": saved})
@@ -29096,6 +29820,7 @@ func (a *App) expensesPage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	view["Status"] = status
+	view["ShowControlDiagnostics"] = a.controlIncidents != nil && a.updateAuthorized(r)
 	updateAllowed := view["CanConfigurePublicIPs"] == true
 	view["ShowProfiler"] = a.profiler != nil && updateAllowed
 	if updateAllowed && view["SelectedServerSection"] == "updates" && view["SelectedServerLocal"] == true {
@@ -29299,14 +30024,7 @@ func (a *App) startBillingInvoiceProcess(stop <-chan struct{}) chan billingInvoi
 			if !found {
 				return
 			}
-			err := a.withServerControlDatabaseWrite(context.Background(), "automatic-billing", func(database *sql.DB) error {
-				a.runAutomaticBillingOnce(context.Background(), hostingandsupport.Store{DB: database}, snapshot, time.Now().UTC())
-				return nil
-			})
-			if err != nil {
-				log.Printf("automatic billing database unavailable: %v", err)
-				return
-			}
+			a.billAndDeliverInvoices(stop, snapshot, time.Now().UTC())
 			a.refreshHostingAndSupportPanel()
 		}
 		for {
@@ -29323,7 +30041,62 @@ func (a *App) startBillingInvoiceProcess(stop <-chan struct{}) chan billingInvoi
 	return requests
 }
 
-func (a *App) runAutomaticBillingOnce(ctx context.Context, store hostingandsupport.Store, snapshot hostingAndSupportPanelSnapshot, now time.Time) {
+type automaticInvoiceDelivery struct {
+	invoiceID int
+	message   mailout.Message
+}
+
+// Delivery waits for a new outbox write, so it must run after the invoice writer responds.
+func (a *App) billAndDeliverInvoices(stop <-chan struct{}, snapshot hostingAndSupportPanelSnapshot, now time.Time) {
+	var deliveries []automaticInvoiceDelivery
+	err := a.writeServerControlDatabaseProgress(context.Background(), "automatic-billing", func(sqlContext context.Context, database *sql.DB, report func(string, int, int)) error {
+		deliveries = a.prepareAutomaticInvoices(sqlContext, hostingandsupport.Store{DB: database}, snapshot, now, report)
+		return sqlContext.Err()
+	})
+	if err != nil {
+		log.Printf("automatic billing database unavailable: %v", err)
+	}
+	for _, delivery := range deliveries {
+		select {
+		case <-stop:
+			return
+		default:
+		}
+		mailContext, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		go func() {
+			select {
+			case <-stop:
+				cancel()
+			case <-mailContext.Done():
+			}
+		}()
+		status, detail := a.deliverAutomaticInvoice(mailContext, delivery.message)
+		cancel()
+		if err := a.writeServerControlDatabase(context.Background(), "automatic-invoice-delivery", func(sqlContext context.Context, database *sql.DB) error {
+			return (hostingandsupport.Store{DB: database}).MarkInvoiceDelivery(sqlContext, delivery.invoiceID, status, detail)
+		}); err != nil {
+			log.Printf("automatic invoice delivery status could not be saved invoice=%d: %v", delivery.invoiceID, err)
+		}
+	}
+}
+
+func (a *App) deliverAutomaticInvoice(ctx context.Context, message mailout.Message) (string, string) {
+	if err := a.enqueueEmail(ctx, message); err != nil {
+		return "error", mailmonitor.SafeError(err)
+	}
+	if a.durableMailTasks != nil {
+		return mailout.StatusPending, ""
+	}
+	return mailout.StatusSent, ""
+}
+
+func (a *App) prepareAutomaticInvoices(ctx context.Context, store hostingandsupport.Store, snapshot hostingAndSupportPanelSnapshot, now time.Time, progress ...func(string, int, int)) []automaticInvoiceDelivery {
+	report := func(string, int, int) {}
+	if len(progress) > 0 {
+		report = progress[0]
+	}
+	processed := 0
+	var deliveries []automaticInvoiceDelivery
 	groups := make(map[string]*billingInvoiceGroup)
 	addSite := func(installationID string, serverName string, policy expenses.ServerPolicy, site billingServerSite, allocation expenses.SiteAllocation) {
 		if site.isDemo {
@@ -29449,6 +30222,8 @@ func (a *App) runAutomaticBillingOnce(ctx context.Context, store hostingandsuppo
 		}
 		allocations := expenses.AllocateMonthlyExpense(policy, expenseSites)
 		for siteIndex, site := range sites {
+			processed++
+			report("billing-sites", processed, 0)
 			allocation := allocations.Sites[fmt.Sprintf("%s\x00%06d", normalizeDomainName(site.domain), siteIndex)]
 			addSite(installationID, serverName, policy, site, allocation)
 		}
@@ -29482,7 +30257,10 @@ func (a *App) runAutomaticBillingOnce(ctx context.Context, store hostingandsuppo
 		}
 		processServer(hosting.InstallationID, serverName, hosting.ExpensePolicy, remoteSites)
 	}
+	completedGroups := 0
 	for _, group := range groups {
+		report("billing-invoices", completedGroups, len(groups))
+		completedGroups++
 		if !group.hasPaidSite || group.amountMinor <= 0 || len(group.lines) == 0 {
 			continue
 		}
@@ -29531,16 +30309,9 @@ func (a *App) runAutomaticBillingOnce(ctx context.Context, store hostingandsuppo
 		invoiceURL := billingPublicURL(snapshot.MainDomain, "hosting_invoice", createdInvoice.PublicToken)
 		scheduleURL := billingPublicURL(snapshot.MainDomain, "billing_schedule", scheduleToken)
 		message := billingInvoiceEmailMessage(a.emailFromAddress(snapshot.MainDomain), createdInvoice, invoiceURL, scheduleURL)
-		if enqueueErr := a.enqueueEmail(ctx, message); enqueueErr != nil {
-			_ = store.MarkInvoiceDelivery(ctx, createdInvoice.ID, "error", enqueueErr.Error())
-			continue
-		}
-		deliveryStatus := mailout.StatusSent
-		if a.durableMailTasks != nil {
-			deliveryStatus = mailout.StatusPending
-		}
-		_ = store.MarkInvoiceDelivery(ctx, createdInvoice.ID, deliveryStatus, "")
+		deliveries = append(deliveries, automaticInvoiceDelivery{invoiceID: createdInvoice.ID, message: message})
 	}
+	return deliveries
 }
 
 func billingCustomerInvoiceDue(customer hostingandsupport.BillingCustomer, now time.Time) bool {
@@ -29617,8 +30388,8 @@ func (a *App) saveHostingAndSupportPanelSnapshot(snapshot hostingAndSupportPanel
 	if err != nil {
 		return err
 	}
-	return a.withServerControlDatabaseWrite(context.Background(), "expenses-snapshot-save", func(database *sql.DB) error {
-		return (hostingandsupport.Store{DB: database}).SavePanelSnapshot(context.Background(), hostingandsupport.PanelSnapshotRecord{
+	return a.writeServerControlDatabase(context.Background(), "expenses-snapshot-save", func(sqlContext context.Context, database *sql.DB) error {
+		return (hostingandsupport.Store{DB: database}).SavePanelSnapshot(sqlContext, hostingandsupport.PanelSnapshotRecord{
 			Version: hostingAndSupportPanelSnapshotVersion, PayloadJSON: string(payload), BuiltAt: snapshot.BuiltAt,
 		})
 	})
@@ -29667,8 +30438,8 @@ func (a *App) hostingAndSupportMainDomain(ctx context.Context) string {
 	}
 	domain, email, found := a.firstExistingSiteAdmin(ctx)
 	if found {
-		_ = a.withServerControlDatabaseWrite(ctx, "hosting-promote-owner", func(database *sql.DB) error {
-			(hostingandsupport.Store{DB: database}).PromoteOwnerIfMissing(ctx, domain, email)
+		_ = a.writeServerControlDatabase(ctx, "hosting-promote-owner", func(sqlContext context.Context, database *sql.DB) error {
+			(hostingandsupport.Store{DB: database}).PromoteOwnerIfMissing(sqlContext, domain, email)
 			return nil
 		})
 		return normalizeHostingAndSupportMainDomain(domain)
@@ -29718,10 +30489,6 @@ func expensesActionStatusWasSaved(r *http.Request, status string) bool {
 func (a *App) handleExpensesAction(r *http.Request) string {
 	_ = r.ParseMultipartForm(8 << 20)
 	switch strings.TrimSpace(r.FormValue("billing_action")) {
-	case "settings":
-		return a.saveHostingAndSupportSettingsFromForm(r)
-	case "registration_settings":
-		return a.saveHostingAndSupportRegistrationSettingsFromForm(r)
 	case "service_mail_settings":
 		return a.saveHostingAndSupportServiceMailSettingsFromForm(r)
 	case "billing_customer_schedule":
@@ -29817,18 +30584,18 @@ func (a *App) saveServerExpensePolicyFromForm(r *http.Request) string {
 		return translationOrDefault(translations, "expenses_server_policy_invalid", "Check the server expense settings.")
 	}
 	var savedPolicy expenses.ServerPolicy
-	err := a.withServerControlDatabaseWrite(r.Context(), "save-expense-policy", func(database *sql.DB) error {
+	err := a.writeServerControlDatabase(r.Context(), "save-expense-policy", func(sqlContext context.Context, database *sql.DB) error {
 		store := hostingandsupport.Store{DB: database}
 		if monetizationMode == "disabled" {
 			// Turning billing off must not depend on hidden required tariff
 			// controls, nor overwrite the pricing to restore on opt-in.
-			if previous, found := store.ServerExpensePolicy(r.Context(), "local", int64(diskTotalBytes)); found {
+			if previous, found := store.ServerExpensePolicy(sqlContext, "local", int64(diskTotalBytes)); found {
 				policy = previous
 			}
 			policy.MonetizationMode = "disabled"
 		}
 		var saveErr error
-		savedPolicy, saveErr = store.SaveServerExpensePolicy(r.Context(), policy)
+		savedPolicy, saveErr = store.SaveServerExpensePolicy(sqlContext, policy)
 		return saveErr
 	})
 	if err != nil {
@@ -29850,8 +30617,8 @@ func (a *App) saveBillingCustomerScheduleFromForm(r *http.Request) string {
 	invoiceDay, _ := strconv.Atoi(strings.TrimSpace(r.FormValue("invoice_day")))
 	paymentTermDays, _ := strconv.Atoi(strings.TrimSpace(r.FormValue("payment_term_days")))
 	timezone := strings.TrimSpace(r.FormValue("timezone"))
-	if err := a.withServerControlDatabaseWrite(r.Context(), "save-billing-schedule", func(database *sql.DB) error {
-		return (hostingandsupport.Store{DB: database}).SaveBillingCustomerSchedule(r.Context(), customerID, invoiceDay, paymentTermDays, timezone)
+	if err := a.writeServerControlDatabase(r.Context(), "save-billing-schedule", func(sqlContext context.Context, database *sql.DB) error {
+		return (hostingandsupport.Store{DB: database}).SaveBillingCustomerSchedule(sqlContext, customerID, invoiceDay, paymentTermDays, timezone)
 	}); err != nil {
 		return err.Error()
 	}
@@ -29870,13 +30637,13 @@ func (a *App) saveSitebrushCommissionFromForm(r *http.Request) string {
 		return translationOrDefault(translationsForRequest(r), "billing_commission_invalid", "Commission is invalid.")
 	}
 	commissionBPS := int(math.Round(commissionPercent * 100))
-	err = a.withServerControlDatabaseWrite(r.Context(), "save-sitebrush-commission", func(database *sql.DB) error {
+	err = a.writeServerControlDatabase(r.Context(), "save-sitebrush-commission", func(sqlContext context.Context, database *sql.DB) error {
 		store := hostingandsupport.Store{DB: database}
-		ownerDomain, ownerFound := store.OwnerDomain(r.Context())
+		ownerDomain, ownerFound := store.OwnerDomain(sqlContext)
 		if !ownerFound || normalizeDomainName(ownerDomain) != "sitebrush.com" {
 			return errors.New(translationOrDefault(translationsForRequest(r), "billing_commission_central_only", "Commission can only be changed on sitebrush.com."))
 		}
-		return store.SaveSitebrushCommissionBPS(r.Context(), commissionBPS)
+		return store.SaveSitebrushCommissionBPS(sqlContext, commissionBPS)
 	})
 	if err != nil {
 		return err.Error()
@@ -30028,8 +30795,8 @@ func (a *App) collectHostingAndSupportPanelSnapshot(ctx context.Context, control
 	}
 	// Demo cleanup needs the complete inventory to protect real customers.
 	if len(unavailable) == 0 {
-		if purgeErr := a.withServerControlDatabaseWrite(ctx, "purge-demo-billing", func(database *sql.DB) error {
-			return (hostingandsupport.Store{DB: database}).PurgeDemoBilling(ctx, demoDomains, demoEmails, protectedEmails)
+		if purgeErr := a.writeServerControlDatabaseProgress(ctx, "purge-demo-billing", func(sqlContext context.Context, database *sql.DB, report func(string, int, int)) error {
+			return (hostingandsupport.Store{DB: database}).PurgeDemoBilling(sqlContext, demoDomains, demoEmails, protectedEmails, report)
 		}); purgeErr != nil {
 			return hostingAndSupportPanelSnapshot{}, purgeErr
 		}
@@ -30109,8 +30876,8 @@ func (a *App) collectHostingAndSupportPanelSnapshot(ctx context.Context, control
 	})
 	servers := hostingandsupport.BuildServerViews(localServer, clientHostings, invoices, CompileVersion)
 	clients := a.hostingAndSupportClients(ctx, hostingandsupport.Store{}, siteRows, nil, nil, clientHostings, invoices, commissionBPS, ownerEmails)
-	if err := a.withServerControlDatabaseWrite(ctx, "expenses-snapshot-billing-customers", func(database *sql.DB) error {
-		a.enrichHostingAndSupportClientsWithBilling(ctx, hostingandsupport.Store{DB: database}, clients)
+	if err := a.writeServerControlDatabase(ctx, "expenses-snapshot-billing-customers", func(sqlContext context.Context, database *sql.DB) error {
+		a.enrichHostingAndSupportClientsWithBilling(sqlContext, hostingandsupport.Store{DB: database}, clients)
 		return nil
 	}); err != nil {
 		return hostingAndSupportPanelSnapshot{}, err
@@ -30382,6 +31149,9 @@ func (a *App) hostingAndSupportPanelView(r *http.Request, snapshot hostingAndSup
 			expenseServers[serverIndex].MailPagination = pagination
 			mailFilter.Offset = (pagination.Page - 1) * 50
 			expenseServers[serverIndex].MailOperations, _, err = store.Journal(r.Context(), mailFilter)
+			for index := range expenseServers[serverIndex].MailOperations {
+				expenseServers[serverIndex].MailOperations[index].PrepareDeliveryView()
+			}
 			if err != nil {
 				return err
 			}
@@ -31960,35 +32730,47 @@ func siteAdminEmailsFromDatabase(ctx context.Context, database *sql.DB, domain s
 	return emails
 }
 
-func (a *App) saveHostingAndSupportSettingsFromForm(r *http.Request) string {
-	// Legacy combined form follows the same registration owner boundary.
-	// Disabling registration must not re-enable demo in a second step.
-	status := a.saveHostingAndSupportRegistrationSettingsFromForm(r)
-	if status != translationOrDefault(translationsForRequest(r), "billing_status_settings_saved", "Billing settings saved.") {
-		return status
+var errRegistrationSettingsInvalid = errors.New("invalid registration settings")
+
+func (a *App) registrationSettingsUnavailable(w http.ResponseWriter, r *http.Request, err error) string {
+	id := randomAccessToken()
+	w.Header().Set("X-Request-ID", id)
+	snapshot := a.controlDatabase.writerProgress(r.Context().Done())
+	reason := "database_error"
+	switch {
+	case errors.Is(err, errDatabaseQueueFull):
+		reason = "queue_full"
+	case errors.Is(err, errControlWriterRecovering):
+		reason = "writer_recovering"
+	case isTransientSiteDatabaseLock(err):
+		reason = "sqlite_busy"
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		reason = "operation_cancelled"
 	}
-	if r.FormValue("auto_registration_enabled") != "1" {
-		return status
+	detail := fmt.Sprintf("domain=%s requested=%t reason=%s queued=%d/%d active=%s phase=%s progress=%d/%d last_progress=%s", domainFromRequest(r), r.FormValue("auto_registration_enabled") == "1", reason, snapshot.Queued, snapshot.Capacity, snapshot.Operation, snapshot.Phase, snapshot.Done, snapshot.Total, snapshot.Advanced.Format(time.RFC3339))
+	a.recordControlIncident(id, "save-registration-settings", detail)
+	if preferredLanguageCode(r.Header.Get("Accept-Language")) == "ru" {
+		return "Сохранение настроек временно недоступно. Повторите попытку. Номер ошибки " + id
 	}
-	return a.saveHostingAndSupportDemoSettings(r)
+	return "Settings could not be saved. Try again. Error ID " + id
 }
 
-func (a *App) saveHostingAndSupportRegistrationSettingsFromForm(r *http.Request) string {
-	if err := a.withServerControlDatabaseWrite(r.Context(), "save-registration-settings", func(database *sql.DB) error {
+func (a *App) saveRegistrationSettingsAction(r *http.Request, action string) (string, error) {
+	if err := a.writeServerControlDatabase(r.Context(), "save-registration-settings", func(sqlContext context.Context, database *sql.DB) error {
 		store := hostingandsupport.Store{DB: database}
-		limits := store.SiteSizeLimits(r.Context())
+		limits := store.SiteSizeLimits(sqlContext)
 		var err error
 		limits.Registration, err = parseCreationSize(r.FormValue("registration_max_site_size"), limits.Registration)
 		if err != nil {
-			return err
+			return fmt.Errorf("%w: %v", errRegistrationSettingsInvalid, err)
 		}
 		limits.TestDrive, err = parseCreationSize(r.FormValue("public_trial_max_site_size"), limits.TestDrive)
 		if err != nil {
-			return err
+			return fmt.Errorf("%w: %v", errRegistrationSettingsInvalid, err)
 		}
-		return store.SaveRegistrationSettingsWithLimits(r.Context(), r.FormValue("auto_registration_enabled") == "1", r.FormValue("public_trial_enabled") == "1", limits)
+		return store.SaveRegistrationSettingsWithLimits(sqlContext, r.FormValue("auto_registration_enabled") == "1", r.FormValue("public_trial_enabled") == "1", limits)
 	}); err != nil {
-		return err.Error()
+		return err.Error(), err
 	}
 	a.invalidatePublicTrialAvailability()
 	// Public demo state is channel-owned. Refresh it after the policy commit;
@@ -32001,12 +32783,15 @@ func (a *App) saveHostingAndSupportRegistrationSettingsFromForm(r *http.Request)
 			}
 		}
 	}
-	return translationOrDefault(translationsForRequest(r), "billing_status_settings_saved", "Billing settings saved.")
+	if action == "settings" && r.FormValue("auto_registration_enabled") == "1" {
+		return a.saveHostingAndSupportDemoSettings(r), nil
+	}
+	return translationOrDefault(translationsForRequest(r), "billing_status_settings_saved", "Billing settings saved."), nil
 }
 
 func (a *App) saveHostingAndSupportServiceMailSettingsFromForm(r *http.Request) string {
-	if err := a.withServerControlDatabaseWrite(r.Context(), "save-service-mail-settings", func(database *sql.DB) error {
-		return (hostingandsupport.Store{DB: database}).SaveServiceMailSettings(r.Context(), r.FormValue("service_mail_relay_enabled") == "1")
+	if err := a.writeServerControlDatabase(r.Context(), "save-service-mail-settings", func(sqlContext context.Context, database *sql.DB) error {
+		return (hostingandsupport.Store{DB: database}).SaveServiceMailSettings(sqlContext, r.FormValue("service_mail_relay_enabled") == "1")
 	}); err != nil {
 		return err.Error()
 	}
@@ -32024,8 +32809,8 @@ func (a *App) generateSitebrushComKeyFromForm(r *http.Request) string {
 	if err != nil {
 		return err.Error()
 	}
-	if err := a.withServerControlDatabaseWrite(r.Context(), "save-sitebrush-key", func(database *sql.DB) error {
-		_, saveErr := (hostingandsupport.Store{DB: database}).SaveSitebrushComKey(r.Context(), publicKeyText, privateKeyPath)
+	if err := a.writeServerControlDatabase(r.Context(), "save-sitebrush-key", func(sqlContext context.Context, database *sql.DB) error {
+		_, saveErr := (hostingandsupport.Store{DB: database}).SaveSitebrushComKey(sqlContext, publicKeyText, privateKeyPath)
 		return saveErr
 	}); err != nil {
 		return err.Error()
@@ -32093,8 +32878,8 @@ func (a *App) migrateLegacySitebrushComPrivateKey(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return a.withServerControlDatabaseWrite(ctx, "migrate-sitebrush-key-save", func(database *sql.DB) error {
-		_, saveErr := (hostingandsupport.Store{DB: database}).SaveSitebrushComKey(ctx, publicKeyText, privateKeyPath)
+	return a.writeServerControlDatabase(ctx, "migrate-sitebrush-key-save", func(sqlContext context.Context, database *sql.DB) error {
+		_, saveErr := (hostingandsupport.Store{DB: database}).SaveSitebrushComKey(sqlContext, publicKeyText, privateKeyPath)
 		return saveErr
 	})
 }
@@ -32109,8 +32894,8 @@ func (a *App) blockServiceMailInstallationFromForm(r *http.Request) string {
 	if installationID == "" {
 		return translationOrDefault(translations, "billing_service_mail_status_installation_required", "Service mail installation is not selected.")
 	}
-	if err := a.withServerControlDatabaseWrite(r.Context(), "block-service-mail-installation", func(database *sql.DB) error {
-		return (hostingandsupport.Store{DB: database}).SetServiceMailInstallationBlocked(r.Context(), installationID, true)
+	if err := a.writeServerControlDatabase(r.Context(), "block-service-mail-installation", func(sqlContext context.Context, database *sql.DB) error {
+		return (hostingandsupport.Store{DB: database}).SetServiceMailInstallationBlocked(sqlContext, installationID, true)
 	}); err != nil {
 		return err.Error()
 	}
@@ -32123,8 +32908,8 @@ func (a *App) unblockServiceMailInstallationFromForm(r *http.Request) string {
 	if installationID == "" {
 		return translationOrDefault(translations, "billing_service_mail_status_installation_required", "Service mail installation is not selected.")
 	}
-	if err := a.withServerControlDatabaseWrite(r.Context(), "unblock-service-mail-installation", func(database *sql.DB) error {
-		return (hostingandsupport.Store{DB: database}).SetServiceMailInstallationBlocked(r.Context(), installationID, false)
+	if err := a.writeServerControlDatabase(r.Context(), "unblock-service-mail-installation", func(sqlContext context.Context, database *sql.DB) error {
+		return (hostingandsupport.Store{DB: database}).SetServiceMailInstallationBlocked(sqlContext, installationID, false)
 	}); err != nil {
 		return err.Error()
 	}
@@ -32133,8 +32918,8 @@ func (a *App) unblockServiceMailInstallationFromForm(r *http.Request) string {
 
 func (a *App) addServiceMailBlockFromForm(r *http.Request) string {
 	translations := translationsForRequest(r)
-	if err := a.withServerControlDatabaseWrite(r.Context(), "add-service-mail-block", func(database *sql.DB) error {
-		return (hostingandsupport.Store{DB: database}).CreateServiceMailBlock(r.Context(), r.FormValue("scope"), r.FormValue("value"), r.FormValue("reason"))
+	if err := a.writeServerControlDatabase(r.Context(), "add-service-mail-block", func(sqlContext context.Context, database *sql.DB) error {
+		return (hostingandsupport.Store{DB: database}).CreateServiceMailBlock(sqlContext, r.FormValue("scope"), r.FormValue("value"), r.FormValue("reason"))
 	}); err != nil {
 		return err.Error()
 	}
@@ -32147,8 +32932,8 @@ func (a *App) deleteServiceMailBlockFromForm(r *http.Request) string {
 	if blockID <= 0 {
 		return translationOrDefault(translations, "billing_service_mail_status_block_required", "Service mail block is not selected.")
 	}
-	if err := a.withServerControlDatabaseWrite(r.Context(), "delete-service-mail-block", func(database *sql.DB) error {
-		return (hostingandsupport.Store{DB: database}).DeleteServiceMailBlock(r.Context(), blockID)
+	if err := a.writeServerControlDatabase(r.Context(), "delete-service-mail-block", func(sqlContext context.Context, database *sql.DB) error {
+		return (hostingandsupport.Store{DB: database}).DeleteServiceMailBlock(sqlContext, blockID)
 	}); err != nil {
 		return err.Error()
 	}
@@ -32167,8 +32952,8 @@ func (a *App) deleteServiceMailEventsFromForm(r *http.Request) string {
 	if len(eventIDs) == 0 {
 		return translationOrDefault(translations, "billing_service_mail_status_events_required", "Select service mail log rows first.")
 	}
-	if err := a.withServerControlDatabaseWrite(r.Context(), "delete-service-mail-events", func(database *sql.DB) error {
-		return (hostingandsupport.Store{DB: database}).DeleteServiceMailEvents(r.Context(), eventIDs)
+	if err := a.writeServerControlDatabase(r.Context(), "delete-service-mail-events", func(sqlContext context.Context, database *sql.DB) error {
+		return (hostingandsupport.Store{DB: database}).DeleteServiceMailEvents(sqlContext, eventIDs)
 	}); err != nil {
 		return err.Error()
 	}
@@ -32233,21 +33018,21 @@ func (a *App) saveHostingAndSupportDemoSettings(r *http.Request) string {
 			}
 		}
 	}
-	err = a.withServerControlDatabaseWrite(r.Context(), "save-demo-settings", func(database *sql.DB) error {
+	err = a.writeServerControlDatabase(r.Context(), "save-demo-settings", func(sqlContext context.Context, database *sql.DB) error {
 		store := demo.Store{DB: database}
-		if !sameDemoSiteSettings(store.Settings(r.Context()), previousDemoSettings) {
+		if !sameDemoSiteSettings(store.Settings(sqlContext), previousDemoSettings) {
 			return errors.New("demo settings changed; reload and retry")
 		}
 		// Registration and owner assignment can change while this request waits.
-		if demoEnabled && !(hostingandsupport.Store{DB: database}).AutomaticRegistrationAllowed(r.Context()) {
+		if demoEnabled && !(hostingandsupport.Store{DB: database}).AutomaticRegistrationAllowed(sqlContext) {
 			return errors.New("public demo requires self-registration to be enabled")
 		}
 		if demoDomain != "" {
-			if ownerDomain, found := (hostingandsupport.Store{DB: database}).OwnerDomain(r.Context()); found && normalizeDomainName(ownerDomain) == demoDomain {
+			if ownerDomain, found := (hostingandsupport.Store{DB: database}).OwnerDomain(sqlContext); found && normalizeDomainName(ownerDomain) == demoDomain {
 				return errors.New(translationOrDefault(translations, "billing_status_demo_owner_blocked", "The owner site cannot be used as the public demo site."))
 			}
 		}
-		return store.SaveSettingsWithLimit(r.Context(), demoDomain, demoSourceURL, demoCopyWholeSite, demoEnabled, demoLimitBytes)
+		return store.SaveSettingsWithLimit(sqlContext, demoDomain, demoSourceURL, demoCopyWholeSite, demoEnabled, demoLimitBytes)
 	})
 	if err != nil {
 		return err.Error()
@@ -32259,8 +33044,8 @@ func (a *App) saveHostingAndSupportDemoSettings(r *http.Request) string {
 			if err := a.deleteDemoManagedSiteWithoutBackup(r.Context(), disabledDemoDomain); err != nil {
 				return err.Error()
 			}
-			_ = a.withServerControlDatabaseWrite(r.Context(), "disable-demo-sessions", func(database *sql.DB) error {
-				return (demo.Store{DB: database}).RemoveSessionsForDomain(r.Context(), disabledDemoDomain)
+			_ = a.writeServerControlDatabase(r.Context(), "disable-demo-sessions", func(sqlContext context.Context, database *sql.DB) error {
+				return (demo.Store{DB: database}).RemoveSessionsForDomain(sqlContext, disabledDemoDomain)
 			})
 			_ = a.removeInsideStorage(a.demoSiteSnapshotPath(disabledDemoDomain))
 		}
@@ -32432,16 +33217,16 @@ func (a *App) approveSiteRegistrationRequestFromForm(r *http.Request) string {
 	if planIsFree(plan) {
 		serviceStatus = "free"
 	}
-	if err := a.withServerControlDatabaseWrite(r.Context(), "approve-site-request-finish", func(database *sql.DB) error {
+	if err := a.writeServerControlDatabase(r.Context(), "approve-site-request-finish", func(sqlContext context.Context, database *sql.DB) error {
 		store := hostingandsupport.Store{DB: database}
-		currentRequest, found := store.SiteRequestByID(r.Context(), requestID)
+		currentRequest, found := store.SiteRequestByID(sqlContext, requestID)
 		if !found || currentRequest.Status != "pending" {
 			return errors.New(translationOrDefault(translations, "billing_status_request_already_processed", "This request has already been processed."))
 		}
-		if assignErr := store.AssignSite(r.Context(), siteRequest.Domain, plan.ID, serviceStatus); assignErr != nil {
+		if assignErr := store.AssignSite(sqlContext, siteRequest.Domain, plan.ID, serviceStatus); assignErr != nil {
 			return assignErr
 		}
-		return store.UpdateSiteRequestStatus(r.Context(), requestID, "approved", ownerMessage)
+		return store.UpdateSiteRequestStatus(sqlContext, requestID, "approved", ownerMessage)
 	}); err != nil {
 		return err.Error()
 	}
@@ -32471,18 +33256,18 @@ func (a *App) rejectSiteRegistrationRequestFromForm(r *http.Request) string {
 	}
 	var siteRequest hostingandsupport.SiteRequest
 	var plan hostingandsupport.Plan
-	err := a.withServerControlDatabaseWrite(r.Context(), "reject-site-request", func(database *sql.DB) error {
+	err := a.writeServerControlDatabase(r.Context(), "reject-site-request", func(sqlContext context.Context, database *sql.DB) error {
 		store := hostingandsupport.Store{DB: database}
 		var found bool
-		siteRequest, found = store.SiteRequestByID(r.Context(), requestID)
+		siteRequest, found = store.SiteRequestByID(sqlContext, requestID)
 		if !found {
 			return errors.New(translationOrDefault(translations, "billing_status_request_not_found", "Request was not found."))
 		}
 		if siteRequest.Status != "pending" {
 			return errors.New(translationOrDefault(translations, "billing_status_request_already_processed", "This request has already been processed."))
 		}
-		plan, _ = store.PlanByID(r.Context(), siteRequest.PlanID)
-		return store.UpdateSiteRequestStatus(r.Context(), requestID, "rejected", ownerMessage)
+		plan, _ = store.PlanByID(sqlContext, siteRequest.PlanID)
+		return store.UpdateSiteRequestStatus(sqlContext, requestID, "rejected", ownerMessage)
 	})
 	if err != nil {
 		return err.Error()
@@ -32604,8 +33389,8 @@ func (a *App) updateManagedSiteFromForm(r *http.Request) string {
 			return err.Error()
 		}
 	}
-	if err := a.withServerControlDatabaseWrite(r.Context(), "update-site-assignment", func(database *sql.DB) error {
-		return (hostingandsupport.Store{DB: database}).AssignSite(r.Context(), domain, planID, serviceStatus)
+	if err := a.writeServerControlDatabase(r.Context(), "update-site-assignment", func(sqlContext context.Context, database *sql.DB) error {
+		return (hostingandsupport.Store{DB: database}).AssignSite(sqlContext, domain, planID, serviceStatus)
 	}); err != nil {
 		return err.Error()
 	}
@@ -32866,23 +33651,23 @@ func (a *App) siteRecoveryPage(w http.ResponseWriter, r *http.Request, decision 
 		token := randomAccessToken()
 		digest := sha256.Sum256([]byte(token))
 		expiresAt := time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
-		err = a.withServerControlDatabaseWrite(r.Context(), "site-recovery-token", func(database *sql.DB) error {
+		err = a.writeServerControlDatabase(r.Context(), "site-recovery-token", func(sqlContext context.Context, database *sql.DB) error {
 			var pendingTokens int
-			if countErr := database.QueryRowContext(r.Context(), `SELECT COUNT(1) FROM site_recovery_tokens WHERE domain=? AND email=? AND expires_at>?`, decision.Domain, email, time.Now().UTC().Format(time.RFC3339)).Scan(&pendingTokens); countErr != nil {
+			if countErr := database.QueryRowContext(sqlContext, `SELECT COUNT(1) FROM site_recovery_tokens WHERE domain=? AND email=? AND expires_at>?`, decision.Domain, email, time.Now().UTC().Format(time.RFC3339)).Scan(&pendingTokens); countErr != nil {
 				return countErr
 			}
 			if pendingTokens >= 3 {
 				return errors.New("recovery request limit reached")
 			}
-			_, writeErr := database.ExecContext(r.Context(), `INSERT INTO site_recovery_tokens(token_hash,domain,email,expires_at) VALUES(?,?,?,?)`, hex.EncodeToString(digest[:]), decision.Domain, email, expiresAt)
+			_, writeErr := database.ExecContext(sqlContext, `INSERT INTO site_recovery_tokens(token_hash,domain,email,expires_at) VALUES(?,?,?,?)`, hex.EncodeToString(digest[:]), decision.Domain, email, expiresAt)
 			return writeErr
 		})
 		if err == nil {
 			link := absoluteURLForPath(r, "/?site_recovery&token="+url.QueryEscape(token))
 			err = a.enqueueEmail(r.Context(), mailout.Message{Kind: "site_recovery", MonitorDomain: decision.Domain, From: a.emailFromAddress(decision.Domain), To: email, Subject: "Восстановление сайта " + decision.Domain, Body: "Для восстановления сайта откройте ссылку в течение часа:\n" + link})
 			if err != nil {
-				_ = a.withServerControlDatabaseWrite(r.Context(), "cancel-site-recovery-token", func(database *sql.DB) error {
-					_, deleteErr := database.ExecContext(r.Context(), `DELETE FROM site_recovery_tokens WHERE token_hash=?`, hex.EncodeToString(digest[:]))
+				_ = a.writeServerControlDatabase(r.Context(), "cancel-site-recovery-token", func(sqlContext context.Context, database *sql.DB) error {
+					_, deleteErr := database.ExecContext(sqlContext, `DELETE FROM site_recovery_tokens WHERE token_hash=?`, hex.EncodeToString(digest[:]))
 					return deleteErr
 				})
 			}
@@ -32905,20 +33690,20 @@ func (a *App) confirmQueuedSiteRecovery(w http.ResponseWriter, r *http.Request, 
 	domain := decision.Domain
 	var restoreNow bool
 	var hasDebt bool
-	err := a.withServerControlDatabaseWrite(r.Context(), "confirm-site-recovery", func(database *sql.DB) error {
-		transaction, err := database.BeginTx(r.Context(), nil)
+	err := a.writeServerControlDatabase(r.Context(), "confirm-site-recovery", func(sqlContext context.Context, database *sql.DB) error {
+		transaction, err := database.BeginTx(sqlContext, nil)
 		if err != nil {
 			return err
 		}
 		defer transaction.Rollback()
 		var email, expiresAt string
-		if err := transaction.QueryRowContext(r.Context(), `SELECT email,expires_at FROM site_recovery_tokens WHERE token_hash=? AND domain=?`, hex.EncodeToString(digest[:]), domain).Scan(&email, &expiresAt); err != nil {
+		if err := transaction.QueryRowContext(sqlContext, `SELECT email,expires_at FROM site_recovery_tokens WHERE token_hash=? AND domain=?`, hex.EncodeToString(digest[:]), domain).Scan(&email, &expiresAt); err != nil {
 			return err
 		}
 		if expiresAt <= time.Now().UTC().Format(time.RFC3339) {
 			return errors.New("confirmation expired")
 		}
-		state, err := readSiteDeletionState(r.Context(), transaction, domain)
+		state, err := readSiteDeletionState(sqlContext, transaction, domain)
 		if err != nil || state.Status != "pending" {
 			return sql.ErrNoRows
 		}
@@ -32935,13 +33720,13 @@ func (a *App) confirmQueuedSiteRecovery(w http.ResponseWriter, r *http.Request, 
 		if !allowed {
 			return errors.New("administrator no longer eligible")
 		}
-		_, hasDebt, err = siteOutstandingDebt(r.Context(), transaction, domain)
+		_, hasDebt, err = siteOutstandingDebt(sqlContext, transaction, domain)
 		if err != nil {
 			return err
 		}
 		if !hasDebt {
 			restoreNow = true
-			if _, err := transaction.ExecContext(r.Context(), `UPDATE site_deletion_queue SET verified_restore=1 WHERE domain=? AND status='pending'`, domain); err != nil {
+			if _, err := transaction.ExecContext(sqlContext, `UPDATE site_deletion_queue SET verified_restore=1 WHERE domain=? AND status='pending'`, domain); err != nil {
 				return err
 			}
 		} else {
@@ -32952,11 +33737,11 @@ func (a *App) confirmQueuedSiteRecovery(w http.ResponseWriter, r *http.Request, 
 			if !state.Extended {
 				deadline = deadline.AddDate(0, 0, 30)
 			}
-			if _, err := transaction.ExecContext(r.Context(), `UPDATE site_deletion_queue SET verified_restore=1,extended=1,delete_after=? WHERE domain=? AND status='pending'`, deadline.Format(time.RFC3339), domain); err != nil {
+			if _, err := transaction.ExecContext(sqlContext, `UPDATE site_deletion_queue SET verified_restore=1,extended=1,delete_after=? WHERE domain=? AND status='pending'`, deadline.Format(time.RFC3339), domain); err != nil {
 				return err
 			}
 		}
-		if _, err := transaction.ExecContext(r.Context(), `DELETE FROM site_recovery_tokens WHERE token_hash=?`, hex.EncodeToString(digest[:])); err != nil {
+		if _, err := transaction.ExecContext(sqlContext, `DELETE FROM site_recovery_tokens WHERE token_hash=?`, hex.EncodeToString(digest[:])); err != nil {
 			return err
 		}
 		return transaction.Commit()
@@ -33006,20 +33791,20 @@ func (a *App) siteDebtContactPage(w http.ResponseWriter, r *http.Request, decisi
 	}
 	now := time.Now().UTC()
 	var recipients []string
-	err := a.withServerControlDatabaseWrite(r.Context(), "site-debt-contact", func(database *sql.DB) error {
+	err := a.writeServerControlDatabase(r.Context(), "site-debt-contact", func(sqlContext context.Context, database *sql.DB) error {
 		var lastSent string
-		queryErr := database.QueryRowContext(r.Context(), `SELECT last_sent_at FROM site_debt_contacts WHERE domain=? AND client_ip=?`, decision.Domain, clientIP).Scan(&lastSent)
+		queryErr := database.QueryRowContext(sqlContext, `SELECT last_sent_at FROM site_debt_contacts WHERE domain=? AND client_ip=?`, decision.Domain, clientIP).Scan(&lastSent)
 		if queryErr != nil && !errors.Is(queryErr, sql.ErrNoRows) {
 			return queryErr
 		}
 		if sentAt, parseErr := time.Parse(time.RFC3339, lastSent); parseErr == nil && now.Sub(sentAt) < 24*time.Hour {
 			return errors.New("contact request limit reached")
 		}
-		recipients = (hostingandsupport.Store{DB: database}).OwnerEmails(r.Context())
+		recipients = (hostingandsupport.Store{DB: database}).OwnerEmails(sqlContext)
 		if len(recipients) == 0 {
 			return errors.New("billing contact is unavailable")
 		}
-		_, writeErr := database.ExecContext(r.Context(), `INSERT INTO site_debt_contacts(domain,client_ip,last_sent_at) VALUES(?,?,?) ON CONFLICT(domain,client_ip) DO UPDATE SET last_sent_at=excluded.last_sent_at`, decision.Domain, clientIP, now.Format(time.RFC3339))
+		_, writeErr := database.ExecContext(sqlContext, `INSERT INTO site_debt_contacts(domain,client_ip,last_sent_at) VALUES(?,?,?) ON CONFLICT(domain,client_ip) DO UPDATE SET last_sent_at=excluded.last_sent_at`, decision.Domain, clientIP, now.Format(time.RFC3339))
 		return writeErr
 	})
 	if err != nil {
@@ -33028,8 +33813,8 @@ func (a *App) siteDebtContactPage(w http.ResponseWriter, r *http.Request, decisi
 	}
 	for _, recipient := range recipients {
 		if err := a.enqueueEmail(r.Context(), mailout.Message{Kind: "site_debt_contact", MonitorDomain: decision.Domain, From: a.emailFromAddress(decision.Domain), To: recipient, Subject: "Запрос счета для сайта " + decision.Domain, Body: "Посетитель " + email + " хочет оплатить долг сайта " + decision.Domain + "."}); err != nil {
-			_ = a.withServerControlDatabaseWrite(r.Context(), "retry-site-debt-contact", func(database *sql.DB) error {
-				_, deleteErr := database.ExecContext(r.Context(), `DELETE FROM site_debt_contacts WHERE domain=? AND client_ip=? AND last_sent_at=?`, decision.Domain, clientIP, now.Format(time.RFC3339))
+			_ = a.writeServerControlDatabase(r.Context(), "retry-site-debt-contact", func(sqlContext context.Context, database *sql.DB) error {
+				_, deleteErr := database.ExecContext(sqlContext, `DELETE FROM site_debt_contacts WHERE domain=? AND client_ip=? AND last_sent_at=?`, decision.Domain, clientIP, now.Format(time.RFC3339))
 				return deleteErr
 			})
 			http.Error(w, "request unavailable", http.StatusServiceUnavailable)
@@ -33170,9 +33955,9 @@ func (a *App) queueManagedSiteDeletion(ctx context.Context, domain, reason, requ
 	defer a.publicPublicationRequest("unprotect", domain)
 	adminEmails := strings.Join(row.AdminEmails, ",")
 	now := time.Now().UTC()
-	err = a.withServerControlDatabaseWrite(ctx, "queue-site-deletion", func(database *sql.DB) error {
+	err = a.writeServerControlDatabase(ctx, "queue-site-deletion", func(sqlContext context.Context, database *sql.DB) error {
 		if reason == "nonpayment" {
-			_, owes, debtErr := siteOutstandingDebt(ctx, database, domain)
+			_, owes, debtErr := siteOutstandingDebt(sqlContext, database, domain)
 			if debtErr != nil {
 				return debtErr
 			}
@@ -33183,14 +33968,14 @@ func (a *App) queueManagedSiteDeletion(ctx context.Context, domain, reason, requ
 		requestedAt := now.Format(time.RFC3339)
 		deleteAfter := now.AddDate(0, 0, 90).Format(time.RFC3339)
 		// A purged row is a tombstone, not an active deletion request.
-		result, writeErr := database.ExecContext(ctx, `UPDATE site_deletion_queue SET reason=?,requested_by=?,requested_at=?,delete_after=?,admin_emails=?,database_path=?,verified_restore=0,extended=0,status='pending' WHERE domain=? AND status='purged'`, reason, requestedBy, requestedAt, deleteAfter, adminEmails, row.DatabasePath, domain)
+		result, writeErr := database.ExecContext(sqlContext, `UPDATE site_deletion_queue SET reason=?,requested_by=?,requested_at=?,delete_after=?,admin_emails=?,database_path=?,verified_restore=0,extended=0,status='pending' WHERE domain=? AND status='purged'`, reason, requestedBy, requestedAt, deleteAfter, adminEmails, row.DatabasePath, domain)
 		if writeErr != nil {
 			return writeErr
 		}
 		if replaced, _ := result.RowsAffected(); replaced == 1 {
 			return nil
 		}
-		_, writeErr = database.ExecContext(ctx, `INSERT INTO site_deletion_queue(domain,reason,requested_by,requested_at,delete_after,admin_emails,database_path,status) VALUES(?,?,?,?,?,?,?,'pending')`, domain, reason, requestedBy, requestedAt, deleteAfter, adminEmails, row.DatabasePath)
+		_, writeErr = database.ExecContext(sqlContext, `INSERT INTO site_deletion_queue(domain,reason,requested_by,requested_at,delete_after,admin_emails,database_path,status) VALUES(?,?,?,?,?,?,?,'pending')`, domain, reason, requestedBy, requestedAt, deleteAfter, adminEmails, row.DatabasePath)
 		return writeErr
 	})
 	if err != nil {
@@ -33206,22 +33991,22 @@ func (a *App) restoreQueuedSite(ctx context.Context, domain string) error {
 		return err
 	}
 	defer a.publicPublicationRequest("unprotect", domain)
-	err := a.withServerControlDatabaseWrite(ctx, "restore-site-deletion", func(database *sql.DB) error {
-		_, owes, debtErr := siteOutstandingDebt(ctx, database, domain)
+	err := a.writeServerControlDatabase(ctx, "restore-site-deletion", func(sqlContext context.Context, database *sql.DB) error {
+		_, owes, debtErr := siteOutstandingDebt(sqlContext, database, domain)
 		if debtErr != nil {
 			return debtErr
 		}
 		if owes {
 			return errors.New("unpaid invoices must be paid before restoration")
 		}
-		result, err := database.ExecContext(ctx, `DELETE FROM site_deletion_queue WHERE domain=? AND status='pending'`, domain)
+		result, err := database.ExecContext(sqlContext, `DELETE FROM site_deletion_queue WHERE domain=? AND status='pending'`, domain)
 		if err != nil {
 			return err
 		}
 		if changed, _ := result.RowsAffected(); changed != 1 {
 			return sql.ErrNoRows
 		}
-		_, err = database.ExecContext(ctx, `DELETE FROM site_recovery_tokens WHERE domain=?`, domain)
+		_, err = database.ExecContext(sqlContext, `DELETE FROM site_recovery_tokens WHERE domain=?`, domain)
 		return err
 	})
 	if err != nil {
@@ -33255,14 +34040,14 @@ func (a *App) purgeManagedSiteWithoutBackup(ctx context.Context, domain string) 
 		return err
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
-	if err := a.withServerControlDatabaseWrite(ctx, "mark-site-purging", func(database *sql.DB) error {
-		_, writeErr := database.ExecContext(ctx, `INSERT INTO site_deletion_queue(domain,reason,requested_by,requested_at,delete_after,admin_emails,database_path,status) VALUES(?,'owner','server',?,?,'',?,'purging') ON CONFLICT(domain) DO UPDATE SET status='purging',database_path=excluded.database_path`, domain, now, now, row.DatabasePath)
+	if err := a.writeServerControlDatabase(ctx, "mark-site-purging", func(sqlContext context.Context, database *sql.DB) error {
+		_, writeErr := database.ExecContext(sqlContext, `INSERT INTO site_deletion_queue(domain,reason,requested_by,requested_at,delete_after,admin_emails,database_path,status) VALUES(?,'owner','server',?,?,'',?,'purging') ON CONFLICT(domain) DO UPDATE SET status='purging',database_path=excluded.database_path`, domain, now, now, row.DatabasePath)
 		return writeErr
 	}); err != nil {
 		return err
 	}
-	if err := a.withServerControlDatabaseWrite(ctx, "purge-site-control", func(database *sql.DB) error {
-		return a.deleteManagedSiteControlRows(ctx, database, row)
+	if err := a.writeServerControlDatabase(ctx, "purge-site-control", func(sqlContext context.Context, database *sql.DB) error {
+		return a.deleteManagedSiteControlRows(sqlContext, database, row)
 	}); err != nil {
 		return err
 	}
@@ -33288,20 +34073,20 @@ func (a *App) purgeManagedSiteWithoutBackup(ctx context.Context, domain string) 
 			return err
 		}
 	}
-	if err := a.withServerControlDatabaseWrite(ctx, "purge-site-finish", func(database *sql.DB) error {
-		if _, err := database.ExecContext(ctx, `DELETE FROM site_deletion_backups WHERE domain=?`, domain); err != nil {
+	if err := a.writeServerControlDatabase(ctx, "purge-site-finish", func(sqlContext context.Context, database *sql.DB) error {
+		if _, err := database.ExecContext(sqlContext, `DELETE FROM site_deletion_backups WHERE domain=?`, domain); err != nil {
 			return err
 		}
-		if _, err := database.ExecContext(ctx, `DELETE FROM site_recovery_tokens WHERE domain=?`, domain); err != nil {
+		if _, err := database.ExecContext(sqlContext, `DELETE FROM site_recovery_tokens WHERE domain=?`, domain); err != nil {
 			return err
 		}
-		if _, err := database.ExecContext(ctx, `DELETE FROM site_debt_contacts WHERE domain=?`, domain); err != nil {
+		if _, err := database.ExecContext(sqlContext, `DELETE FROM site_debt_contacts WHERE domain=?`, domain); err != nil {
 			return err
 		}
-		if _, err := database.ExecContext(ctx, `UPDATE site_deletion_queue SET status='purged',requested_by='',admin_emails='',database_path='',verified_restore=0 WHERE domain=?`, domain); err != nil {
+		if _, err := database.ExecContext(sqlContext, `UPDATE site_deletion_queue SET status='purged',requested_by='',admin_emails='',database_path='',verified_restore=0 WHERE domain=?`, domain); err != nil {
 			return err
 		}
-		_, err := database.ExecContext(ctx, `DELETE FROM site_account_deletion_queue WHERE domain=?`, domain)
+		_, err := database.ExecContext(sqlContext, `DELETE FROM site_account_deletion_queue WHERE domain=?`, domain)
 		return err
 	}); err != nil {
 		return err
@@ -33363,8 +34148,8 @@ func (a *App) queueSiteAccountDeletion(ctx context.Context, domain, email, reque
 		return err
 	}
 	now := time.Now().UTC()
-	err := a.withServerControlDatabaseWrite(ctx, "queue-site-account-deletion", func(database *sql.DB) error {
-		_, err := database.ExecContext(ctx, `INSERT INTO site_account_deletion_queue(domain,email,requested_by,requested_at,delete_after) VALUES(?,?,?,?,?)`, domain, email, requestedBy, now.Format(time.RFC3339), now.AddDate(0, 0, 90).Format(time.RFC3339))
+	err := a.writeServerControlDatabase(ctx, "queue-site-account-deletion", func(sqlContext context.Context, database *sql.DB) error {
+		_, err := database.ExecContext(sqlContext, `INSERT INTO site_account_deletion_queue(domain,email,requested_by,requested_at,delete_after) VALUES(?,?,?,?,?)`, domain, email, requestedBy, now.Format(time.RFC3339), now.AddDate(0, 0, 90).Format(time.RFC3339))
 		return err
 	})
 	if err != nil {
@@ -33389,8 +34174,8 @@ func (a *App) queueSiteAccountDeletion(ctx context.Context, domain, email, reque
 		return err
 	})
 	if err != nil {
-		_ = a.withServerControlDatabaseWrite(ctx, "cancel-site-account-deletion", func(database *sql.DB) error {
-			_, deleteErr := database.ExecContext(ctx, `DELETE FROM site_account_deletion_queue WHERE domain=? AND email=?`, domain, email)
+		_ = a.writeServerControlDatabase(ctx, "cancel-site-account-deletion", func(sqlContext context.Context, database *sql.DB) error {
+			_, deleteErr := database.ExecContext(sqlContext, `DELETE FROM site_account_deletion_queue WHERE domain=? AND email=?`, domain, email)
 			return deleteErr
 		})
 		return err
@@ -33430,8 +34215,8 @@ func (a *App) restoreQueuedSiteAccount(ctx context.Context, domain, email string
 			return err
 		}
 	}
-	return a.withServerControlDatabaseWrite(ctx, "restore-site-account", func(database *sql.DB) error {
-		_, err := database.ExecContext(ctx, `DELETE FROM site_account_deletion_queue WHERE domain=? AND email=?`, domain, email)
+	return a.writeServerControlDatabase(ctx, "restore-site-account", func(sqlContext context.Context, database *sql.DB) error {
+		_, err := database.ExecContext(sqlContext, `DELETE FROM site_account_deletion_queue WHERE domain=? AND email=?`, domain, email)
 		return err
 	})
 }
@@ -33460,8 +34245,8 @@ func (a *App) purgeSiteAccount(ctx context.Context, domain, email string) error 
 	var active int
 	if err := a.db.QueryRowContext(accountCtx, `SELECT is_admin FROM users WHERE domain=? AND email=?`, domain, email).Scan(&active); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return a.withServerControlDatabaseWrite(ctx, "finish-missing-site-account", func(database *sql.DB) error {
-				_, deleteErr := database.ExecContext(ctx, `DELETE FROM site_account_deletion_queue WHERE domain=? AND email=?`, domain, email)
+			return a.writeServerControlDatabase(ctx, "finish-missing-site-account", func(sqlContext context.Context, database *sql.DB) error {
+				_, deleteErr := database.ExecContext(sqlContext, `DELETE FROM site_account_deletion_queue WHERE domain=? AND email=?`, domain, email)
 				return deleteErr
 			})
 		}
@@ -33504,8 +34289,8 @@ func (a *App) purgeSiteAccount(ctx context.Context, domain, email string) error 
 	if err != nil {
 		return err
 	}
-	if err := a.withServerControlDatabaseWrite(ctx, "purge-site-account-queue", func(database *sql.DB) error {
-		_, deleteErr := database.ExecContext(ctx, `DELETE FROM site_account_deletion_queue WHERE domain=? AND email=?`, domain, email)
+	if err := a.writeServerControlDatabase(ctx, "purge-site-account-queue", func(sqlContext context.Context, database *sql.DB) error {
+		_, deleteErr := database.ExecContext(sqlContext, `DELETE FROM site_account_deletion_queue WHERE domain=? AND email=?`, domain, email)
 		return deleteErr
 	}); err != nil {
 		return err
@@ -33523,8 +34308,8 @@ func (a *App) startDemoSiteCleanupWorker(ctx context.Context) {
 			a.cleanupExpiredPublicTrialSites(ctx, now)
 			a.reconcileQueuedDeletions(ctx, now)
 			if a.controlDatabase != nil && now.Sub(lastRegistrationCleanup) >= 24*time.Hour {
-				if err := a.withServerControlDatabaseWrite(ctx, "registration-analytics-cleanup", func(database *sql.DB) error {
-					return browserstats.CleanupRegistration(ctx, database, now.Add(-browserstats.RegistrationRetention))
+				if err := a.writeServerControlDatabase(ctx, "registration-analytics-cleanup", func(sqlContext context.Context, database *sql.DB) error {
+					return browserstats.CleanupRegistration(sqlContext, database, now.Add(-browserstats.RegistrationRetention))
 				}); err == nil {
 					lastRegistrationCleanup = now
 				}
@@ -33618,8 +34403,8 @@ func (a *App) reconcileQueuedDeletions(ctx context.Context, now time.Time) {
 		if site.DeleteAfter > now.UTC().Format(time.RFC3339) {
 			continue
 		}
-		claimErr := a.withServerControlDatabaseWrite(ctx, "claim-site-purge", func(database *sql.DB) error {
-			result, err := database.ExecContext(ctx, `UPDATE site_deletion_queue SET status='purging' WHERE domain=? AND status='pending' AND delete_after<=?`, site.Domain, now.UTC().Format(time.RFC3339))
+		claimErr := a.writeServerControlDatabase(ctx, "claim-site-purge", func(sqlContext context.Context, database *sql.DB) error {
+			result, err := database.ExecContext(sqlContext, `UPDATE site_deletion_queue SET status='purging' WHERE domain=? AND status='pending' AND delete_after<=?`, site.Domain, now.UTC().Format(time.RFC3339))
 			if err != nil {
 				return err
 			}
@@ -33719,8 +34504,8 @@ func (a *App) deleteDemoManagedSiteWithoutBackup(ctx context.Context, domain str
 	if err := a.deleteManagedSiteFiles(ctx, row); err != nil {
 		return err
 	}
-	return a.withServerControlDatabaseWrite(ctx, "demo-delete-finish", func(database *sql.DB) error {
-		return a.deleteManagedSiteControlRows(ctx, database, row)
+	return a.writeServerControlDatabase(ctx, "demo-delete-finish", func(sqlContext context.Context, database *sql.DB) error {
+		return a.deleteManagedSiteControlRows(sqlContext, database, row)
 	})
 }
 
@@ -33762,8 +34547,8 @@ func (a *App) deleteManagedSiteWithBackup(ctx context.Context, r *http.Request, 
 	if err != nil {
 		return managedSiteDeletionBackupView{}, err
 	}
-	if err := a.withServerControlDatabaseWrite(ctx, "delete-site-control-rows", func(database *sql.DB) error {
-		return a.deleteManagedSiteControlRows(ctx, database, row)
+	if err := a.writeServerControlDatabase(ctx, "delete-site-control-rows", func(sqlContext context.Context, database *sql.DB) error {
+		return a.deleteManagedSiteControlRows(sqlContext, database, row)
 	}); err != nil {
 		return managedSiteDeletionBackupView{}, err
 	}
@@ -33788,8 +34573,8 @@ func (a *App) updateManagedSiteDeletionBackupRetentionFromForm(r *http.Request) 
 	}
 	var createdAtText string
 	var metadataText string
-	err := a.withServerControlDatabaseWrite(r.Context(), "update-backup-retention", func(database *sql.DB) error {
-		if queryErr := database.QueryRowContext(r.Context(), `SELECT created_at,metadata_json FROM site_deletion_backups WHERE id=?`, backupID).Scan(&createdAtText, &metadataText); queryErr != nil {
+	err := a.writeServerControlDatabase(r.Context(), "update-backup-retention", func(sqlContext context.Context, database *sql.DB) error {
+		if queryErr := database.QueryRowContext(sqlContext, `SELECT created_at,metadata_json FROM site_deletion_backups WHERE id=?`, backupID).Scan(&createdAtText, &metadataText); queryErr != nil {
 			return queryErr
 		}
 		createdAt, parseErr := time.Parse(time.RFC3339, createdAtText)
@@ -33798,7 +34583,7 @@ func (a *App) updateManagedSiteDeletionBackupRetentionFromForm(r *http.Request) 
 		}
 		expiresAt := createdAt.AddDate(0, 0, retentionDays)
 		metadataText = hostingandsupport.RewriteDeletionBackupMetadataRetention(metadataText, retentionDays, expiresAt)
-		_, updateErr := database.ExecContext(r.Context(), `UPDATE site_deletion_backups SET retention_days=?,expires_at=?,metadata_json=? WHERE id=?`,
+		_, updateErr := database.ExecContext(sqlContext, `UPDATE site_deletion_backups SET retention_days=?,expires_at=?,metadata_json=? WHERE id=?`,
 			retentionDays, expiresAt.Format(time.RFC3339), metadataText, backupID)
 		return updateErr
 	})
@@ -34096,8 +34881,8 @@ func (a *App) createManagedSiteDeletionBackup(ctx context.Context, r *http.Reque
 		_ = os.Remove(realArchivePath)
 		return managedSiteDeletionBackupView{}, err
 	}
-	err = a.withServerControlDatabaseWrite(ctx, "save-deletion-backup", func(database *sql.DB) error {
-		_, insertErr := database.ExecContext(ctx, `INSERT INTO site_deletion_backups(domain,archive_path,file_name,size_bytes,token,token_created_at,created_at,expires_at,retention_days,owner_contacts,metadata_json,language_code,download_count) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,0)`,
+	err = a.writeServerControlDatabase(ctx, "save-deletion-backup", func(sqlContext context.Context, database *sql.DB) error {
+		_, insertErr := database.ExecContext(sqlContext, `INSERT INTO site_deletion_backups(domain,archive_path,file_name,size_bytes,token,token_created_at,created_at,expires_at,retention_days,owner_contacts,metadata_json,language_code,download_count) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,0)`,
 			domain, realArchivePath, fileName, archiveInfo.Size(), token, createdAt.Format(time.RFC3339), createdAt.Format(time.RFC3339), expiresAt.Format(time.RFC3339), retentionDays, strings.Join(ownerContacts, ", "), string(metadataJSON), languageCode)
 		return insertErr
 	})
@@ -34484,8 +35269,8 @@ func (a *App) downloadManagedSiteDeletionBackup(w http.ResponseWriter, r *http.R
 		return
 	}
 	nowText := time.Now().UTC().Format(time.RFC3339)
-	_ = a.withServerControlDatabaseWrite(context.Background(), "download-backup-record", func(database *sql.DB) error {
-		_, updateErr := database.ExecContext(context.Background(), `UPDATE site_deletion_backups SET downloaded_at=?,download_count=COALESCE(download_count,0)+1 WHERE id=?`, nowText, backup.ID)
+	_ = a.writeServerControlDatabase(context.Background(), "download-backup-record", func(sqlContext context.Context, database *sql.DB) error {
+		_, updateErr := database.ExecContext(sqlContext, `UPDATE site_deletion_backups SET downloaded_at=?,download_count=COALESCE(download_count,0)+1 WHERE id=?`, nowText, backup.ID)
 		return updateErr
 	})
 	ownerContacts := splitOwnerContacts(ownerContactsText)
@@ -34535,8 +35320,8 @@ func (a *App) saveServicePlanFromForm(r *http.Request) string {
 		billingPeriod = "monthly"
 	}
 	isDefault := r.FormValue("is_default") == "1"
-	if err := a.withServerControlDatabaseWrite(r.Context(), "save-service-plan", func(database *sql.DB) error {
-		return (hostingandsupport.Store{DB: database}).SavePlan(r.Context(), planID, name, quotaBytes, siteLimit, analyticsReportLimit, price, currency, billingPeriod, isDefault)
+	if err := a.writeServerControlDatabase(r.Context(), "save-service-plan", func(sqlContext context.Context, database *sql.DB) error {
+		return (hostingandsupport.Store{DB: database}).SavePlan(sqlContext, planID, name, quotaBytes, siteLimit, analyticsReportLimit, price, currency, billingPeriod, isDefault)
 	}); err != nil {
 		return err.Error()
 	}
@@ -34579,8 +35364,8 @@ func (a *App) deleteServicePlanFromForm(r *http.Request) string {
 	if planID <= 0 {
 		return translationOrDefault(translations, "billing_status_plan_not_selected", "Plan is not selected.")
 	}
-	if err := a.withServerControlDatabaseWrite(r.Context(), "delete-service-plan", func(database *sql.DB) error {
-		return (hostingandsupport.Store{DB: database}).DeletePlan(r.Context(), planID)
+	if err := a.writeServerControlDatabase(r.Context(), "delete-service-plan", func(sqlContext context.Context, database *sql.DB) error {
+		return (hostingandsupport.Store{DB: database}).DeletePlan(sqlContext, planID)
 	}); err != nil {
 		return err.Error()
 	}
@@ -34597,8 +35382,8 @@ func (a *App) savePaymentProviderFromForm(r *http.Request) string {
 		PaymentURL:   r.FormValue("payment_url"),
 		Instructions: r.FormValue("instructions"),
 	}
-	if err := a.withServerControlDatabaseWrite(r.Context(), "save-payment-provider", func(database *sql.DB) error {
-		return (hostingandsupport.Store{DB: database}).SavePaymentProvider(r.Context(), provider)
+	if err := a.writeServerControlDatabase(r.Context(), "save-payment-provider", func(sqlContext context.Context, database *sql.DB) error {
+		return (hostingandsupport.Store{DB: database}).SavePaymentProvider(sqlContext, provider)
 	}); err != nil {
 		return err.Error()
 	}
@@ -34628,14 +35413,14 @@ func (a *App) createInvoiceFromForm(r *http.Request) string {
 		invoice.Provider = "sitebrush_com"
 	}
 	var createdInvoice hostingandsupport.Invoice
-	err := a.withServerControlDatabaseWrite(r.Context(), "create-invoice", func(database *sql.DB) error {
+	err := a.writeServerControlDatabase(r.Context(), "create-invoice", func(sqlContext context.Context, database *sql.DB) error {
 		store := hostingandsupport.Store{DB: database}
-		ownerDomain, found := store.OwnerDomain(r.Context())
+		ownerDomain, found := store.OwnerDomain(sqlContext)
 		if !found {
 			return errors.New("invoice installation is unavailable")
 		}
 		var identityErr error
-		invoice.InstallationID, identityErr = store.LocalInstallationID(r.Context())
+		invoice.InstallationID, identityErr = store.LocalInstallationID(sqlContext)
 		if identityErr != nil {
 			return identityErr
 		}
@@ -34643,12 +35428,12 @@ func (a *App) createInvoiceFromForm(r *http.Request) string {
 			invoice.InstallationID = "local:" + normalizeDomainName(ownerDomain)
 		}
 		invoice.ServerName = ownerDomain
-		if store.IsDemoDomain(r.Context(), invoice.Domain) {
+		if store.IsDemoDomain(sqlContext, invoice.Domain) {
 			return errors.New(translationOrDefault(translationsForRequest(r), "billing_demo_billing_blocked", "Demo sites do not participate in billing."))
 		}
 		invoice.ServerCostMinor = hostingandsupport.MoneyMinor(strings.ReplaceAll(invoice.Amount, ",", "."))
 		if invoice.ServerCostMinor > 0 && (invoice.Provider == "stripe" || invoice.Provider == "sitebrush_com") {
-			invoice.CommissionBPS = store.SitebrushCommissionBPS(r.Context())
+			invoice.CommissionBPS = store.SitebrushCommissionBPS(sqlContext)
 			invoice.PaymentFeeMinor = expenses.PaymentCommissionMinor(invoice.ServerCostMinor, invoice.CommissionBPS)
 			invoice.AmountMinor = invoice.ServerCostMinor + invoice.PaymentFeeMinor
 			invoice.Amount = hostingandsupport.MoneyAmount(invoice.AmountMinor)
@@ -34657,7 +35442,7 @@ func (a *App) createInvoiceFromForm(r *http.Request) string {
 			invoice.PlanName = "Доля расходов сервера"
 		}
 		var createErr error
-		createdInvoice, createErr = store.CreateInvoice(r.Context(), invoice)
+		createdInvoice, createErr = store.CreateInvoice(sqlContext, invoice)
 		return createErr
 	})
 	if err != nil {
@@ -34671,9 +35456,9 @@ func (a *App) createInvoiceFromForm(r *http.Request) string {
 func (a *App) updateInvoiceStatusFromForm(r *http.Request, status string) string {
 	invoiceID, _ := strconv.Atoi(strings.TrimSpace(r.FormValue("invoice_id")))
 	var invoice hostingandsupport.Invoice
-	err := a.withServerControlDatabaseWrite(r.Context(), "update-invoice-status", func(database *sql.DB) error {
+	err := a.writeServerControlDatabase(r.Context(), "update-invoice-status", func(sqlContext context.Context, database *sql.DB) error {
 		var updateErr error
-		invoice, updateErr = (hostingandsupport.Store{DB: database}).UpdateInvoiceStatus(r.Context(), invoiceID, status)
+		invoice, updateErr = (hostingandsupport.Store{DB: database}).UpdateInvoiceStatus(sqlContext, invoiceID, status)
 		return updateErr
 	})
 	if err != nil {
@@ -36114,6 +36899,10 @@ func recoveryPasswordFailureDomain(domain, email string) string {
 	return strings.TrimSpace(domain) + "|recover-password|" + strings.ToLower(strings.TrimSpace(email))
 }
 
+type accountMailRateError struct{ message string }
+
+func (err accountMailRateError) Error() string { return err.message }
+
 func (a *App) reserveAccountMail(r *http.Request, domain, email string) error {
 	message := mailout.Message{Kind: "account_request"}
 	a.setMailOrigin(r.Context(), &message, accountClientIP(r), time.Now().UTC().Format(time.RFC3339Nano))
@@ -36135,8 +36924,8 @@ func (a *App) reserveAccountMail(r *http.Request, domain, email string) error {
 	if registeredSite {
 		err = a.accountTransaction(r.Context(), write)
 	} else if a.controlDatabase != nil {
-		err = a.withServerControlDatabaseWrite(r.Context(), "reserve-account-mail", func(database *sql.DB) error {
-			transaction, beginErr := database.BeginTx(r.Context(), nil)
+		err = a.writeServerControlDatabase(r.Context(), "reserve-account-mail", func(sqlContext context.Context, database *sql.DB) error {
+			transaction, beginErr := database.BeginTx(sqlContext, nil)
 			if beginErr != nil {
 				return beginErr
 			}
@@ -36167,7 +36956,7 @@ func (a *App) reserveAccountMail(r *http.Request, domain, email string) error {
 		return err
 	}
 	if !allowed {
-		return errors.New(translationsForRequest(r)["auth_send_limited"])
+		return accountMailRateError{message: translationsForRequest(r)["auth_send_limited"]}
 	}
 	return nil
 }
@@ -36764,16 +37553,16 @@ func (a *App) confirmEmailToken(w http.ResponseWriter, r *http.Request) {
 			a.deleteRegistrationConfirmation(registerContext, token)
 		}
 		if secureCompletion && a.controlDatabase != nil {
-			_ = a.withServerControlDatabaseWrite(registerContext, "complete-domain-reservation", func(db *sql.DB) error {
-				_, err := db.ExecContext(registerContext, `UPDATE domain_registration_claims SET token='' WHERE domain=? AND token=?`, confirmation.Domain, token)
+			_ = a.writeServerControlDatabase(registerContext, "complete-domain-reservation", func(sqlContext context.Context, db *sql.DB) error {
+				_, err := db.ExecContext(sqlContext, `UPDATE domain_registration_claims SET token='' WHERE domain=? AND token=?`, confirmation.Domain, token)
 				return err
 			})
 		}
 		a.promoteFirstServerOwner(registerContext, confirmation.Domain, confirmation.Email)
 		a.markServiceMailRecipientVerified(registerContext, confirmation.Domain, confirmation.Email, confirmation.LanguageCode)
 		a.recordPublicTrialIPIdentity(registerContext, accountClientIP(r), confirmation.Domain, confirmation.Email)
-		_ = a.withServerControlDatabaseWrite(registerContext, "trial-confirmed-email", func(database *sql.DB) error {
-			_, err := database.ExecContext(registerContext, `UPDATE public_trial_sites SET verified_email=? WHERE domain=? AND status='active'`, confirmation.Email, confirmation.Domain)
+		_ = a.writeServerControlDatabase(registerContext, "trial-confirmed-email", func(sqlContext context.Context, database *sql.DB) error {
+			_, err := database.ExecContext(sqlContext, `UPDATE public_trial_sites SET verified_email=? WHERE domain=? AND status='active'`, confirmation.Email, confirmation.Domain)
 			return err
 		})
 		a.logHostingSupportEvent(registerContext, "client_registered", "success", confirmation.Email, confirmation.Domain, "email confirmed")
@@ -36844,8 +37633,8 @@ func (a *App) resumeRegisteredEmailConfirmation(w http.ResponseWriter, r *http.R
 		testDriveHTTPError(w, r, "test_drive_activation_retry", http.StatusServiceUnavailable)
 		return true
 	}
-	clearErr := a.withServerControlDatabaseWrite(ctx, "finish-registration-session", func(database *sql.DB) error {
-		_, clearErr := database.ExecContext(ctx, `UPDATE domain_registration_claims SET token='' WHERE domain=? AND token=?`, confirmation.Domain, confirmation.Token)
+	clearErr := a.writeServerControlDatabase(ctx, "finish-registration-session", func(sqlContext context.Context, database *sql.DB) error {
+		_, clearErr := database.ExecContext(sqlContext, `UPDATE domain_registration_claims SET token='' WHERE domain=? AND token=?`, confirmation.Domain, confirmation.Token)
 		return clearErr
 	})
 	if clearErr != nil {
@@ -37295,11 +38084,11 @@ func (a *App) runDurableMailProcess(stop <-chan struct{}, tasks <-chan mailout.T
 	defer ticker.Stop()
 	defer cleanupTicker.Stop()
 
-	recoverErr := a.withServerControlDatabaseWrite(context.Background(), "mail-outbox-recover", func(database *sql.DB) error {
-		if err := mailout.RecoverInterrupted(context.Background(), database, time.Now().UTC()); err != nil {
+	recoverErr := a.writeServerControlDatabase(context.Background(), "mail-outbox-recover", func(sqlContext context.Context, database *sql.DB) error {
+		if err := mailout.RecoverInterrupted(sqlContext, database, time.Now().UTC()); err != nil {
 			return err
 		}
-		return (mailmonitor.Store{DB: database}).Purge(context.Background(), time.Now().UTC().Add(-mailmonitor.Retention))
+		return (mailmonitor.Store{DB: database}).Purge(sqlContext, time.Now().UTC().Add(-mailmonitor.Retention))
 	})
 	if recoverErr != nil {
 		log.Printf("MAIL outbox recovery failed error=%s", diagnosticlog.SafeLogValue(recoverErr.Error()))
@@ -37419,13 +38208,18 @@ func (a *App) runDurableMailProcess(stop <-chan struct{}, tasks <-chan mailout.T
 								draining = false
 							}
 						}
+						var smtpReport mailout.SMTPReport
 						select {
 						case report := <-smtpReports:
-							completion.diagnostic = (mailmonitor.Diagnostic{SMTPServer: report.Server, SMTPCode: report.Code, SMTPReply: report.Reply, Failure: report.Failure}).String()
+							smtpReport = report
+							completion.diagnostic = (mailmonitor.Diagnostic{SMTPServer: report.Server, SMTPCode: report.Code, SMTPStage: report.Stage, SMTPReply: report.Reply, Failure: report.Failure}).String()
 							if details := report.TransportDetails(); details != "" {
 								completion.transport = details
 							}
 						default:
+						}
+						if record.Route == mailout.RouteLocal || completion.err != nil {
+							a.recordGmailDelivery(record.Message, smtpReport, completion.err)
 						}
 						select {
 						case completions <- completion:
@@ -37634,11 +38428,11 @@ func (a *App) runDurableMailProcess(stop <-chan struct{}, tasks <-chan mailout.T
 			observers = remainingObservers
 			startDueDeliveries()
 		case <-cleanupTicker.C:
-			_ = a.withServerControlDatabaseWrite(context.Background(), "mail-outbox-purge", func(database *sql.DB) error {
-				if err := mailout.PurgeTerminal(context.Background(), database, time.Now().UTC().Add(-mailout.TerminalRetention)); err != nil {
+			_ = a.writeServerControlDatabase(context.Background(), "mail-outbox-purge", func(sqlContext context.Context, database *sql.DB) error {
+				if err := mailout.PurgeTerminal(sqlContext, database, time.Now().UTC().Add(-mailout.TerminalRetention)); err != nil {
 					return err
 				}
-				return (mailmonitor.Store{DB: database}).Purge(context.Background(), time.Now().UTC().Add(-mailmonitor.Retention))
+				return (mailmonitor.Store{DB: database}).Purge(sqlContext, time.Now().UTC().Add(-mailmonitor.Retention))
 			})
 		}
 	}
@@ -37756,11 +38550,12 @@ func appendMailMonitorTask(ctx context.Context, database mailmonitor.Database, t
 		}
 	}
 	smtpReport := mailout.SMTPFailure(deliveryErr)
-	diagnostic := mailmonitor.Diagnostic{SMTPServer: smtpReport.Server, SMTPCode: smtpReport.Code, SMTPReply: smtpReport.Reply}
+	diagnostic := mailmonitor.Diagnostic{SMTPServer: smtpReport.Server, SMTPCode: smtpReport.Code, SMTPStage: smtpReport.Stage, SMTPReply: smtpReport.Reply}
 	if len(transport) > 1 && transport[1] != "" {
 		diagnostic = (mailmonitor.Event{Detail: transport[1]}).Diagnostic()
 	}
 	diagnostic.ClientIP = task.Message.Metadata().InitiatorIP
+	diagnostic.Sender = mailmonitor.JournalMailbox(task.Message.From)
 	if deliveryErr != nil && diagnostic.SMTPReply == "" && diagnostic.Failure == "" {
 		diagnostic.Failure = mailDeliveryFailure(deliveryErr)
 	}
@@ -37881,16 +38676,25 @@ func logMailTransportPayload(payload []byte, wireBytes int, details string, stat
 
 // Outbox state and its audit event commit together, including after a crash.
 func (a *App) withMailOutboxTransaction(ctx context.Context, operation string, write func(*sql.Tx) error) error {
-	return a.withServerControlDatabaseWrite(ctx, operation, func(database *sql.DB) error {
-		transaction, err := database.BeginTx(ctx, nil)
+	return a.writeServerControlDatabaseProgress(ctx, operation, func(sqlContext context.Context, database *sql.DB, report func(string, int, int)) error {
+		transaction, err := database.BeginTx(sqlContext, nil)
 		if err != nil {
 			return err
 		}
-		defer transaction.Rollback()
+		finished := false
+		defer func() {
+			if !finished {
+				report("rollback", 0, 0)
+				_ = transaction.Rollback()
+			}
+		}()
 		if err := write(transaction); err != nil {
 			return err
 		}
-		return transaction.Commit()
+		report("commit", 0, 0)
+		err = transaction.Commit()
+		finished = true
+		return err
 	})
 }
 
@@ -38012,17 +38816,26 @@ func (a *App) startSystemMailRouteProcess(stop <-chan struct{}) chan systemMailR
 	go func() {
 		refreshTicker := time.NewTicker(5 * time.Minute)
 		defer refreshTicker.Stop()
-		snapshot := a.inspectSystemMailRoute()
+		observed := make(chan systemMailRouteSnapshot, 1)
+		query := func() { observed <- a.inspectSystemMailRoute() }
+		var snapshot systemMailRouteSnapshot
+		var readyRequests <-chan systemMailRouteRequest
+		refreshing := true
+		go query()
 		for {
 			select {
 			case <-stop:
 				return
-			case request, isOpen := <-requests:
+			case snapshot = <-observed:
+				refreshing = false
+				readyRequests = requests
+			case request, isOpen := <-readyRequests:
 				if !isOpen {
 					return
 				}
-				if request.refresh || snapshot.checkedAt.IsZero() {
-					snapshot = a.inspectSystemMailRoute()
+				if request.refresh && !refreshing {
+					refreshing = true
+					go query()
 				}
 				select {
 				case request.reply <- snapshot:
@@ -38030,7 +38843,10 @@ func (a *App) startSystemMailRouteProcess(stop <-chan struct{}) chan systemMailR
 					return
 				}
 			case <-refreshTicker.C:
-				snapshot = a.inspectSystemMailRoute()
+				if !refreshing {
+					refreshing = true
+					go query()
+				}
 			}
 		}
 	}()
@@ -38083,14 +38899,26 @@ func (a *App) inspectSystemMailRoute() systemMailRouteSnapshot {
 		return snapshot
 	}
 	snapshot.domain = systemDomain
-	serverIPs, _, err := detectServerIPCandidates(lookupContext)
-	if err != nil || len(serverIPs) == 0 {
-		snapshot.err = firstNonNilError(err, errors.New("server IP is unavailable"))
-		return snapshot
-	}
 	ipRecords, ipErr := lookupIPRecords(systemDomain)
 	txtRecords, txtErr := lookupTXTRecords(systemDomain)
-	if ipErr != nil || txtErr != nil || !ipRecordsAllowAnyServerIP(ipRecords, serverIPs) || !spfRecordsAllowAnyServerIP(txtRecords, serverIPs) {
+	var serverIPs []net.IP
+	if a.webPublicIPs != nil {
+		inventory, err := a.webIPSnapshot(lookupContext.Done())
+		if err != nil {
+			snapshot.err = err
+			return snapshot
+		}
+		serverIPs = []net.IP{net.ParseIP(inventory.Primary(ipRecords))}
+		a.checkSystemMailSPF(lookupContext, systemDomain, inventory, ipRecords, txtRecords, txtErr)
+	} else {
+		var err error
+		serverIPs, _, err = detectServerIPCandidates(lookupContext)
+		if err != nil {
+			snapshot.err = err
+			return snapshot
+		}
+	}
+	if ipErr != nil || txtErr != nil || !ipRecordsAllowAnyServerIP(ipRecords, serverIPs) || !slices.ContainsFunc(serverIPs, func(source net.IP) bool { return smtpSPFAllows(lookupContext, systemDomain, txtRecords, source) }) {
 		snapshot.err = firstNonNilError(ipErr, txtErr, errors.New("system domain A/AAAA and SPF are not ready for local mail"))
 		return snapshot
 	}
@@ -38098,6 +38926,191 @@ func (a *App) inspectSystemMailRoute() systemMailRouteSnapshot {
 	snapshot.domain = systemDomain
 	snapshot.from = localSystemMailFromAddress(systemDomain)
 	return snapshot
+}
+
+func (a *App) checkSystemMailSPF(ctx context.Context, domain string, inventory serverip.Snapshot, domainIPs []net.IP, records []string, lookupErr error) {
+	id := "smtp-spf-" + domain
+	addresses := inventory.Candidates()
+	primary := inventory.Primary(domainIPs)
+	if lookupErr != nil {
+		a.recordMailHealth(id, "smtp-spf", fmt.Sprintf("SPF lookup failed · domain=%s primary=%s reason=%s", domain, primary, mailmonitor.SafeError(lookupErr)), true)
+		return
+	}
+	var missing []string
+	for _, address := range addresses {
+		if !smtpSPFAllows(ctx, domain, records, address) {
+			missing = append(missing, address.String())
+		}
+	}
+	if len(missing) > 0 {
+		detail := fmt.Sprintf("SPF does not cover every server IP · domain=%s primary=%s covered=%d/%d missing=%s", domain, primary, len(addresses)-len(missing), len(addresses), strings.Join(missing, ","))
+		a.recordMailHealth(id, "smtp-spf", detail, true)
+		return
+	}
+	if len(addresses) > 0 {
+		a.recordMailHealth(id, "smtp-spf", "SPF covers the public addresses of "+domain, false)
+	}
+}
+
+// Use the address and MX mechanisms advertised by the system mail domain.
+func smtpSPFAllows(ctx context.Context, domain string, records []string, source net.IP) bool {
+	lookups := 10
+	return smtpSPFMatch(ctx, net.DefaultResolver, domain, records, source, &lookups)
+}
+
+type smtpSPFResolver interface {
+	LookupIP(context.Context, string, string) ([]net.IP, error)
+	LookupMX(context.Context, string) ([]*net.MX, error)
+	LookupTXT(context.Context, string) ([]string, error)
+}
+
+func smtpSPFMatch(ctx context.Context, resolver smtpSPFResolver, domain string, records []string, source net.IP, lookups *int) bool {
+	if source == nil {
+		return false
+	}
+	var record string
+	for _, candidate := range records {
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(candidate)), "v=spf1 ") {
+			if record != "" {
+				return false
+			}
+			record = candidate
+		}
+	}
+	redirect := ""
+	mechanisms := strings.Fields(strings.ToLower(record))
+	for index, mechanism := range mechanisms {
+		if index == 0 {
+			continue
+		}
+		allowed := true
+		if strings.ContainsRune("+-~?", rune(mechanism[0])) {
+			allowed = mechanism[0] == '+'
+			mechanism = mechanism[1:]
+		}
+		name, target, _ := strings.Cut(mechanism, ":")
+		addressMechanism, _, _ := strings.Cut(name, "/")
+		if addressMechanism == "a" || addressMechanism == "mx" {
+			name = addressMechanism
+		}
+		if target == "" {
+			target = domain
+		}
+		if name == "a" || name == "mx" || name == "include" {
+			if *lookups == 0 {
+				return false
+			}
+			*lookups--
+		}
+		matches := false
+		switch name {
+		case "all":
+			return allowed
+		case "ip4":
+			matches = source.To4() != nil && spfIPMechanismMatches(target, source)
+		case "ip6":
+			matches = source.To4() == nil && spfIPMechanismMatches(target, source)
+		case "a", "mx":
+			host, prefix, valid := smtpSPFAddressTarget(mechanism, domain, source.To4() != nil)
+			if !valid {
+				return false
+			}
+			if name == "a" {
+				matches = smtpDNSHostMatches(ctx, resolver, host, source, prefix)
+			} else if hosts, err := resolver.LookupMX(ctx, host); err == nil {
+				for _, mx := range hosts[:min(10, len(hosts))] {
+					if smtpDNSHostMatches(ctx, resolver, mx.Host, source, prefix) {
+						matches = true
+						break
+					}
+				}
+			}
+		case "include":
+			included, err := resolver.LookupTXT(ctx, target)
+			matches = err == nil && smtpSPFMatch(ctx, resolver, target, included, source, lookups)
+		default:
+			if target, found := strings.CutPrefix(name, "redirect="); found {
+				redirect = target
+			}
+		}
+		if matches {
+			return allowed
+		}
+	}
+	if redirect != "" && *lookups > 0 {
+		*lookups--
+		redirectRecords, err := resolver.LookupTXT(ctx, redirect)
+		return err == nil && smtpSPFMatch(ctx, resolver, redirect, redirectRecords, source, lookups)
+	}
+	return false
+}
+
+// Address mechanisms allow an IPv4 mask, an IPv6 mask, or both, independently of the DNS name.
+func smtpSPFAddressTarget(mechanism, domain string, ipv4 bool) (string, int, bool) {
+	addressTerm, masks, hasMasks := strings.Cut(mechanism, "/")
+	_, host, hasHost := strings.Cut(addressTerm, ":")
+	if !hasHost {
+		host = domain
+	} else if host == "" {
+		return "", 0, false
+	}
+
+	prefix4, prefix6 := 32, 128
+	if hasMasks {
+		if suffix6, onlyIPv6 := strings.CutPrefix(masks, "/"); onlyIPv6 {
+			mask, valid := smtpSPFPrefix(suffix6, 128)
+			if !valid {
+				return "", 0, false
+			}
+			prefix6 = mask
+		} else {
+			suffix4, suffix6, hasIPv6 := strings.Cut(masks, "//")
+			mask, valid := smtpSPFPrefix(suffix4, 32)
+			if !valid {
+				return "", 0, false
+			}
+			prefix4 = mask
+			if hasIPv6 {
+				mask, valid := smtpSPFPrefix(suffix6, 128)
+				if !valid {
+					return "", 0, false
+				}
+				prefix6 = mask
+			}
+		}
+	}
+	if ipv4 {
+		return host, prefix4, true
+	}
+	return host, prefix6, true
+}
+
+func smtpSPFPrefix(raw string, maximum int) (int, bool) {
+	prefix, err := strconv.Atoi(raw)
+	return prefix, err == nil && prefix >= 0 && prefix <= maximum && strconv.Itoa(prefix) == raw
+}
+
+func smtpDNSHostMatches(ctx context.Context, resolver smtpSPFResolver, host string, source net.IP, prefix int) bool {
+	network, bits := "ip6", 128
+	if source.To4() != nil {
+		network, bits = "ip4", 32
+	}
+	addresses, err := resolver.LookupIP(ctx, network, host)
+	if err != nil {
+		return false
+	}
+	for _, address := range addresses {
+		if bits == 32 {
+			address = address.To4()
+		} else if address.To4() != nil {
+			continue
+		}
+		subnet := net.IPNet{IP: address, Mask: net.CIDRMask(prefix, bits)}
+		if subnet.Contains(source) {
+			return true
+		}
+	}
+	return false
 }
 
 func localSystemMailFromAddress(systemDomain string) string {
@@ -38649,8 +39662,8 @@ func (a *App) runHostingServerMonitorOnce(ctx context.Context) {
 		if !success {
 			success, responseMS, errorMessage = retryHostingServerNetwork(ctx, hosting)
 		}
-		_ = a.withServerControlDatabaseWrite(ctx, "hosting-monitor-network", func(database *sql.DB) error {
-			return (hostingandsupport.Store{DB: database}).LogServerNetworkCheck(ctx, hosting.InstallationID, hosting.ServerDomain, hosting.ServerIP, success, responseMS, errorMessage)
+		_ = a.writeServerControlDatabase(ctx, "hosting-monitor-network", func(sqlContext context.Context, database *sql.DB) error {
+			return (hostingandsupport.Store{DB: database}).LogServerNetworkCheck(sqlContext, hosting.InstallationID, hosting.ServerDomain, hosting.ServerIP, success, responseMS, errorMessage)
 		})
 		a.checkHostingServerSiteTLS(ctx, hosting)
 	}
@@ -38678,8 +39691,8 @@ func (a *App) checkClientHostingDomains(ctx context.Context, hosting hostingands
 		} else {
 			check.Reachable, check.Scheme, check.ResponseMS, check.Error = checkDomainAtServerIP(ctx, domain, serverIP)
 		}
-		_ = a.withServerControlDatabaseWrite(ctx, "hosting-monitor-domain", func(database *sql.DB) error {
-			return (hostingandsupport.Store{DB: database}).SaveClientHostingDomainCheck(ctx, check)
+		_ = a.writeServerControlDatabase(ctx, "hosting-monitor-domain", func(sqlContext context.Context, database *sql.DB) error {
+			return (hostingandsupport.Store{DB: database}).SaveClientHostingDomainCheck(sqlContext, check)
 		})
 	}
 }
@@ -38780,8 +39793,8 @@ func (a *App) checkHostingServerSiteTLS(ctx context.Context, hosting hostingands
 			continue
 		}
 		check := checkSiteTLSCertificate(ctx, hosting.InstallationID, domain)
-		_ = a.withServerControlDatabaseWrite(ctx, "hosting-monitor-tls", func(database *sql.DB) error {
-			return (hostingandsupport.Store{DB: database}).SaveSiteTLSCheck(ctx, check)
+		_ = a.writeServerControlDatabase(ctx, "hosting-monitor-tls", func(sqlContext context.Context, database *sql.DB) error {
+			return (hostingandsupport.Store{DB: database}).SaveSiteTLSCheck(sqlContext, check)
 		})
 	}
 }
@@ -38905,8 +39918,8 @@ func (a *App) syncMailMonitor(ctx context.Context, deliver func([]byte) error) e
 				}
 			}
 		}
-		if err := a.withServerControlDatabaseWrite(ctx, "mail-monitor-acknowledge", func(database *sql.DB) error {
-			return (mailmonitor.Store{DB: database}).MarkSynced(ctx, events)
+		if err := a.writeServerControlDatabase(ctx, "mail-monitor-acknowledge", func(sqlContext context.Context, database *sql.DB) error {
+			return (mailmonitor.Store{DB: database}).MarkSynced(sqlContext, events)
 		}); err != nil {
 			return err
 		}
@@ -38926,18 +39939,19 @@ func (a *App) handleMailMonitorSync(ctx context.Context, request serviceMailRequ
 	if err := mailmonitor.ValidateBatch(request.MailEvents); err != nil {
 		return err.Error(), http.StatusBadRequest
 	}
-	err := a.withServerControlDatabaseWrite(ctx, "mail-monitor-import", func(database *sql.DB) error {
-		transaction, err := database.BeginTx(ctx, nil)
+	err := a.writeServerControlDatabaseProgress(ctx, "mail-monitor-import", func(sqlContext context.Context, database *sql.DB, report func(string, int, int)) error {
+		transaction, err := database.BeginTx(sqlContext, nil)
 		if err != nil {
 			return err
 		}
 		defer transaction.Rollback()
-		if err := (mailmonitor.Store{DB: transaction}).Import(ctx, request.InstallationID, request.MailEvents); err != nil {
+		if err := (mailmonitor.Store{DB: transaction}).Import(sqlContext, request.InstallationID, request.MailEvents, report); err != nil {
 			return err
 		}
-		if err := (mailmonitor.Store{DB: transaction}).MarkReceived(ctx, request.InstallationID); err != nil {
+		if err := (mailmonitor.Store{DB: transaction}).MarkReceived(sqlContext, request.InstallationID); err != nil {
 			return err
 		}
+		report("commit", len(request.MailEvents), len(request.MailEvents)+1)
 		return transaction.Commit()
 	})
 	if err != nil {
@@ -39727,8 +40741,8 @@ func (a *App) startCentralNetChanIdentity(stop <-chan struct{}) *centralNetChanI
 			go func() {
 				publicKey, err := netchanidentity.Fetch(stop)
 				if err == nil {
-					err = a.withServerControlDatabaseWrite(context.Background(), "central-netchan-identity-save", func(database *sql.DB) error {
-						_, err := database.Exec(`INSERT INTO server_settings(name,value,updated_at) VALUES(?,?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`, "netchan_central_ed25519_public_key", base64.StdEncoding.EncodeToString(publicKey), time.Now().UTC().Format(time.RFC3339))
+					err = a.writeServerControlDatabase(context.Background(), "central-netchan-identity-save", func(sqlContext context.Context, database *sql.DB) error {
+						_, err := database.ExecContext(sqlContext, `INSERT INTO server_settings(name,value,updated_at) VALUES(?,?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`, "netchan_central_ed25519_public_key", base64.StdEncoding.EncodeToString(publicKey), time.Now().UTC().Format(time.RFC3339))
 						return err
 					})
 					if err != nil {
@@ -40305,8 +41319,8 @@ func (a *App) startHostingSupportEventWorker(stop <-chan struct{}) chan hostinga
 }
 
 func (a *App) storeHostingSupportEvent(ctx context.Context, event hostingandsupport.HostingSnapshotEvent) {
-	err := a.withServerControlDatabaseWrite(ctx, "hosting-support-event", func(database *sql.DB) error {
-		return (hostingandsupport.Store{DB: database}).LogSupportEvent(ctx, event)
+	err := a.writeServerControlDatabase(ctx, "hosting-support-event", func(sqlContext context.Context, database *sql.DB) error {
+		return (hostingandsupport.Store{DB: database}).LogSupportEvent(sqlContext, event)
 	})
 	if err != nil {
 		log.Printf("hosting support event store unavailable kind=%s error=%v", event.Kind, err)
@@ -41177,11 +42191,15 @@ func postServiceMailRelayPayload(ctx context.Context, relayURL string, payload, 
 	status := 0
 	peerVersion := "unknown"
 	transport := "https"
-	if parsed, parseErr := url.Parse(relayURL); parseErr == nil && parsed.Scheme == "http" {
-		transport = "http"
+	relayHost := ""
+	if parsed, parseErr := url.Parse(relayURL); parseErr == nil {
+		relayHost = parsed.Hostname()
+		if parsed.Scheme == "http" {
+			transport = "http"
+		}
 	}
 	defer func() {
-		details := fmt.Sprintf("transport=%s netchan_sender=%s netchan_receiver=%s fallback=%t protocol=%s network=tcp", transport, netChanVersionLabel(netchantransport.LibraryVersion()), peerVersion, fallback, protocol)
+		details := fmt.Sprintf("transport=%s netchan_sender=%s netchan_receiver=%s fallback=%t protocol=%s network=tcp host=%s", transport, netChanVersionLabel(netchantransport.LibraryVersion()), peerVersion, fallback, protocol, relayHost)
 		logMailTransportPayload(plainPayload, len(payload), details, status, deliveryErr)
 		label := transport
 		if len(connections) == 1 {
@@ -41343,25 +42361,25 @@ func (a *App) handleHostingSnapshotRequest(ctx context.Context, request serviceM
 	snapshot.ServerStatus = hostingSnapshotServerStatus(snapshot.ServerIP)
 	status := "stored"
 	statusCode := http.StatusOK
-	err := a.withServerControlDatabaseWrite(ctx, "store-hosting-snapshot", func(database *sql.DB) error {
+	err := a.writeServerControlDatabaseProgress(ctx, "store-hosting-snapshot", func(sqlContext context.Context, database *sql.DB, report func(string, int, int)) error {
 		store := hostingandsupport.Store{DB: database}
 		fail := func(message string, code int) error {
 			status = message
 			statusCode = code
-			_ = store.LogRegistrySyncEvent(ctx, request.InstallationID, "error", message)
+			_ = store.LogRegistrySyncEvent(sqlContext, request.InstallationID, "error", message)
 			return errors.New(message)
 		}
-		knownPublicKey, installationFound := store.ServiceMailInstallationPublicKey(ctx, request.InstallationID)
+		knownPublicKey, installationFound := store.ServiceMailInstallationPublicKey(sqlContext, request.InstallationID)
 		if !installationFound {
 			return fail("installation is not registered", http.StatusForbidden)
 		}
 		if strings.TrimSpace(knownPublicKey) != strings.TrimSpace(request.PublicKey) {
 			return fail("installation public key changed", http.StatusForbidden)
 		}
-		if upsertErr := store.UpsertServiceMailInstallation(ctx, request.InstallationID, request.PublicKey, snapshot.ServerIP, snapshotOwnerDomain(snapshot)); upsertErr != nil {
+		if upsertErr := store.UpsertServiceMailInstallation(sqlContext, request.InstallationID, request.PublicKey, snapshot.ServerIP, snapshotOwnerDomain(snapshot)); upsertErr != nil {
 			return fail(upsertErr.Error(), http.StatusBadRequest)
 		}
-		if saveErr := store.SaveHostingSnapshot(ctx, snapshot); saveErr != nil {
+		if saveErr := store.SaveHostingSnapshot(sqlContext, snapshot, report); saveErr != nil {
 			return fail(saveErr.Error(), http.StatusBadRequest)
 		}
 		return nil
@@ -41395,8 +42413,8 @@ func (a *App) notifyHostingSnapshotDiskThreshold(ctx context.Context, snapshot h
 	usedPercent := int(math.Round(float64(usedBytes) / float64(snapshot.DiskTotalBytes) * 100))
 	settingName := "disk_alert_95_" + safeServerSettingSuffix(snapshot.InstallationID)
 	if usedPercent < 90 {
-		_ = a.withServerControlDatabaseWrite(ctx, "clear-disk-alert", func(database *sql.DB) error {
-			_, deleteErr := database.ExecContext(ctx, `DELETE FROM server_settings WHERE name=?`, settingName)
+		_ = a.writeServerControlDatabase(ctx, "clear-disk-alert", func(sqlContext context.Context, database *sql.DB) error {
+			_, deleteErr := database.ExecContext(sqlContext, `DELETE FROM server_settings WHERE name=?`, settingName)
 			return deleteErr
 		})
 		return
@@ -41437,8 +42455,8 @@ func (a *App) notifyHostingSnapshotDiskThreshold(ctx context.Context, snapshot h
 		return
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
-	_ = a.withServerControlDatabaseWrite(ctx, "save-disk-alert", func(database *sql.DB) error {
-		_, saveErr := database.ExecContext(ctx, `INSERT INTO server_settings(name,value,updated_at) VALUES(?,?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`, settingName, now, now)
+	_ = a.writeServerControlDatabase(ctx, "save-disk-alert", func(sqlContext context.Context, database *sql.DB) error {
+		_, saveErr := database.ExecContext(sqlContext, `INSERT INTO server_settings(name,value,updated_at) VALUES(?,?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`, settingName, now, now)
 		return saveErr
 	})
 }
@@ -41553,14 +42571,14 @@ func (a *App) handleServiceMailRelayRequest(ctx context.Context, r *http.Request
 	responseMessage := ""
 	responseStatus := 0
 	shouldSend := false
-	err := a.withServerControlDatabaseWrite(ctx, "service-mail-request", func(database *sql.DB) error {
+	err := a.writeServerControlDatabase(ctx, "service-mail-request", func(sqlContext context.Context, database *sql.DB) error {
 		store := hostingandsupport.Store{DB: database}
 		fail := func(message string, statusCode int) {
 			responseMessage = message
 			responseStatus = statusCode
 			event.Status = "blocked"
 			event.Error = message
-			_ = (mailmonitor.Store{DB: database}).Reject(ctx, request.InstallationID, request.RequestIP, request.CodeKind, message, time.Now())
+			_ = (mailmonitor.Store{DB: database}).Reject(sqlContext, request.InstallationID, request.RequestIP, request.CodeKind, message, time.Now())
 			if a.mailSummaryLogs != nil {
 				select {
 				case a.mailSummaryLogs <- mailmonitor.LogMessage{Key: mailmonitor.LogKey(request.InstallationID, request.RequestIP, request.CodeKind, "rejected"), Text: fmt.Sprintf("MAIL rejected initiator=%s installation=%s reason=%s", diagnosticlog.SafeLogValue(request.RequestIP), diagnosticlog.SafeLogValue(request.InstallationID), mailmonitor.SafeError(errors.New(message)))}:
@@ -41569,10 +42587,10 @@ func (a *App) handleServiceMailRelayRequest(ctx context.Context, r *http.Request
 			}
 
 			for dimension, identity := range map[string]string{"installation_id": request.InstallationID, "source_domain": request.SourceDomain, "source_ip": sourceIP, "subnet": hostingandsupport.ServiceMailIPv4Subnet(sourceIP), "recipient": request.Recipient, "recipient_domain": recipientDomain} {
-				_ = (mailmonitor.Store{DB: database}).RejectRate(ctx, dimension, identity, time.Now())
+				_ = (mailmonitor.Store{DB: database}).RejectRate(sqlContext, dimension, identity, time.Now())
 			}
 		}
-		knownPublicKey, installationFound := store.ServiceMailInstallationPublicKey(ctx, request.InstallationID)
+		knownPublicKey, installationFound := store.ServiceMailInstallationPublicKey(sqlContext, request.InstallationID)
 		if installationFound && strings.TrimSpace(knownPublicKey) != strings.TrimSpace(request.PublicKey) {
 			fail("installation public key changed", http.StatusForbidden)
 			return nil
@@ -41582,18 +42600,18 @@ func (a *App) handleServiceMailRelayRequest(ctx context.Context, r *http.Request
 			if request.HostingSnapshot != nil {
 				lastDomain = firstNonEmpty(snapshotOwnerDomain(*request.HostingSnapshot), lastDomain)
 			}
-			if err := store.UpsertServiceMailInstallation(ctx, request.InstallationID, request.PublicKey, sourceIP, lastDomain); err != nil {
+			if err := store.UpsertServiceMailInstallation(sqlContext, request.InstallationID, request.PublicKey, sourceIP, lastDomain); err != nil {
 				fail(err.Error(), http.StatusBadRequest)
 				return nil
 			}
-			if err := storeServiceMailRequestHostingSnapshot(ctx, store, request, sourceIP); err != nil {
+			if err := storeServiceMailRequestHostingSnapshot(sqlContext, store, request, sourceIP); err != nil {
 				fail(err.Error(), http.StatusBadRequest)
 				return nil
 			}
 			responseMessage, responseStatus = "registered", http.StatusOK
 			return nil
 		}
-		if !store.ServiceMailRelayEnabled(ctx) {
+		if !store.ServiceMailRelayEnabled(sqlContext) {
 			fail("service mail relay is disabled", http.StatusForbidden)
 			return nil
 		}
@@ -41601,36 +42619,36 @@ func (a *App) handleServiceMailRelayRequest(ctx context.Context, r *http.Request
 			fail("installation is not registered", http.StatusForbidden)
 			return nil
 		}
-		if err := store.UpsertServiceMailInstallation(ctx, request.InstallationID, request.PublicKey, sourceIP, request.SourceDomain); err != nil {
+		if err := store.UpsertServiceMailInstallation(sqlContext, request.InstallationID, request.PublicKey, sourceIP, request.SourceDomain); err != nil {
 			fail(err.Error(), http.StatusBadRequest)
 			return nil
 		}
-		if err := storeServiceMailRequestHostingSnapshot(ctx, store, request, sourceIP); err != nil {
+		if err := storeServiceMailRequestHostingSnapshot(sqlContext, store, request, sourceIP); err != nil {
 			fail(err.Error(), http.StatusBadRequest)
 			return nil
 		}
-		if blocked, blockErr := (mailmonitor.Store{DB: database}).Blocked(ctx, request.InstallationID, request.RequestIP); blockErr != nil {
+		if blocked, blockErr := (mailmonitor.Store{DB: database}).Blocked(sqlContext, request.InstallationID, request.RequestIP); blockErr != nil {
 			return blockErr
 		} else if blocked {
 			fail("mail initiator IP is blocked", http.StatusForbidden)
 			return nil
 		}
-		if store.ServiceMailInstallationBlocked(ctx, request.InstallationID) {
+		if store.ServiceMailInstallationBlocked(sqlContext, request.InstallationID) {
 			fail("installation is blocked", http.StatusForbidden)
 			return nil
 		}
-		if reason, blocked := store.ServiceMailBlocked(ctx, request.InstallationID, sourceIP, request.Recipient, recipientDomain); blocked {
+		if reason, blocked := store.ServiceMailBlocked(sqlContext, request.InstallationID, sourceIP, request.Recipient, recipientDomain); blocked {
 			fail("blocked by rule "+reason, http.StatusForbidden)
 			return nil
 		}
-		if cancellation, cancelErr := (mailmonitor.Store{DB: database}).CancelStatus(ctx, request.InstallationID, request.MessageID); cancelErr != nil {
+		if cancellation, cancelErr := (mailmonitor.Store{DB: database}).CancelStatus(sqlContext, request.InstallationID, request.MessageID); cancelErr != nil {
 			return cancelErr
 		} else if cancellation == "requested" || cancellation == "cancelled" {
 			fail("mail delivery cancelled", http.StatusConflict)
 			return nil
 		}
 		if strings.TrimSpace(request.MessageID) != "" {
-			existingRecord, found, lookupErr := mailout.ByID(ctx, database, request.MessageID)
+			existingRecord, found, lookupErr := mailout.ByID(sqlContext, database, request.MessageID)
 			if lookupErr != nil {
 				fail(lookupErr.Error(), http.StatusInternalServerError)
 				return nil
@@ -41645,12 +42663,12 @@ func (a *App) handleServiceMailRelayRequest(ctx context.Context, r *http.Request
 			}
 		}
 		if serviceMailKindIsRecipientVerification(request.CodeKind) {
-			if err := store.UpsertServiceMailRecipient(ctx, request.InstallationID, request.Recipient, "verified", "confirmed"); err != nil {
+			if err := store.UpsertServiceMailRecipient(sqlContext, request.InstallationID, request.Recipient, "verified", "confirmed"); err != nil {
 				fail(err.Error(), http.StatusBadRequest)
 				return nil
 			}
 			event.Status = "verified"
-			_ = store.LogServiceMailEvent(ctx, event)
+			_ = store.LogServiceMailEvent(sqlContext, event)
 			responseMessage, responseStatus = "verified", http.StatusOK
 			return nil
 		}
@@ -41662,11 +42680,11 @@ func (a *App) handleServiceMailRelayRequest(ctx context.Context, r *http.Request
 			fail(err.Error(), http.StatusBadRequest)
 			return nil
 		}
-		if reason, limited := serviceMailRateLimited(ctx, store, request, sourceIP, recipientDomain); limited {
+		if reason, limited := serviceMailRateLimited(sqlContext, store, request, sourceIP, recipientDomain); limited {
 			fail(reason, http.StatusTooManyRequests)
 			return nil
 		}
-		if reason, allowed := serviceMailRecipientAllowed(ctx, store, request); !allowed {
+		if reason, allowed := serviceMailRecipientAllowed(sqlContext, store, request); !allowed {
 			fail(reason, http.StatusForbidden)
 			return nil
 		}
@@ -41715,15 +42733,15 @@ func (a *App) handleServiceMailRelayRequest(ctx context.Context, r *http.Request
 		switch {
 		case result.Pending:
 			event.Status = mailout.StatusPending
-			_ = a.withServerControlDatabaseWrite(ctx, "log-service-mail-pending", func(database *sql.DB) error {
-				return (hostingandsupport.Store{DB: database}).LogServiceMailEvent(ctx, event)
+			_ = a.writeServerControlDatabase(ctx, "log-service-mail-pending", func(sqlContext context.Context, database *sql.DB) error {
+				return (hostingandsupport.Store{DB: database}).LogServiceMailEvent(sqlContext, event)
 			})
 			return mailout.StatusPending, http.StatusAccepted
 		case result.Err != nil:
 			event.Status = mailout.StatusFailed
 			event.Error = result.Err.Error()
-			_ = a.withServerControlDatabaseWrite(ctx, "log-service-mail-error", func(database *sql.DB) error {
-				return (hostingandsupport.Store{DB: database}).LogServiceMailEvent(ctx, event)
+			_ = a.writeServerControlDatabase(ctx, "log-service-mail-error", func(sqlContext context.Context, database *sql.DB) error {
+				return (hostingandsupport.Store{DB: database}).LogServiceMailEvent(sqlContext, event)
 			})
 			if mailout.IsPermanentFailure(result.Err) {
 				return result.Err.Error(), http.StatusUnprocessableEntity
@@ -41731,8 +42749,8 @@ func (a *App) handleServiceMailRelayRequest(ctx context.Context, r *http.Request
 			return result.Err.Error(), http.StatusBadGateway
 		default:
 			event.Status = mailout.StatusSent
-			_ = a.withServerControlDatabaseWrite(ctx, "log-service-mail-sent", func(database *sql.DB) error {
-				return (hostingandsupport.Store{DB: database}).LogServiceMailEvent(ctx, event)
+			_ = a.writeServerControlDatabase(ctx, "log-service-mail-sent", func(sqlContext context.Context, database *sql.DB) error {
+				return (hostingandsupport.Store{DB: database}).LogServiceMailEvent(sqlContext, event)
 			})
 			return mailout.StatusSent, http.StatusOK
 		}
@@ -41742,14 +42760,14 @@ func (a *App) handleServiceMailRelayRequest(ctx context.Context, r *http.Request
 	if err := a.defaultEmailSender()(sendCtx, message); err != nil {
 		event.Status = "error"
 		event.Error = err.Error()
-		_ = a.withServerControlDatabaseWrite(ctx, "log-service-mail-error", func(database *sql.DB) error {
-			return (hostingandsupport.Store{DB: database}).LogServiceMailEvent(ctx, event)
+		_ = a.writeServerControlDatabase(ctx, "log-service-mail-error", func(sqlContext context.Context, database *sql.DB) error {
+			return (hostingandsupport.Store{DB: database}).LogServiceMailEvent(sqlContext, event)
 		})
 		return err.Error(), http.StatusBadGateway
 	}
 	event.Status = "sent"
-	_ = a.withServerControlDatabaseWrite(ctx, "log-service-mail-sent", func(database *sql.DB) error {
-		return (hostingandsupport.Store{DB: database}).LogServiceMailEvent(ctx, event)
+	_ = a.writeServerControlDatabase(ctx, "log-service-mail-sent", func(sqlContext context.Context, database *sql.DB) error {
+		return (hostingandsupport.Store{DB: database}).LogServiceMailEvent(sqlContext, event)
 	})
 	return "sent", http.StatusOK
 }
@@ -42056,8 +43074,8 @@ func (a *App) serviceMailLocalKeyPair(ctx context.Context) (string, ed25519.Publ
 	var privateKey ed25519.PrivateKey
 	// Read, validation and creation belong to one owner job. Concurrent startup
 	// subscribers must never generate and publish different installation keys.
-	err := a.withServerControlDatabaseWrite(ctx, "service-mail-key-pair", func(database *sql.DB) error {
-		transaction, err := database.BeginTx(ctx, nil)
+	err := a.writeServerControlDatabase(ctx, "service-mail-key-pair", func(sqlContext context.Context, database *sql.DB) error {
+		transaction, err := database.BeginTx(sqlContext, nil)
 		if err != nil {
 			return err
 		}
@@ -42066,15 +43084,15 @@ func (a *App) serviceMailLocalKeyPair(ctx context.Context) (string, ed25519.Publ
 		// Normal requests have a channel-owned writer. Compatibility startup
 		// handles can coexist, so acquire the persistent write turn before
 		// reading any part of the identity, not just before saving new keys.
-		if _, err := transaction.ExecContext(ctx, `INSERT INTO server_settings(name,value,updated_at) VALUES(?,?,?) ON CONFLICT(name) DO NOTHING`, "service_mail_installation_id", "", now); err != nil {
+		if _, err := transaction.ExecContext(sqlContext, `INSERT INTO server_settings(name,value,updated_at) VALUES(?,?,?) ON CONFLICT(name) DO NOTHING`, "service_mail_installation_id", "", now); err != nil {
 			return err
 		}
-		if _, err := transaction.ExecContext(ctx, `UPDATE server_settings SET value=value WHERE name=?`, "service_mail_installation_id"); err != nil {
+		if _, err := transaction.ExecContext(sqlContext, `UPDATE server_settings SET value=value WHERE name=?`, "service_mail_installation_id"); err != nil {
 			return err
 		}
 		var settings [3]string
 		for index, name := range []string{"service_mail_installation_id", "service_mail_public_key", "service_mail_private_key"} {
-			readErr := transaction.QueryRowContext(ctx, `SELECT value FROM server_settings WHERE name=?`, name).Scan(&settings[index])
+			readErr := transaction.QueryRowContext(sqlContext, `SELECT value FROM server_settings WHERE name=?`, name).Scan(&settings[index])
 			if readErr != nil && !errors.Is(readErr, sql.ErrNoRows) {
 				return readErr
 			}
@@ -42099,7 +43117,7 @@ func (a *App) serviceMailLocalKeyPair(ctx context.Context) (string, ed25519.Publ
 			"service_mail_public_key":      base64.StdEncoding.EncodeToString(generatedPublicKey),
 			"service_mail_private_key":     base64.StdEncoding.EncodeToString(generatedPrivateKey),
 		} {
-			if _, err := transaction.ExecContext(ctx, `INSERT INTO server_settings(name,value,updated_at) VALUES(?,?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`, settingName, settingText, now); err != nil {
+			if _, err := transaction.ExecContext(sqlContext, `INSERT INTO server_settings(name,value,updated_at) VALUES(?,?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`, settingName, settingText, now); err != nil {
 				return err
 			}
 		}
@@ -42175,6 +43193,25 @@ func mailDeliveryFailure(err error) string {
 	}
 	if errors.Is(err, context.Canceled) {
 		return "Delivery canceled"
+	}
+	if errors.Is(err, errSMTPSourceSPF) {
+		return "SMTP source is not authorized by SPF"
+	}
+	if errors.Is(err, errSMTPSourceReverseDNS) {
+		return "SMTP source is missing matching reverse DNS"
+	}
+	var relayRejection serviceMailRelayRejection
+	if errors.As(err, &relayRejection) {
+		switch {
+		case relayRejection.StatusCode == http.StatusTooManyRequests:
+			return "Mail relay rate limit reached"
+		case relayRejection.StatusCode == http.StatusUnauthorized || relayRejection.StatusCode == http.StatusForbidden:
+			return "Mail relay refused authorization"
+		case relayRejection.StatusCode >= 500:
+			return "Mail relay unavailable"
+		default:
+			return "Mail relay rejected the request"
+		}
 	}
 	var dnsError *net.DNSError
 	if errors.As(err, &dnsError) {
@@ -42408,21 +43445,21 @@ func purgeExpiredEmailConfirmations(confirmationsByToken map[string]EmailConfirm
 func (a *App) saveRegistrationConfirmation(ctx context.Context, confirmation EmailConfirmation) error {
 	if a.controlDatabase != nil {
 		now := time.Now().UTC().Format(time.RFC3339)
-		err := a.withServerControlDatabaseWrite(ctx, "save-registration-confirmation", func(database *sql.DB) error {
-			if _, deleteErr := database.ExecContext(ctx, `DELETE FROM registration_confirmations WHERE expires_at<>'' AND expires_at<?`, now); deleteErr != nil {
+		err := a.writeServerControlDatabase(ctx, "save-registration-confirmation", func(sqlContext context.Context, database *sql.DB) error {
+			if _, deleteErr := database.ExecContext(sqlContext, `DELETE FROM registration_confirmations WHERE expires_at<>'' AND expires_at<?`, now); deleteErr != nil {
 				return deleteErr
 			}
-			if _, deleteErr := database.ExecContext(ctx, `DELETE FROM registration_confirmations WHERE token=? OR (domain=? AND email=?)`, confirmation.Token, confirmation.Domain, confirmation.Email); deleteErr != nil {
+			if _, deleteErr := database.ExecContext(sqlContext, `DELETE FROM registration_confirmations WHERE token=? OR (domain=? AND email=?)`, confirmation.Token, confirmation.Domain, confirmation.Email); deleteErr != nil {
 				return deleteErr
 			}
 			var pendingCount int
-			if err := database.QueryRowContext(ctx, `SELECT COUNT(*) FROM registration_confirmations WHERE domain=? AND action='register' AND expires_at>?`, confirmation.Domain, now).Scan(&pendingCount); err != nil {
+			if err := database.QueryRowContext(sqlContext, `SELECT COUNT(*) FROM registration_confirmations WHERE domain=? AND action='register' AND expires_at>?`, confirmation.Domain, now).Scan(&pendingCount); err != nil {
 				return err
 			}
 			if pendingCount >= 5 {
 				return errors.New("too many pending registrations for this site")
 			}
-			_, insertErr := database.ExecContext(ctx, `INSERT INTO registration_confirmations(token,domain,action,email,password,current_email,return_path,language_code,created_at,expires_at,form_token,verification_code,attempts,workflow) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			_, insertErr := database.ExecContext(sqlContext, `INSERT INTO registration_confirmations(token,domain,action,email,password,current_email,return_path,language_code,created_at,expires_at,form_token,verification_code,attempts,workflow) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 				confirmation.Token, confirmation.Domain, confirmation.Action, confirmation.Email, confirmation.Password, confirmation.CurrentEmail, confirmation.ReturnPath, confirmation.LanguageCode, now, confirmation.ExpiresAt, confirmation.FormToken, confirmation.Code, confirmation.Attempts, confirmation.Workflow)
 			return insertErr
 		})
@@ -42488,8 +43525,8 @@ func (a *App) deleteRegistrationConfirmation(ctx context.Context, token string) 
 	case <-ctx.Done():
 	}
 	if a.controlDatabase != nil {
-		_ = a.withServerControlDatabaseWrite(ctx, "delete-registration-confirmation", func(database *sql.DB) error {
-			_, err := database.ExecContext(ctx, `DELETE FROM registration_confirmations WHERE token=?`, strings.TrimSpace(token))
+		_ = a.writeServerControlDatabase(ctx, "delete-registration-confirmation", func(sqlContext context.Context, database *sql.DB) error {
+			_, err := database.ExecContext(sqlContext, `DELETE FROM registration_confirmations WHERE token=?`, strings.TrimSpace(token))
 			return err
 		})
 	}
@@ -42504,7 +43541,24 @@ func (a *App) defaultEmailSender() mailout.Sender {
 				hostName = systemHostName
 			}
 		}
-		sender = mailout.DirectSender{Hostname: hostName}.Send
+		sender = func(ctx context.Context, message mailout.Message) error {
+			direct := mailout.DirectSender{Hostname: hostName}
+			if a.webPublicIPs != nil {
+				address, err := a.webPrimaryIP(ctx.Done(), emailAddressDomain(message.From))
+				if err != nil {
+					return fmt.Errorf("select main SMTP source: %w", err)
+				}
+				direct.SourceIP = net.ParseIP(address)
+				if direct.SourceIP == nil {
+					return errors.New("main external SMTP source is unavailable")
+				}
+				if err := verifyDirectSMTPSource(ctx, emailAddressDomain(message.From), direct.SourceIP); err != nil {
+					a.recordControlIncident(randomAccessToken(), "smtp-source", fmt.Sprintf("sender_domain=%s source=%s reason=%s", emailAddressDomain(message.From), direct.SourceIP, mailmonitor.SafeError(err)))
+					return err
+				}
+			}
+			return direct.Send(ctx, message)
+		}
 	}
 	if a.durableMailTasks != nil {
 		return sender
@@ -42522,6 +43576,35 @@ func (a *App) defaultEmailSender() mailout.Sender {
 		}
 		return deliveryErr
 	}
+}
+
+var errSMTPSourceSPF = errors.New("SMTP source is not authorized by SPF")
+var errSMTPSourceReverseDNS = errors.New("SMTP source is missing matching reverse DNS")
+
+func verifyDirectSMTPSource(ctx context.Context, domain string, source net.IP) error {
+	records, err := net.DefaultResolver.LookupTXT(ctx, domain)
+	if err != nil {
+		return fmt.Errorf("lookup SMTP envelope sender SPF: %w", err)
+	}
+	if !smtpSPFAllows(ctx, domain, records, source) {
+		return fmt.Errorf("%w: %s", errSMTPSourceSPF, source)
+	}
+	names, err := net.DefaultResolver.LookupAddr(ctx, source.String())
+	if err != nil {
+		return fmt.Errorf("%w: %v", errSMTPSourceReverseDNS, err)
+	}
+	for _, name := range names {
+		addresses, err := net.DefaultResolver.LookupIPAddr(ctx, name)
+		if err != nil {
+			continue
+		}
+		for _, address := range addresses {
+			if address.IP.Equal(source) {
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf("%w: %s", errSMTPSourceReverseDNS, source)
 }
 
 func (a *App) emailFromAddress(domain string) string {
@@ -43540,9 +44623,10 @@ type registrationCooldownView struct {
 
 func (a *App) readRegistrationCooldown(r *http.Request) (mailguard.Registration, error) {
 	var registration mailguard.Registration
+	requestSiteDomain := a.siteDomain(r.Context(), r)
 	err := a.withAccountMailTransaction(r, "registration-mail-status", func(transaction *sql.Tx) error {
 		var readErr error
-		registration, readErr = mailguard.ReadRegistration(transaction, accountClientIP(r), a.siteDomain(r.Context(), r), time.Now().UTC())
+		registration, readErr = mailguard.ReadRegistration(transaction, accountClientIP(r), requestSiteDomain, time.Now().UTC())
 		return readErr
 	})
 	if err == nil && registration.AbuseDetected {
@@ -43586,7 +44670,7 @@ func (a *App) runRegistrationCooldownProcess(stop <-chan struct{}) {
 		})
 		cancel()
 		if err != nil {
-			log.Printf("MAIL registration expiry write failed error_type=%T", err)
+			log.Printf("MAIL registration expiry write failed operation=registration-mail-expiry reason=%s", mailmonitor.SafeError(err))
 		} else {
 			for _, registration := range detected {
 				a.recordRegistrationMailAbuse(registration, "")
@@ -43605,8 +44689,8 @@ func (a *App) runRegistrationCooldownProcess(stop <-chan struct{}) {
 func (a *App) finishRegistrationAttempt(attemptID, outcome string) error {
 	adapterContext, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	err := a.withServerControlDatabaseWrite(adapterContext, "registration-mail-outcome", func(database *sql.DB) error {
-		transaction, beginErr := database.BeginTx(adapterContext, nil)
+	err := a.writeServerControlDatabase(adapterContext, "registration-mail-outcome", func(sqlContext context.Context, database *sql.DB) error {
+		transaction, beginErr := database.BeginTx(sqlContext, nil)
 		if beginErr != nil {
 			return beginErr
 		}
@@ -43697,13 +44781,14 @@ func (a *App) addAccountCaptchaToView(r *http.Request, view map[string]any, purp
 		return err
 	}
 	allowed := false
+	requestSiteDomain := a.siteDomain(r.Context(), r)
 	err = a.withAccountMailTransaction(r, "account-captcha-form", func(transaction *sql.Tx) error {
 		blocked, readErr := mailguard.Blocked(transaction, accountClientIP(r), time.Now().UTC())
 		if readErr != nil || blocked {
 			return readErr
 		}
 		var saveErr error
-		allowed, saveErr = captcha.Save(transaction, challenge, accountClientIP(r), a.siteDomain(r.Context(), r), purpose, time.Now().UTC())
+		allowed, saveErr = captcha.Save(transaction, challenge, accountClientIP(r), requestSiteDomain, purpose, time.Now().UTC())
 		return saveErr
 	})
 	if err != nil {
@@ -43722,8 +44807,8 @@ func (a *App) addAccountCaptchaToView(r *http.Request, view map[string]any, purp
 }
 
 func (a *App) withAccountMailTransaction(r *http.Request, operation string, write func(*sql.Tx) error) error {
-	return a.withServerControlDatabaseWrite(r.Context(), operation, func(database *sql.DB) error {
-		transaction, err := database.BeginTx(r.Context(), nil)
+	return a.writeServerControlDatabase(r.Context(), operation, func(sqlContext context.Context, database *sql.DB) error {
+		transaction, err := database.BeginTx(sqlContext, nil)
 		if err != nil {
 			return err
 		}
@@ -43783,9 +44868,10 @@ func (a *App) authorizeAccountMailForm(w http.ResponseWriter, r *http.Request, p
 	verified := false
 	reservation := mailguard.Decision{}
 	if challengeToken != "" {
+		requestSiteDomain := a.siteDomain(r.Context(), r)
 		err = a.withAccountMailTransaction(r, "account-mail-verify", func(transaction *sql.Tx) error {
 			var verifyErr error
-			verified, verifyErr = captcha.Verify(transaction, challengeToken, r.FormValue("captcha"), ip, a.siteDomain(r.Context(), r), purpose, now)
+			verified, verifyErr = captcha.Verify(transaction, challengeToken, r.FormValue("captcha"), ip, requestSiteDomain, purpose, now)
 			if verifyErr != nil || !verified {
 				return verifyErr
 			}
@@ -43878,13 +44964,14 @@ func (a *App) captchaImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	allowed := false
+	requestSiteDomain := a.siteDomain(r.Context(), r)
 	err = a.withAccountMailTransaction(r, "account-captcha-issue", func(transaction *sql.Tx) error {
 		blocked, readErr := mailguard.Blocked(transaction, accountClientIP(r), time.Now().UTC())
 		if readErr != nil || blocked {
 			return readErr
 		}
 		var saveErr error
-		allowed, saveErr = captcha.Save(transaction, challenge, accountClientIP(r), a.siteDomain(r.Context(), r), purpose, time.Now().UTC())
+		allowed, saveErr = captcha.Save(transaction, challenge, accountClientIP(r), requestSiteDomain, purpose, time.Now().UTC())
 		return saveErr
 	})
 	if err != nil {
@@ -45862,8 +46949,8 @@ func (a *App) updateSiteQuotaLimit(ctx context.Context, rawDomain string, limitB
 	if sameSiteQuotaPath(candidate.path, a.serverControlDBPath()) {
 		var updatedRow siteQuotaRow
 		var err error
-		err = a.withServerControlDatabaseWrite(ctx, "update-control-database-quota", func(database *sql.DB) error {
-			updatedRow, err = a.updateSiteQuotaLimitInDatabase(ctx, database, candidate, domain, limitBytes)
+		err = a.writeServerControlDatabase(ctx, "update-control-database-quota", func(sqlContext context.Context, database *sql.DB) error {
+			updatedRow, err = a.updateSiteQuotaLimitInDatabase(sqlContext, database, candidate, domain, limitBytes)
 			return err
 		})
 		return updatedRow, err
@@ -46671,6 +47758,21 @@ func (a *App) withServerControlDatabaseRead(ctx context.Context, purpose string,
 	return a.withServerControlDatabase(ctx, serverControlDatabaseRead, purpose, run)
 }
 
+func (a *App) writeServerControlDatabase(ctx context.Context, purpose string, run func(context.Context, *sql.DB) error) error {
+	return a.writeServerControlDatabaseProgress(ctx, purpose, func(boundary context.Context, database *sql.DB, _ func(string, int, int)) error {
+		return run(boundary, database)
+	})
+}
+
+func (a *App) writeServerControlDatabaseProgress(ctx context.Context, purpose string, run func(context.Context, *sql.DB, func(string, int, int)) error) error {
+	if a.controlDatabase == nil || a.publicBoundary {
+		return a.withServerControlDatabase(ctx, serverControlDatabaseWrite, purpose, func(database *sql.DB) error {
+			return run(ctx, database, func(string, int, int) {})
+		})
+	}
+	return a.controlDatabase.submitControlDatabase(requesttiming.WithCollector(ctx, a.requestTimings), serverControlDatabaseWrite, purpose, nil, run)
+}
+
 func (a *App) withServerControlDatabaseWrite(ctx context.Context, purpose string, run func(*sql.DB) error) error {
 	return a.withServerControlDatabase(ctx, serverControlDatabaseWrite, purpose, run)
 }
@@ -46744,8 +47846,8 @@ func (a *App) ensureServerOwnerExists(ctx context.Context) {
 	if !found {
 		return
 	}
-	_ = a.withServerControlDatabaseWrite(ctx, "promote-recovered-server-owner", func(database *sql.DB) error {
-		(hostingandsupport.Store{DB: database}).PromoteOwnerIfMissing(ctx, domain, email)
+	_ = a.writeServerControlDatabase(ctx, "promote-recovered-server-owner", func(sqlContext context.Context, database *sql.DB) error {
+		(hostingandsupport.Store{DB: database}).PromoteOwnerIfMissing(sqlContext, domain, email)
 		return nil
 	})
 	a.refreshHostingAndSupportPanel()
@@ -46812,8 +47914,8 @@ func (a *App) promoteFirstServerOwner(ctx context.Context, domain, email string)
 	if domain == "" || email == "" {
 		return
 	}
-	_ = a.withServerControlDatabaseWrite(ctx, "promote-first-server-owner", func(database *sql.DB) error {
-		(hostingandsupport.Store{DB: database}).PromoteOwnerIfMissing(ctx, domain, email)
+	_ = a.writeServerControlDatabase(ctx, "promote-first-server-owner", func(sqlContext context.Context, database *sql.DB) error {
+		(hostingandsupport.Store{DB: database}).PromoteOwnerIfMissing(sqlContext, domain, email)
 		return nil
 	})
 	a.invalidatePublicTrialAvailability()
@@ -53806,21 +54908,21 @@ func (a *App) saveWebPublicIPSettings(next serverip.Settings, stop <-chan struct
 		case <-finished:
 		}
 	}()
-	persist := func(database *sql.DB) error {
-		transaction, beginErr := database.BeginTx(boundary, nil)
+	persist := func(sqlContext context.Context, database *sql.DB) error {
+		transaction, beginErr := database.BeginTx(sqlContext, nil)
 		if beginErr != nil {
 			return beginErr
 		}
 		defer transaction.Rollback()
 		var previous string
 		var writeErr error
-		readErr := transaction.QueryRowContext(boundary, `SELECT value FROM server_settings WHERE name=?`, webPublicIPSettingsKey).Scan(&previous)
+		readErr := transaction.QueryRowContext(sqlContext, `SELECT value FROM server_settings WHERE name=?`, webPublicIPSettingsKey).Scan(&previous)
 		if errors.Is(readErr, sql.ErrNoRows) {
-			_, writeErr = transaction.ExecContext(boundary, `INSERT INTO server_settings(name,value,updated_at) VALUES(?,?,?)`, webPublicIPSettingsKey, string(encoded), time.Now().UTC().Format(time.RFC3339))
+			_, writeErr = transaction.ExecContext(sqlContext, `INSERT INTO server_settings(name,value,updated_at) VALUES(?,?,?)`, webPublicIPSettingsKey, string(encoded), time.Now().UTC().Format(time.RFC3339))
 		} else if readErr != nil {
 			return readErr
 		} else {
-			_, writeErr = transaction.ExecContext(boundary, `UPDATE server_settings SET value=?,updated_at=? WHERE name=?`, string(encoded), time.Now().UTC().Format(time.RFC3339), webPublicIPSettingsKey)
+			_, writeErr = transaction.ExecContext(sqlContext, `UPDATE server_settings SET value=?,updated_at=? WHERE name=?`, string(encoded), time.Now().UTC().Format(time.RFC3339), webPublicIPSettingsKey)
 		}
 		if writeErr != nil {
 			return writeErr
@@ -53829,9 +54931,9 @@ func (a *App) saveWebPublicIPSettings(next serverip.Settings, stop <-chan struct
 	}
 	completed := make(chan error, 1)
 	entered := make(chan struct{})
-	dispatchErr := a.withServerControlDatabaseWrite(boundary, "public-ip-save", func(database *sql.DB) error {
+	dispatchErr := a.writeServerControlDatabase(boundary, "public-ip-save", func(sqlContext context.Context, database *sql.DB) error {
 		close(entered)
-		result := persist(database)
+		result := persist(sqlContext, database)
 		completed <- result
 		return result
 	})
@@ -60621,7 +61723,9 @@ func (a *App) serverUpdateSocket(w http.ResponseWriter, r *http.Request) {
 					break
 				}
 				if command.Action == "campaign_cancel" {
-					err := a.withServerControlDatabaseWrite(r.Context(), "announcement-cancel", func(database *sql.DB) error { return updateannounce.Cancel(database, command.Version) })
+					err := a.writeServerControlDatabase(r.Context(), "announcement-cancel", func(sqlContext context.Context, database *sql.DB) error {
+						return updateannounce.Cancel(database, command.Version)
+					})
 					if err != nil {
 						response.Error = err.Error()
 					}
@@ -60638,7 +61742,7 @@ func (a *App) serverUpdateSocket(w http.ResponseWriter, r *http.Request) {
 						response.Error = "The stable release changed; preview and confirm it again"
 						break
 					}
-					if err := a.withServerControlDatabaseWrite(r.Context(), "announcement-start", func(database *sql.DB) error {
+					if err := a.writeServerControlDatabase(r.Context(), "announcement-start", func(sqlContext context.Context, database *sql.DB) error {
 						return updateannounce.Start(database, preview.Version, command.Reason, time.Now().UTC())
 					}); err != nil {
 						response.Error = err.Error()
@@ -60798,7 +61902,9 @@ func (a *App) startAnnouncementSubsystems(supervised bool, stop <-chan struct{})
 						log.Printf("UPDATE campaigns suspended: %v", err)
 						continue
 					}
-					if err := a.withServerControlDatabaseWrite(context.Background(), "announcement-campaign-queue", func(database *sql.DB) error { return updateannounce.Queue(database, time.Now().UTC()) }); err != nil {
+					if err := a.writeServerControlDatabase(context.Background(), "announcement-campaign-queue", func(sqlContext context.Context, database *sql.DB) error {
+						return updateannounce.Queue(database, time.Now().UTC())
+					}); err != nil {
 						log.Printf("UPDATE campaign queue: %v", err)
 					}
 				}
@@ -61058,7 +62164,9 @@ func (a *App) deliverReleaseAnnouncement(stop <-chan struct{}, record mailout.Re
 }
 
 func (a *App) markAnnouncementDelivery(version, email, status string) error {
-	return a.withServerControlDatabaseWrite(context.Background(), "announcement-delivery-result", func(database *sql.DB) error { return updateannounce.Mark(database, version, email, status) })
+	return a.writeServerControlDatabase(context.Background(), "announcement-delivery-result", func(sqlContext context.Context, database *sql.DB) error {
+		return updateannounce.Mark(database, version, email, status)
+	})
 }
 
 func releaseAnnouncementMessage(language, reason, version, current, recipient string, links []authmail.NoticeLink) (mailout.Message, error) {
@@ -61152,10 +62260,10 @@ func (a *App) confirmRegistrationDomain(r *http.Request, confirmation EmailConfi
 		}
 	}
 	var created bool
-	err := a.withServerControlDatabaseWrite(ctx, "confirm-domain-reservation", func(db *sql.DB) error {
+	err := a.writeServerControlDatabase(ctx, "confirm-domain-reservation", func(sqlContext context.Context, db *sql.DB) error {
 		if confirmation.Workflow == "new_site" {
 			var activeTrial int
-			if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM domain_registration_claims WHERE domain=? AND kind='trial'`, confirmation.Domain).Scan(&activeTrial); err != nil {
+			if err := db.QueryRowContext(sqlContext, `SELECT COUNT(*) FROM domain_registration_claims WHERE domain=? AND kind='trial'`, confirmation.Domain).Scan(&activeTrial); err != nil {
 				return err
 			}
 			if activeTrial > 0 {
@@ -61163,7 +62271,7 @@ func (a *App) confirmRegistrationDomain(r *http.Request, confirmation EmailConfi
 			}
 		}
 		var err error
-		created, err = domainregistration.Claim(ctx, db, confirmation.Domain, confirmation.Token, confirmation.Email, "registration")
+		created, err = domainregistration.Claim(sqlContext, db, confirmation.Domain, confirmation.Token, confirmation.Email, "registration")
 		return err
 	})
 	if err != nil {
@@ -61194,20 +62302,20 @@ func (a *App) claimTrialDomain(ctx context.Context, domain, token string) error 
 	if a.controlDatabase == nil {
 		return nil
 	}
-	return a.withServerControlDatabaseWrite(ctx, "claim-trial-domain", func(db *sql.DB) error {
+	return a.writeServerControlDatabase(ctx, "claim-trial-domain", func(sqlContext context.Context, db *sql.DB) error {
 		maximumSites := publicTrialAnonymousSiteLimit
-		if configured, err := strconv.Atoi(hostingandsupport.SettingText(ctx, db, "public_trial_max_unverified_sites")); err == nil && configured >= 1 && configured <= 1000 {
+		if configured, err := strconv.Atoi(hostingandsupport.SettingText(sqlContext, db, "public_trial_max_unverified_sites")); err == nil && configured >= 1 && configured <= 1000 {
 			maximumSites = configured
 		}
 		var claimedSites int
 		now := time.Now().UTC()
-		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM domain_registration_claims WHERE kind='trial' AND (confirmed_at>? OR domain IN (SELECT domain FROM public_trial_sites WHERE status IN ('private','email_pending','email_verified','active') AND delete_after>?))`, now.Add(-5*time.Minute).Format(time.RFC3339), now.Format(time.RFC3339)).Scan(&claimedSites); err != nil {
+		if err := db.QueryRowContext(sqlContext, `SELECT COUNT(*) FROM domain_registration_claims WHERE kind='trial' AND (confirmed_at>? OR domain IN (SELECT domain FROM public_trial_sites WHERE status IN ('private','email_pending','email_verified','active') AND delete_after>?))`, now.Add(-5*time.Minute).Format(time.RFC3339), now.Format(time.RFC3339)).Scan(&claimedSites); err != nil {
 			return err
 		}
 		if claimedSites >= maximumSites {
 			return publicTrialCapacityError{}
 		}
-		_, err := domainregistration.Claim(ctx, db, domain, token, "", "trial")
+		_, err := domainregistration.Claim(sqlContext, db, domain, token, "", "trial")
 		return err
 	})
 }
@@ -61220,13 +62328,13 @@ func (a *App) reservePublicTrialIPAdmission(ctx context.Context, clientIP, kind,
 	allowed := false
 	retryAfter := 60
 	now := time.Now().UTC().Unix()
-	err := a.withServerControlDatabaseWrite(ctx, "public-trial-ip-admit", func(database *sql.DB) error {
-		if _, err := database.ExecContext(ctx, `DELETE FROM public_trial_ip_admissions WHERE created_at<?`, now-int64((24*time.Hour).Seconds())); err != nil {
+	err := a.writeServerControlDatabase(ctx, "public-trial-ip-admit", func(sqlContext context.Context, database *sql.DB) error {
+		if _, err := database.ExecContext(sqlContext, `DELETE FROM public_trial_ip_admissions WHERE created_at<?`, now-int64((24*time.Hour).Seconds())); err != nil {
 			return err
 		}
 		var count int
 		var oldest int64
-		if err := database.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(MIN(created_at),0) FROM public_trial_ip_admissions WHERE client_ip=? AND kind=?`, clientIP, kind).Scan(&count, &oldest); err != nil {
+		if err := database.QueryRowContext(sqlContext, `SELECT COUNT(*),COALESCE(MIN(created_at),0) FROM public_trial_ip_admissions WHERE client_ip=? AND kind=?`, clientIP, kind).Scan(&count, &oldest); err != nil {
 			return err
 		}
 		if count >= limit {
@@ -61234,13 +62342,13 @@ func (a *App) reservePublicTrialIPAdmission(ctx context.Context, clientIP, kind,
 			return nil
 		}
 		var existing int
-		if err := database.QueryRowContext(ctx, `SELECT COUNT(*) FROM public_trial_ip_admissions WHERE kind=? AND token=?`, kind, token).Scan(&existing); err != nil {
+		if err := database.QueryRowContext(sqlContext, `SELECT COUNT(*) FROM public_trial_ip_admissions WHERE kind=? AND token=?`, kind, token).Scan(&existing); err != nil {
 			return err
 		}
 		if existing != 0 {
 			return nil
 		}
-		_, err := database.ExecContext(ctx, `INSERT INTO public_trial_ip_admissions(client_ip,kind,token,created_at) VALUES(?,?,?,?)`, clientIP, kind, token, now)
+		_, err := database.ExecContext(sqlContext, `INSERT INTO public_trial_ip_admissions(client_ip,kind,token,created_at) VALUES(?,?,?,?)`, clientIP, kind, token, now)
 		if err != nil {
 			return err
 		}
@@ -61251,8 +62359,8 @@ func (a *App) reservePublicTrialIPAdmission(ctx context.Context, clientIP, kind,
 }
 
 func (a *App) releasePublicTrialIPAdmission(ctx context.Context, kind, token string) {
-	_ = a.withServerControlDatabaseWrite(ctx, "public-trial-ip-release", func(database *sql.DB) error {
-		_, err := database.ExecContext(ctx, `DELETE FROM public_trial_ip_admissions WHERE kind=? AND token=?`, kind, token)
+	_ = a.writeServerControlDatabase(ctx, "public-trial-ip-release", func(sqlContext context.Context, database *sql.DB) error {
+		_, err := database.ExecContext(sqlContext, `DELETE FROM public_trial_ip_admissions WHERE kind=? AND token=?`, kind, token)
 		return err
 	})
 }
@@ -61261,19 +62369,19 @@ func (a *App) recordPublicTrialIPIdentity(ctx context.Context, clientIP, domain,
 	if a.controlDatabase == nil || clientIP == "" || domain == "" || email == "" {
 		return
 	}
-	_ = a.withServerControlDatabaseWrite(ctx, "public-trial-ip-identity", func(database *sql.DB) error {
+	_ = a.writeServerControlDatabase(ctx, "public-trial-ip-identity", func(sqlContext context.Context, database *sql.DB) error {
 		verifiedAt := time.Now().UTC().Format(time.RFC3339)
-		if err := savePublicTrialIPIdentity(ctx, database, clientIP, domain, email, verifiedAt); err != nil {
+		if err := savePublicTrialIPIdentity(sqlContext, database, clientIP, domain, email, verifiedAt); err != nil {
 			return err
 		}
 		var originalIP string
-		if err := database.QueryRowContext(ctx, `SELECT client_ip FROM public_trial_sites WHERE domain=? ORDER BY id DESC LIMIT 1`, domain).Scan(&originalIP); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		if err := database.QueryRowContext(sqlContext, `SELECT client_ip FROM public_trial_sites WHERE domain=? ORDER BY id DESC LIMIT 1`, domain).Scan(&originalIP); err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
 		if originalIP == "" || originalIP == clientIP {
 			return nil
 		}
-		return savePublicTrialIPIdentity(ctx, database, originalIP, domain, email, verifiedAt)
+		return savePublicTrialIPIdentity(sqlContext, database, originalIP, domain, email, verifiedAt)
 	})
 }
 
@@ -61296,8 +62404,8 @@ func (a *App) releaseTrialDomain(ctx context.Context, domain, token string) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	_ = a.withServerControlDatabaseWrite(ctx, "release-trial-domain", func(db *sql.DB) error {
-		_, err := db.ExecContext(ctx, `DELETE FROM domain_registration_claims WHERE domain=? AND token=? AND kind='trial'`, domain, token)
+	_ = a.writeServerControlDatabase(ctx, "release-trial-domain", func(sqlContext context.Context, db *sql.DB) error {
+		_, err := db.ExecContext(sqlContext, `DELETE FROM domain_registration_claims WHERE domain=? AND token=? AND kind='trial'`, domain, token)
 		return err
 	})
 }
@@ -61690,15 +62798,15 @@ func (a *App) mailInitiatorAllowed(ctx context.Context, message mailout.Message)
 		return nil
 	}
 	blocked := false
-	err := a.withServerControlDatabaseWrite(ctx, "mail-initiator-check", func(database *sql.DB) error {
+	err := a.writeServerControlDatabase(ctx, "mail-initiator-check", func(sqlContext context.Context, database *sql.DB) error {
 		store := mailmonitor.Store{DB: database}
 		var err error
-		blocked, err = store.Blocked(ctx, message.OriginInstallationID, message.InitiatorIP)
+		blocked, err = store.Blocked(sqlContext, message.OriginInstallationID, message.InitiatorIP)
 		if err != nil {
 			return err
 		}
 		if blocked {
-			return store.Reject(ctx, message.OriginInstallationID, message.InitiatorIP, message.Kind, "mail initiator IP is blocked", time.Now())
+			return store.Reject(sqlContext, message.OriginInstallationID, message.InitiatorIP, message.Kind, "mail initiator IP is blocked", time.Now())
 		}
 		return nil
 	})
@@ -62211,8 +63319,8 @@ func (a *App) recordMailRejection(r *http.Request, kind, detail string) {
 	if err != nil {
 		return
 	}
-	err = a.withServerControlDatabaseWrite(r.Context(), "mail-rejection-summary", func(database *sql.DB) error {
-		return (mailmonitor.Store{DB: database}).Reject(r.Context(), installationID, accountClientIP(r), kind, detail, time.Now())
+	err = a.writeServerControlDatabase(r.Context(), "mail-rejection-summary", func(sqlContext context.Context, database *sql.DB) error {
+		return (mailmonitor.Store{DB: database}).Reject(sqlContext, installationID, accountClientIP(r), kind, detail, time.Now())
 	})
 	if err != nil {
 		mailDiagnosticLog("MAIL rejection journal error=%s", diagnosticlog.SafeLogValue(err.Error()))
@@ -63203,7 +64311,7 @@ func sitebrushControlQueryFlag(flag string) bool {
 		"ai_provider_status", "ai_provider_models", "ai_provider_save", "ai_provider_delete",
 		"ai_execute", "ai_execute_ws", "ai_apply", "ai_background",
 		"login", "logout", "login_link", "register", "recover", "profile", "email_confirm", "https_status",
-		"server_profiler_ws", "server_update", "server_update_ws", "server_update_client_error", "settings", "properties", "domain", "analytics",
+		"server_control_diagnostics_ws", "server_profiler_ws", "server_update", "server_update_ws", "server_update_client_error", "settings", "properties", "domain", "analytics",
 		"visual", "edit", "editraw", "text", "save", "delete", "files", "revisions",
 		"revision_preview", "revision_restore", "revision_delete", "revision_toggle", "tree",
 		"freeze", "unfreeze", "unfreeze_ws", "publish", "publish_events", "publish_preview",
@@ -63708,7 +64816,7 @@ func startPublicSiteBoundary(ctx context.Context, storagePath string, config ser
 		}
 	}()
 
-	application.requestTimings = startRequestTimingCounters(config.RequestTimings || config.Profiler, ctx.Done(), "public")
+	application.requestTimings = startRequestTimingCounters(config.RequestTimings || config.Profiler, config.RequestTimings, ctx.Done(), "public")
 	application.profiler = profilerSession
 	profilerSession.SetTimings(application.requestTimings)
 	application.publicStreamer = publicsite.NewStreamer()
@@ -64409,8 +65517,8 @@ func (a *App) completeTestDriveHTTPSUpgrade(w http.ResponseWriter, r *http.Reque
 			return true
 		}
 	}
-	clearErr := a.withServerControlDatabaseWrite(r.Context(), "test-drive-secure-session", func(database *sql.DB) error {
-		_, clearErr := database.ExecContext(r.Context(), `UPDATE public_trial_sites SET session_hash='',delete_after='' WHERE id=? AND status='activated'`, trial.ID)
+	clearErr := a.writeServerControlDatabase(r.Context(), "test-drive-secure-session", func(sqlContext context.Context, database *sql.DB) error {
+		_, clearErr := database.ExecContext(sqlContext, `UPDATE public_trial_sites SET session_hash='',delete_after='' WHERE id=? AND status='activated'`, trial.ID)
 		return clearErr
 	})
 	if clearErr != nil {
@@ -64520,8 +65628,8 @@ func (a *App) changeTestDriveSource(w http.ResponseWriter, r *http.Request, tria
 		testDriveHTTPError(w, r, "test_drive_generic_error", http.StatusServiceUnavailable)
 		return
 	}
-	if err := a.withServerControlDatabaseWrite(r.Context(), "test-drive-source", func(database *sql.DB) error {
-		_, updateErr := database.ExecContext(r.Context(), `UPDATE public_trial_sites SET source_url=? WHERE id=? AND status IN ('private','email_pending','email_verified')`, sourceURL, trial.ID)
+	if err := a.writeServerControlDatabase(r.Context(), "test-drive-source", func(sqlContext context.Context, database *sql.DB) error {
+		_, updateErr := database.ExecContext(sqlContext, `UPDATE public_trial_sites SET source_url=? WHERE id=? AND status IN ('private','email_pending','email_verified')`, sourceURL, trial.ID)
 		return updateErr
 	}); err != nil {
 		a.logTestDriveError("source-update", trial.ID, r, err)
@@ -64551,9 +65659,9 @@ func (a *App) touchTestDrive(w http.ResponseWriter, r *http.Request, trial priva
 	}
 	expiresAt = now.Add(idleDuration)
 	renewed := false
-	activityErr := a.withServerControlDatabaseWrite(r.Context(), "test-drive-activity", func(database *sql.DB) error {
+	activityErr := a.writeServerControlDatabase(r.Context(), "test-drive-activity", func(sqlContext context.Context, database *sql.DB) error {
 		var lastIP, historyJSON string
-		if err := database.QueryRowContext(r.Context(), `SELECT last_ip,ip_history FROM public_trial_sites WHERE id=?`, trial.ID).Scan(&lastIP, &historyJSON); err != nil {
+		if err := database.QueryRowContext(sqlContext, `SELECT last_ip,ip_history FROM public_trial_sites WHERE id=?`, trial.ID).Scan(&lastIP, &historyJSON); err != nil {
 			return err
 		}
 		if ip != lastIP {
@@ -64571,7 +65679,7 @@ func (a *App) touchTestDrive(w http.ResponseWriter, r *http.Request, trial priva
 			}
 			historyJSON = string(encoded)
 		}
-		result, updateErr := database.ExecContext(r.Context(), `UPDATE public_trial_sites SET last_active_at=?,last_ip=?,ip_history=?,delete_after=? WHERE id=? AND status IN ('private','email_pending','email_verified')`, now.Format(time.RFC3339), ip, historyJSON, expiresAt.Format(time.RFC3339), trial.ID)
+		result, updateErr := database.ExecContext(sqlContext, `UPDATE public_trial_sites SET last_active_at=?,last_ip=?,ip_history=?,delete_after=? WHERE id=? AND status IN ('private','email_pending','email_verified')`, now.Format(time.RFC3339), ip, historyJSON, expiresAt.Format(time.RFC3339), trial.ID)
 		if updateErr != nil {
 			return updateErr
 		}
@@ -64636,9 +65744,9 @@ func (a *App) testDriveEntrySession(w http.ResponseWriter, r *http.Request) (str
 	secret := randomAccessToken() + randomAccessToken()
 	hash := testDriveHash(secret)
 	now := time.Now().Unix()
-	if err := a.withServerControlDatabaseWrite(r.Context(), "test-drive-entry-create", func(database *sql.DB) error {
-		_, _ = database.ExecContext(r.Context(), `DELETE FROM test_drive_entry_sessions WHERE last_used_at<?`, now-86400)
-		_, err := database.ExecContext(r.Context(), `INSERT INTO test_drive_entry_sessions(session_hash,created_at,last_used_at,human_verified) VALUES(?,?,?,0)`, hash, now, now)
+	if err := a.writeServerControlDatabase(r.Context(), "test-drive-entry-create", func(sqlContext context.Context, database *sql.DB) error {
+		_, _ = database.ExecContext(sqlContext, `DELETE FROM test_drive_entry_sessions WHERE last_used_at<?`, now-86400)
+		_, err := database.ExecContext(sqlContext, `INSERT INTO test_drive_entry_sessions(session_hash,created_at,last_used_at,human_verified) VALUES(?,?,?,0)`, hash, now, now)
 		return err
 	}); err != nil {
 		a.logTestDriveError("entry-session", 0, r, err)
@@ -64880,8 +65988,8 @@ func (a *App) startPrivateTestDrive(w http.ResponseWriter, r *http.Request) {
 			a.renderTestDriveForm(w, r, entryHash, false, translationsForRequest(r)["test_drive_captcha_required"])
 			return
 		}
-		if err := a.withServerControlDatabaseWrite(r.Context(), "test-drive-human-verified", func(database *sql.DB) error {
-			_, err := database.ExecContext(r.Context(), `UPDATE test_drive_entry_sessions SET human_verified=1,last_used_at=? WHERE session_hash=?`, time.Now().Unix(), entryHash)
+		if err := a.writeServerControlDatabase(r.Context(), "test-drive-human-verified", func(sqlContext context.Context, database *sql.DB) error {
+			_, err := database.ExecContext(sqlContext, `UPDATE test_drive_entry_sessions SET human_verified=1,last_used_at=? WHERE session_hash=?`, time.Now().Unix(), entryHash)
 			return err
 		}); err != nil {
 			a.logTestDriveError("human-verified", 0, r, err)
@@ -65002,15 +66110,15 @@ func (a *App) startPrivateTestDrive(w http.ResponseWriter, r *http.Request) {
 	idleDuration := time.Duration(a.testDriveSetting(r.Context(), "test_drive_idle_minutes", 30)) * time.Minute
 	handoff := newTestDriveHandoffToken()
 	emailHistory, _ := json.Marshal([]string{email})
-	if err := a.withServerControlDatabaseWrite(r.Context(), "test-drive-record", func(database *sql.DB) error {
-		plan, hasPlan := (hostingandsupport.Store{DB: database}).DefaultPlan(r.Context())
-		transaction, err := database.BeginTx(r.Context(), nil)
+	if err := a.writeServerControlDatabase(r.Context(), "test-drive-record", func(sqlContext context.Context, database *sql.DB) error {
+		plan, hasPlan := (hostingandsupport.Store{DB: database}).DefaultPlan(sqlContext)
+		transaction, err := database.BeginTx(sqlContext, nil)
 		if err != nil {
 			return err
 		}
 		defer transaction.Rollback()
 		if hasPlan {
-			if _, err := transaction.ExecContext(r.Context(), `INSERT INTO site_service_assignments(domain,plan_id,service_status,notes,updated_at) VALUES(?,?,'trial','',?)`, domain, plan.ID, now.Format(time.RFC3339)); err != nil {
+			if _, err := transaction.ExecContext(sqlContext, `INSERT INTO site_service_assignments(domain,plan_id,service_status,notes,updated_at) VALUES(?,?,'trial','',?)`, domain, plan.ID, now.Format(time.RFC3339)); err != nil {
 				return err
 			}
 		}
@@ -65018,7 +66126,7 @@ func (a *App) startPrivateTestDrive(w http.ResponseWriter, r *http.Request) {
 		if len(userAgent) > 256 {
 			userAgent = userAgent[:256]
 		}
-		_, err = transaction.ExecContext(r.Context(), `INSERT INTO public_trial_sites(domain,source_url,status,created_at,last_active_at,delete_after,client_ip,last_ip,user_agent,temporary_admin,handoff_hash,human_verified,ip_history,entry_hash,pending_email,email_history,analytics_attempt_id) VALUES(?,?,'private',?,?,?,?,?,?,?, ?,1,?,?,?,?,?)`, domain, sourceURL, now.Format(time.RFC3339), now.Format(time.RFC3339), now.Add(idleDuration).Format(time.RFC3339), ip, ip, userAgent, temporaryEmail, testDriveHash(handoff), fmt.Sprintf(`[{"ip":%q,"at":%q}]`, ip, now.Format(time.RFC3339)), entryHash, email, string(emailHistory), attemptID)
+		_, err = transaction.ExecContext(sqlContext, `INSERT INTO public_trial_sites(domain,source_url,status,created_at,last_active_at,delete_after,client_ip,last_ip,user_agent,temporary_admin,handoff_hash,human_verified,ip_history,entry_hash,pending_email,email_history,analytics_attempt_id) VALUES(?,?,'private',?,?,?,?,?,?,?, ?,1,?,?,?,?,?)`, domain, sourceURL, now.Format(time.RFC3339), now.Format(time.RFC3339), now.Add(idleDuration).Format(time.RFC3339), ip, ip, userAgent, temporaryEmail, testDriveHash(handoff), fmt.Sprintf(`[{"ip":%q,"at":%q}]`, ip, now.Format(time.RFC3339)), entryHash, email, string(emailHistory), attemptID)
 		if err != nil {
 			return err
 		}
@@ -65080,8 +66188,8 @@ func (a *App) resumeTestDriveHandoff(w http.ResponseWriter, r *http.Request, ent
 		return false
 	}
 	if trial.SourceURL == "" {
-		if err := a.withServerControlDatabaseWrite(r.Context(), "test-drive-legacy-source", func(database *sql.DB) error {
-			_, updateErr := database.ExecContext(r.Context(), `UPDATE public_trial_sites SET source_url=? WHERE id=? AND entry_hash=? AND (source_url='' OR source_url IS NULL)`, sourceURL, trial.ID, entryHash)
+		if err := a.writeServerControlDatabase(r.Context(), "test-drive-legacy-source", func(sqlContext context.Context, database *sql.DB) error {
+			_, updateErr := database.ExecContext(sqlContext, `UPDATE public_trial_sites SET source_url=? WHERE id=? AND entry_hash=? AND (source_url='' OR source_url IS NULL)`, sourceURL, trial.ID, entryHash)
 			return updateErr
 		}); err != nil {
 			a.logTestDriveError("legacy-source", trial.ID, r, err)
@@ -65098,8 +66206,8 @@ func (a *App) resumeTestDriveHandoff(w http.ResponseWriter, r *http.Request, ent
 	}
 	// The entry capability can renew a spent or expired handoff without creating another site.
 	ticket := newTestDriveHandoffToken()
-	err = a.withServerControlDatabaseWrite(r.Context(), "test-drive-handoff-renew", func(database *sql.DB) error {
-		result, updateErr := database.ExecContext(r.Context(), `UPDATE public_trial_sites SET handoff_hash=? WHERE id=? AND entry_hash=? AND status IN ('private','email_pending','email_verified') AND delete_after>?`, testDriveHash(ticket), trial.ID, entryHash, time.Now().UTC().Format(time.RFC3339))
+	err = a.writeServerControlDatabase(r.Context(), "test-drive-handoff-renew", func(sqlContext context.Context, database *sql.DB) error {
+		result, updateErr := database.ExecContext(sqlContext, `UPDATE public_trial_sites SET handoff_hash=? WHERE id=? AND entry_hash=? AND status IN ('private','email_pending','email_verified') AND delete_after>?`, testDriveHash(ticket), trial.ID, entryHash, time.Now().UTC().Format(time.RFC3339))
 		if updateErr != nil {
 			return updateErr
 		}
@@ -65164,8 +66272,8 @@ func (a *App) testDriveHandoff(w http.ResponseWriter, r *http.Request, trial pri
 		return
 	}
 	secret := randomAccessToken() + randomAccessToken()
-	err := a.withServerControlDatabaseWrite(r.Context(), "test-drive-handoff", func(database *sql.DB) error {
-		result, err := database.ExecContext(r.Context(), `UPDATE public_trial_sites SET session_hash=?,handoff_hash='',first_opened_at=? WHERE id=? AND handoff_hash=?`, testDriveHash(secret), time.Now().UTC().Format(time.RFC3339), trial.ID, trial.HandoffHash)
+	err := a.writeServerControlDatabase(r.Context(), "test-drive-handoff", func(sqlContext context.Context, database *sql.DB) error {
+		result, err := database.ExecContext(sqlContext, `UPDATE public_trial_sites SET session_hash=?,handoff_hash='',first_opened_at=? WHERE id=? AND handoff_hash=?`, testDriveHash(secret), time.Now().UTC().Format(time.RFC3339), trial.ID, trial.HandoffHash)
 		if err != nil {
 			return err
 		}
@@ -65392,8 +66500,8 @@ func (a *App) confirmTestDriveNameCheckCaptcha(w http.ResponseWriter, r *http.Re
 		testDriveHTTPError(w, r, "test_drive_captcha_required", http.StatusForbidden)
 		return
 	}
-	err := a.withServerControlDatabaseWrite(r.Context(), "test-drive-name-check-captcha", func(database *sql.DB) error {
-		_, writeErr := database.ExecContext(r.Context(), `UPDATE test_drive_entry_sessions SET human_verified=1,last_used_at=? WHERE session_hash=?`, time.Now().Unix(), entryHash)
+	err := a.writeServerControlDatabase(r.Context(), "test-drive-name-check-captcha", func(sqlContext context.Context, database *sql.DB) error {
+		_, writeErr := database.ExecContext(sqlContext, `UPDATE test_drive_entry_sessions SET human_verified=1,last_used_at=? WHERE session_hash=?`, time.Now().Unix(), entryHash)
 		return writeErr
 	})
 	if err != nil {
@@ -65445,8 +66553,8 @@ func (a *App) verifyTestDriveCaptcha(r *http.Request, trial privateTestDrive) bo
 	if err != nil || !verified {
 		return false
 	}
-	return a.withServerControlDatabaseWrite(r.Context(), "test-drive-human-verified", func(database *sql.DB) error {
-		_, err := database.ExecContext(r.Context(), `UPDATE public_trial_sites SET human_verified=1 WHERE id=?`, trial.ID)
+	return a.writeServerControlDatabase(r.Context(), "test-drive-human-verified", func(sqlContext context.Context, database *sql.DB) error {
+		_, err := database.ExecContext(sqlContext, `UPDATE public_trial_sites SET human_verified=1 WHERE id=?`, trial.ID)
 		return err
 	}) == nil
 }
@@ -65472,24 +66580,24 @@ func (a *App) recordTestDriveSuspicion(ctx context.Context, sessionHash string, 
 	if sessionHash == "" {
 		return
 	}
-	_ = a.withServerControlDatabaseWrite(ctx, "test-drive-suspicion", func(database *sql.DB) error {
+	_ = a.writeServerControlDatabase(ctx, "test-drive-suspicion", func(sqlContext context.Context, database *sql.DB) error {
 		now := time.Now().Unix()
-		_, _ = database.ExecContext(ctx, `DELETE FROM test_drive_suspicion_events WHERE occurred_at<?`, now-600)
-		if _, err := database.ExecContext(ctx, `INSERT INTO test_drive_suspicion_events(session_hash,trial_id,kind,occurred_at) VALUES(?,?,?,?)`, sessionHash, trialID, kind, now); err != nil {
+		_, _ = database.ExecContext(sqlContext, `DELETE FROM test_drive_suspicion_events WHERE occurred_at<?`, now-600)
+		if _, err := database.ExecContext(sqlContext, `INSERT INTO test_drive_suspicion_events(session_hash,trial_id,kind,occurred_at) VALUES(?,?,?,?)`, sessionHash, trialID, kind, now); err != nil {
 			return err
 		}
 		var count int
-		if err := database.QueryRowContext(ctx, `SELECT COUNT(*) FROM test_drive_suspicion_events WHERE session_hash=? AND occurred_at>?`, sessionHash, now-600).Scan(&count); err != nil {
+		if err := database.QueryRowContext(sqlContext, `SELECT COUNT(*) FROM test_drive_suspicion_events WHERE session_hash=? AND occurred_at>?`, sessionHash, now-600).Scan(&count); err != nil {
 			return err
 		}
 		if count < 3 {
 			return nil
 		}
 		if trialID != 0 {
-			_, err := database.ExecContext(ctx, `UPDATE public_trial_sites SET human_verified=0 WHERE id=?`, trialID)
+			_, err := database.ExecContext(sqlContext, `UPDATE public_trial_sites SET human_verified=0 WHERE id=?`, trialID)
 			return err
 		}
-		_, err := database.ExecContext(ctx, `UPDATE test_drive_entry_sessions SET human_verified=0 WHERE session_hash=?`, sessionHash)
+		_, err := database.ExecContext(sqlContext, `UPDATE test_drive_entry_sessions SET human_verified=0 WHERE session_hash=?`, sessionHash)
 		return err
 	})
 }
@@ -65503,31 +66611,31 @@ func (a *App) admitTestDriveNameCheck(w http.ResponseWriter, r *http.Request) bo
 	clientIP := accountClientIP(r)
 	var count, distinctNames, softLimit, hardLimit int
 	labelHash := testDriveHash(strings.ToLower(strings.TrimSpace(r.URL.Query().Get("subdomain"))))
-	err := a.withServerControlDatabaseWrite(r.Context(), "test-drive-name-check-limit", func(database *sql.DB) error {
+	err := a.writeServerControlDatabase(r.Context(), "test-drive-name-check-limit", func(sqlContext context.Context, database *sql.DB) error {
 		now := time.Now().Unix()
-		softLimit = a.testDriveLimit(r.Context(), database, "test_drive_name_checks_soft_minute", 10)
-		hardLimit = a.testDriveLimit(r.Context(), database, "test_drive_name_checks_hard_minute", 30)
-		if _, err := database.ExecContext(r.Context(), `DELETE FROM test_drive_check_events WHERE checked_at<?`, now-60); err != nil {
+		softLimit = a.testDriveLimit(sqlContext, database, "test_drive_name_checks_soft_minute", 10)
+		hardLimit = a.testDriveLimit(sqlContext, database, "test_drive_name_checks_hard_minute", 30)
+		if _, err := database.ExecContext(sqlContext, `DELETE FROM test_drive_check_events WHERE checked_at<?`, now-60); err != nil {
 			return err
 		}
-		if err := database.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM test_drive_check_events WHERE (client_ip=? OR session_hash=?) AND checked_at>?`, clientIP, entryHash, now-60).Scan(&count); err != nil {
+		if err := database.QueryRowContext(sqlContext, `SELECT COUNT(*) FROM test_drive_check_events WHERE (client_ip=? OR session_hash=?) AND checked_at>?`, clientIP, entryHash, now-60).Scan(&count); err != nil {
 			return err
 		}
-		if err := database.QueryRowContext(r.Context(), `SELECT COUNT(DISTINCT label_hash) FROM test_drive_check_events WHERE session_hash=? AND checked_at>?`, entryHash, now-60).Scan(&distinctNames); err != nil {
+		if err := database.QueryRowContext(sqlContext, `SELECT COUNT(DISTINCT label_hash) FROM test_drive_check_events WHERE session_hash=? AND checked_at>?`, entryHash, now-60).Scan(&distinctNames); err != nil {
 			return err
 		}
 		var sameName int
-		if err := database.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM test_drive_check_events WHERE session_hash=? AND label_hash=? AND checked_at>?`, entryHash, labelHash, now-60).Scan(&sameName); err != nil {
+		if err := database.QueryRowContext(sqlContext, `SELECT COUNT(*) FROM test_drive_check_events WHERE session_hash=? AND label_hash=? AND checked_at>?`, entryHash, labelHash, now-60).Scan(&sameName); err != nil {
 			return err
 		}
 		if sameName == 0 {
 			distinctNames++
 		}
-		if _, err := database.ExecContext(r.Context(), `INSERT INTO test_drive_check_events(client_ip,session_hash,checked_at,label_hash) VALUES(?,?,?,?)`, clientIP, entryHash, now, labelHash); err != nil {
+		if _, err := database.ExecContext(sqlContext, `INSERT INTO test_drive_check_events(client_ip,session_hash,checked_at,label_hash) VALUES(?,?,?,?)`, clientIP, entryHash, now, labelHash); err != nil {
 			return err
 		}
 		if distinctNames > softLimit || count >= hardLimit {
-			_, err := database.ExecContext(r.Context(), `UPDATE test_drive_entry_sessions SET human_verified=0 WHERE session_hash=?`, entryHash)
+			_, err := database.ExecContext(sqlContext, `UPDATE test_drive_entry_sessions SET human_verified=0 WHERE session_hash=?`, entryHash)
 			return err
 		}
 		return nil
@@ -65681,12 +66789,12 @@ func (a *App) sendTestDriveCode(w http.ResponseWriter, r *http.Request, trial pr
 	}
 	var admitted bool
 	resendSeconds := 60
-	err = a.withServerControlDatabaseWrite(r.Context(), "test-drive-mail-admit", func(database *sql.DB) error {
-		_, _ = database.ExecContext(r.Context(), `DELETE FROM test_drive_mail_events WHERE sent_at<?`, now.Add(-24*time.Hour).Unix())
-		resendSeconds = a.testDriveLimit(r.Context(), database, "test_drive_resend_seconds", 60)
+	err = a.writeServerControlDatabase(r.Context(), "test-drive-mail-admit", func(sqlContext context.Context, database *sql.DB) error {
+		_, _ = database.ExecContext(sqlContext, `DELETE FROM test_drive_mail_events WHERE sent_at<?`, now.Add(-24*time.Hour).Unix())
+		resendSeconds = a.testDriveLimit(sqlContext, database, "test_drive_resend_seconds", 60)
 		var currentStatus, historyJSON, lastMail string
 		var mailCount int
-		if err := database.QueryRowContext(r.Context(), `SELECT status,email_history,last_mail_at,mail_count FROM public_trial_sites WHERE id=?`, trial.ID).Scan(&currentStatus, &historyJSON, &lastMail, &mailCount); err != nil {
+		if err := database.QueryRowContext(sqlContext, `SELECT status,email_history,last_mail_at,mail_count FROM public_trial_sites WHERE id=?`, trial.ID).Scan(&currentStatus, &historyJSON, &lastMail, &mailCount); err != nil {
 			return err
 		}
 		if currentStatus != "private" && currentStatus != "email_pending" {
@@ -65714,20 +66822,20 @@ func (a *App) sendTestDriveCode(w http.ResponseWriter, r *http.Request, trial pr
 			args  []any
 			limit int
 		}{
-			{`SELECT COUNT(*) FROM test_drive_mail_events WHERE recipient=? AND sent_at>?`, []any{email, now.Add(-time.Hour).Unix()}, a.testDriveLimit(r.Context(), database, "test_drive_mail_per_email_hour", 5)},
-			{`SELECT COUNT(*) FROM test_drive_mail_events WHERE client_ip=? AND sent_at>?`, []any{ip, now.Add(-time.Hour).Unix()}, a.testDriveLimit(r.Context(), database, "test_drive_mail_per_ip_hour", 10)},
-			{`SELECT COUNT(*) FROM test_drive_mail_events WHERE session_hash=? AND sent_at>?`, []any{mailSessionHash, now.Add(-time.Hour).Unix()}, a.testDriveLimit(r.Context(), database, "test_drive_mail_per_session_hour", 8)},
+			{`SELECT COUNT(*) FROM test_drive_mail_events WHERE recipient=? AND sent_at>?`, []any{email, now.Add(-time.Hour).Unix()}, a.testDriveLimit(sqlContext, database, "test_drive_mail_per_email_hour", 5)},
+			{`SELECT COUNT(*) FROM test_drive_mail_events WHERE client_ip=? AND sent_at>?`, []any{ip, now.Add(-time.Hour).Unix()}, a.testDriveLimit(sqlContext, database, "test_drive_mail_per_ip_hour", 10)},
+			{`SELECT COUNT(*) FROM test_drive_mail_events WHERE session_hash=? AND sent_at>?`, []any{mailSessionHash, now.Add(-time.Hour).Unix()}, a.testDriveLimit(sqlContext, database, "test_drive_mail_per_session_hour", 8)},
 		}
 		for _, check := range checks {
 			var count int
-			if err := database.QueryRowContext(r.Context(), check.query, check.args...).Scan(&count); err != nil {
+			if err := database.QueryRowContext(sqlContext, check.query, check.args...).Scan(&count); err != nil {
 				return err
 			}
 			if count >= check.limit {
 				return nil
 			}
 		}
-		if mailCount >= a.testDriveLimit(r.Context(), database, "test_drive_mail_per_trial", 8) {
+		if mailCount >= a.testDriveLimit(sqlContext, database, "test_drive_mail_per_trial", 8) {
 			return nil
 		}
 		if !seen {
@@ -65737,10 +66845,10 @@ func (a *App) sendTestDriveCode(w http.ResponseWriter, r *http.Request, trial pr
 		if err != nil {
 			return err
 		}
-		if _, err = database.ExecContext(r.Context(), `UPDATE public_trial_sites SET pending_email=?,email_history=?,code_hash=?,code_expires_at=?,code_attempts=0,last_mail_at=?,mail_count=mail_count+1,status='email_pending',delete_after=? WHERE id=? AND status IN ('private','email_pending')`, email, string(history), testDriveCodeDigest(code, salt), now.Add(testDriveCodeTime).Format(time.RFC3339), now.Format(time.RFC3339), now.Add(testDriveCodeTime).Format(time.RFC3339), trial.ID); err != nil {
+		if _, err = database.ExecContext(sqlContext, `UPDATE public_trial_sites SET pending_email=?,email_history=?,code_hash=?,code_expires_at=?,code_attempts=0,last_mail_at=?,mail_count=mail_count+1,status='email_pending',delete_after=? WHERE id=? AND status IN ('private','email_pending')`, email, string(history), testDriveCodeDigest(code, salt), now.Add(testDriveCodeTime).Format(time.RFC3339), now.Format(time.RFC3339), now.Add(testDriveCodeTime).Format(time.RFC3339), trial.ID); err != nil {
 			return err
 		}
-		if _, err = database.ExecContext(r.Context(), `INSERT INTO test_drive_mail_events(trial_id,recipient,client_ip,session_hash,sent_at) VALUES(?,?,?,?,?)`, trial.ID, email, ip, mailSessionHash, now.Unix()); err != nil {
+		if _, err = database.ExecContext(sqlContext, `INSERT INTO test_drive_mail_events(trial_id,recipient,client_ip,session_hash,sent_at) VALUES(?,?,?,?,?)`, trial.ID, email, ip, mailSessionHash, now.Unix()); err != nil {
 			return err
 		}
 		admitted = true
@@ -65762,9 +66870,9 @@ func (a *App) sendTestDriveCode(w http.ResponseWriter, r *http.Request, trial pr
 	message := mailout.Message{Kind: "email_confirm", From: a.emailFromAddress(a.hostingAndSupportMainDomain(r.Context())), To: email, Subject: translations["test_drive_mail_subject"], Body: mailBody, HTMLBody: testDriveMailHTML(languageCode, translations["test_drive_mail_subject"], mailBody, code), MonitorDomain: trial.Domain, MonitorClientIP: ip, MonitorFlowID: fmt.Sprintf("test-drive-%d", trial.ID)}
 	if err := a.enqueueEmail(r.Context(), message); err != nil {
 		a.logTestDriveError("mail-enqueue", trial.ID, r, err)
-		_ = a.withServerControlDatabaseWrite(r.Context(), "test-drive-mail-rollback", func(database *sql.DB) error {
-			_, _ = database.ExecContext(r.Context(), `DELETE FROM test_drive_mail_events WHERE trial_id=? AND recipient=? AND sent_at=?`, trial.ID, email, now.Unix())
-			_, rollbackErr := database.ExecContext(r.Context(), `UPDATE public_trial_sites SET code_hash='',code_expires_at='',last_mail_at='',mail_count=mail_count-1,status='private' WHERE id=? AND code_hash=?`, trial.ID, testDriveCodeDigest(code, salt))
+		_ = a.writeServerControlDatabase(r.Context(), "test-drive-mail-rollback", func(sqlContext context.Context, database *sql.DB) error {
+			_, _ = database.ExecContext(sqlContext, `DELETE FROM test_drive_mail_events WHERE trial_id=? AND recipient=? AND sent_at=?`, trial.ID, email, now.Unix())
+			_, rollbackErr := database.ExecContext(sqlContext, `UPDATE public_trial_sites SET code_hash='',code_expires_at='',last_mail_at='',mail_count=mail_count-1,status='private' WHERE id=? AND code_hash=?`, trial.ID, testDriveCodeDigest(code, salt))
 			return rollbackErr
 		})
 		testDriveHTTPError(w, r, "test_drive_generic_error", http.StatusServiceUnavailable)
@@ -65794,9 +66902,9 @@ func (a *App) verifyTestDriveCode(w http.ResponseWriter, r *http.Request, trial 
 	expires, err := time.Parse(time.RFC3339, trial.CodeExpiresAt)
 	valid := err == nil && time.Now().UTC().Before(expires) && trial.CodeAttempts < 5 && testDriveCodeMatches(trial.CodeHash, code)
 	var updated bool
-	writeErr := a.withServerControlDatabaseWrite(r.Context(), "test-drive-code", func(database *sql.DB) error {
+	writeErr := a.writeServerControlDatabase(r.Context(), "test-drive-code", func(sqlContext context.Context, database *sql.DB) error {
 		if valid {
-			result, err := database.ExecContext(r.Context(), `UPDATE public_trial_sites SET status='email_verified',verified_email=pending_email,code_hash='',code_expires_at='',code_attempts=code_attempts+1 WHERE id=? AND status='email_pending' AND code_hash=? AND code_attempts<5`, trial.ID, trial.CodeHash)
+			result, err := database.ExecContext(sqlContext, `UPDATE public_trial_sites SET status='email_verified',verified_email=pending_email,code_hash='',code_expires_at='',code_attempts=code_attempts+1 WHERE id=? AND status='email_pending' AND code_hash=? AND code_attempts<5`, trial.ID, trial.CodeHash)
 			if err != nil {
 				return err
 			}
@@ -65804,7 +66912,7 @@ func (a *App) verifyTestDriveCode(w http.ResponseWriter, r *http.Request, trial 
 			updated = err == nil && count == 1
 			return err
 		}
-		_, err := database.ExecContext(r.Context(), `UPDATE public_trial_sites SET code_attempts=code_attempts+1,human_verified=CASE WHEN code_attempts>=2 THEN 0 ELSE human_verified END WHERE id=? AND status='email_pending' AND code_attempts<5`, trial.ID)
+		_, err := database.ExecContext(sqlContext, `UPDATE public_trial_sites SET code_attempts=code_attempts+1,human_verified=CASE WHEN code_attempts>=2 THEN 0 ELSE human_verified END WHERE id=? AND status='email_pending' AND code_attempts<5`, trial.ID)
 		return err
 	})
 	if writeErr != nil {
@@ -65913,14 +67021,14 @@ func (a *App) activatePrivateTestDrive(w http.ResponseWriter, r *http.Request, t
 	} else {
 		setAccountSessionCookie(w, r, sessionCookie.Value, time.Now())
 	}
-	err = a.withServerControlDatabaseWrite(r.Context(), "test-drive-activate", func(database *sql.DB) error {
-		transaction, err := database.BeginTx(r.Context(), nil)
+	err = a.writeServerControlDatabase(r.Context(), "test-drive-activate", func(sqlContext context.Context, database *sql.DB) error {
+		transaction, err := database.BeginTx(sqlContext, nil)
 		if err != nil {
 			return err
 		}
 		defer transaction.Rollback()
 		activatedAt := time.Now().UTC()
-		result, err := transaction.ExecContext(r.Context(), `UPDATE public_trial_sites SET status='activated',session_hash=?,handoff_hash='',temporary_admin='',last_active_at=?,delete_after=?,analytics_activated_at=? WHERE id=? AND status='email_verified'`, bootstrapSessionHash, activatedAt.Format(time.RFC3339), bootstrapExpiry, activatedAt.Format(time.RFC3339Nano), trial.ID)
+		result, err := transaction.ExecContext(sqlContext, `UPDATE public_trial_sites SET status='activated',session_hash=?,handoff_hash='',temporary_admin='',last_active_at=?,delete_after=?,analytics_activated_at=? WHERE id=? AND status='email_verified'`, bootstrapSessionHash, activatedAt.Format(time.RFC3339), bootstrapExpiry, activatedAt.Format(time.RFC3339Nano), trial.ID)
 		if err != nil {
 			return err
 		}
@@ -65929,13 +67037,13 @@ func (a *App) activatePrivateTestDrive(w http.ResponseWriter, r *http.Request, t
 		}
 		if trial.AnalyticsID != "" {
 			for _, stage := range []string{"user_created", "public_site_created", "registration_completed"} {
-				_ = browserstats.RecordRegistration(r.Context(), transaction, trial.AnalyticsID, stage, "", activatedAt)
+				_ = browserstats.RecordRegistration(sqlContext, transaction, trial.AnalyticsID, stage, "", activatedAt)
 			}
 		}
-		if _, err := transaction.ExecContext(r.Context(), `DELETE FROM domain_registration_claims WHERE domain=? AND kind='trial'`, trial.Domain); err != nil {
+		if _, err := transaction.ExecContext(sqlContext, `DELETE FROM domain_registration_claims WHERE domain=? AND kind='trial'`, trial.Domain); err != nil {
 			return err
 		}
-		if _, err := transaction.ExecContext(r.Context(), `UPDATE site_service_assignments SET service_status='free',updated_at=? WHERE domain=?`, time.Now().UTC().Format(time.RFC3339), trial.Domain); err != nil {
+		if _, err := transaction.ExecContext(sqlContext, `UPDATE site_service_assignments SET service_status='free',updated_at=? WHERE domain=?`, time.Now().UTC().Format(time.RFC3339), trial.Domain); err != nil {
 			return err
 		}
 		return transaction.Commit()
@@ -66136,6 +67244,10 @@ func igniteEmailConfirmationURL(ownerDomain, token string) string {
 func (a *App) igniteEmailConfirmationPage(w http.ResponseWriter, r *http.Request, ownerDomain string) {
 	token := strings.TrimSpace(r.URL.Query().Get("email_confirm"))
 	attemptHash, pending, err := a.igniteAttemptByConfirmation(r.Context(), token)
+	if err != nil && !errors.Is(err, errIgniteAttemptUnavailable) {
+		http.Error(w, "Registration is temporarily unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	_, pendingOwnerDomain, validDomain := strings.Cut(pending.domain, ".")
 	if err != nil || !validDomain || pendingOwnerDomain != ownerDomain {
 		http.NotFound(w, r)
@@ -66169,7 +67281,15 @@ func (a *App) igniteEmailConfirmationPage(w http.ResponseWriter, r *http.Request
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 2048)
-	if err := r.ParseForm(); err != nil || !isSixDigitCode(r.PostFormValue("code")) {
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "Invalid form", http.StatusBadRequest)
+		return
+	}
+	if r.PostFormValue("resend") == "1" && pending.status == "email_sent" {
+		a.resendIgniteEmail(w, r, ownerDomain, token, pending, confirmation)
+		return
+	}
+	if !isSixDigitCode(r.PostFormValue("code")) {
 		w.WriteHeader(http.StatusBadRequest)
 		renderIgniteEmailCodeForm(w, r, pending.domain, token, translationsForRequest(r)["test_drive_invalid_code"])
 		return
@@ -66190,13 +67310,55 @@ func (a *App) igniteEmailConfirmationPage(w http.ResponseWriter, r *http.Request
 	renderIgniteEmailSiteCreated(w, r, pending.domain, mcpReady)
 }
 
+// Keep the existing proof and verification counter when resending a valid code.
+func (a *App) resendIgniteEmail(w http.ResponseWriter, r *http.Request, ownerDomain, token string, pending igniteAttempt, confirmation EmailConfirmation) {
+	if confirmation.Email != pending.email || confirmation.Domain != pending.domain || !isSixDigitCode(confirmation.Code) {
+		http.NotFound(w, r)
+		return
+	}
+	mailRequest := r.Clone(r.Context())
+	if net.ParseIP(pending.browserIP) == nil {
+		http.NotFound(w, r)
+		return
+	}
+	mailRequest.RemoteAddr = net.JoinHostPort(pending.browserIP, "0")
+	mailRequest.Header.Del("Forwarded")
+	mailRequest.Header.Del("X-Forwarded-For")
+	mailRequest.Header.Del("X-Real-IP")
+	mailRequest.Form = url.Values{"site_workflow": {"ignite"}}
+	mailRequest.PostForm = mailRequest.Form
+	err := a.reserveAccountMail(mailRequest, pending.domain, pending.email)
+	if err == nil {
+		err = a.enqueueServiceEmailContent(mailRequest.Context(), mailRequest, "email_confirm", pending.domain, pending.email, emailConfirmationURL(mailRequest, confirmation.Token), "", confirmation.LanguageCode, confirmation.Code, mailMonitorFlowID(confirmation.Token))
+	}
+	translations := translationsForRequest(r)
+	if err != nil {
+		var rateError accountMailRateError
+		if errors.As(err, &rateError) {
+			w.Header().Set("Retry-After", strconv.Itoa(int(accountauth.CodeSendCooldown/time.Second)))
+			w.WriteHeader(http.StatusTooManyRequests)
+			renderIgniteEmailCodeForm(w, r, pending.domain, token, rateError.Error())
+			return
+		}
+		log.Printf("MAIL Ignite resend failed domain=%s error=%s", pending.domain, mailmonitor.SafeError(err))
+		w.WriteHeader(http.StatusServiceUnavailable)
+		renderIgniteEmailCodeForm(w, r, pending.domain, token, translations["test_drive_activation_retry"])
+		return
+	}
+	w.Header().Set("Location", igniteEmailConfirmationURL(ownerDomain, token)+"&resent=1")
+	w.WriteHeader(http.StatusSeeOther)
+}
+
 func renderIgniteEmailCodeForm(w http.ResponseWriter, r *http.Request, domain, token, errorMessage string) {
 	languageCode := preferredLanguageCode(r.Header.Get("Accept-Language"))
 	translations := translationsForLanguageCode(languageCode)
 	page := struct {
-		LanguageCode, Direction, Domain, Title, Help, Label, Submit, Error, Action string
-	}{languageCode, igniteTextDirection(languageCode), domain, translations["auth_register_title"], translations["ignite_email_browser_help"], translations["test_drive_code_label"], translations["ignite_email_browser_submit"], errorMessage, "/?ignite&email_confirm=" + url.QueryEscape(token)}
-	const source = `<!doctype html><html lang="{{.LanguageCode}}" dir="{{.Direction}}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SiteBrush Ignite</title><link rel="stylesheet" href="/p/static/ignite.css"></head><body><main class="ignite-shell"><section class="ignite-card"><p class="ignite-brand">SiteBrush <span>Ignite</span></p><h1>{{.Title}}</h1><p class="ignite-domain">{{.Domain}}</p><p class="ignite-help">{{.Help}}</p>{{if .Error}}<p class="ignite-help" role="alert">{{.Error}}</p>{{end}}<form method="post" action="{{.Action}}"><label for="ignite-email-code">{{.Label}}</label><input id="ignite-email-code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" minlength="6" maxlength="6" required autofocus><button type="submit">{{.Submit}}</button></form></section></main></body></html>`
+		LanguageCode, Direction, Domain, Title, Help, Label, Submit, Error, Action, Resend, Notice string
+	}{languageCode, igniteTextDirection(languageCode), domain, translations["auth_register_title"], translations["ignite_email_browser_help"], translations["test_drive_code_label"], translations["ignite_email_browser_submit"], errorMessage, "/?ignite&email_confirm=" + url.QueryEscape(token), translationOrDefault(translations, "ignite_resend_code", "Request the code again"), ""}
+	if r.Method == http.MethodGet && r.URL.Query().Get("resent") == "1" {
+		page.Notice = translationOrDefault(translations, "ignite_resend_queued", "The code has been queued for delivery again.")
+	}
+	const source = `<!doctype html><html lang="{{.LanguageCode}}" dir="{{.Direction}}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SiteBrush Ignite</title><link rel="stylesheet" href="/p/static/ignite.css"></head><body><main class="ignite-shell"><section class="ignite-card"><p class="ignite-brand">SiteBrush <span>Ignite</span></p><h1>{{.Title}}</h1><p class="ignite-domain">{{.Domain}}</p><p class="ignite-help">{{.Help}}</p>{{if .Notice}}<p class="ignite-help" role="status">{{.Notice}}</p>{{end}}{{if .Error}}<p class="ignite-help" role="alert">{{.Error}}</p>{{end}}<form method="post" action="{{.Action}}"><label for="ignite-email-code">{{.Label}}</label><input id="ignite-email-code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" minlength="6" maxlength="6" required autofocus><button type="submit">{{.Submit}}</button></form><form method="post" action="{{.Action}}"><button type="submit" name="resend" value="1">{{.Resend}}</button></form></section></main></body></html>`
 	_ = template.Must(template.New("ignite-email-code").Parse(source)).Execute(w, page)
 }
 
@@ -66273,29 +67435,29 @@ func (a *App) invokeIgnite(r *http.Request, ownerDomain, operation string, argum
 		now := time.Now().UTC()
 		analyticsRaw, _ := browserstats.NewRegistrationID()
 		analyticsID := browserstats.RegistrationIDHash(analyticsRaw)
-		err = a.withServerControlDatabaseWrite(r.Context(), "ignite-begin", func(database *sql.DB) error {
-			_, err := database.ExecContext(r.Context(), `DELETE FROM ignite_registrations WHERE expires_at<?`, now.Format(time.RFC3339))
+		err = a.writeServerControlDatabase(r.Context(), "ignite-begin", func(sqlContext context.Context, database *sql.DB) error {
+			_, err := database.ExecContext(sqlContext, `DELETE FROM ignite_registrations WHERE expires_at<?`, now.Format(time.RFC3339))
 			if err != nil {
 				return err
 			}
 			var pending int
-			if err := database.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM ignite_registrations WHERE domain=? AND status<>'complete'`, domain).Scan(&pending); err != nil {
+			if err := database.QueryRowContext(sqlContext, `SELECT COUNT(*) FROM ignite_registrations WHERE domain=? AND status<>'complete'`, domain).Scan(&pending); err != nil {
 				return err
 			}
 			if pending >= 5 {
 				return errors.New("too many pending registrations for this name")
 			}
-			if err := database.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM ignite_registrations WHERE status<>'complete'`).Scan(&pending); err != nil {
+			if err := database.QueryRowContext(sqlContext, `SELECT COUNT(*) FROM ignite_registrations WHERE status<>'complete'`).Scan(&pending); err != nil {
 				return err
 			}
 			if pending >= 4096 {
 				return errors.New("registration capacity is temporarily full")
 			}
-			_, err = database.ExecContext(r.Context(), `INSERT INTO ignite_registrations(attempt_hash,browser_hash,domain,status,created_at,expires_at) VALUES(?,?,?,'pending',?,?)`, igniteHash(attempt), igniteHash(browser), domain, now.Format(time.RFC3339), now.Add(30*time.Minute).Format(time.RFC3339))
+			_, err = database.ExecContext(sqlContext, `INSERT INTO ignite_registrations(attempt_hash,browser_hash,domain,status,created_at,expires_at) VALUES(?,?,?,'pending',?,?)`, igniteHash(attempt), igniteHash(browser), domain, now.Format(time.RFC3339), now.Add(30*time.Minute).Format(time.RFC3339))
 			if err == nil && analyticsID != "" {
-				_ = browserstats.StartRegistration(r.Context(), database, analyticsID, browserstats.RegistrationScope(domain), "ignite", igniteHash(attempt), now, now.Add(domainregistration.UnfinishedTTL))
-				_ = browserstats.RecordRegistration(r.Context(), database, analyticsID, "ai_client", arguments.Client, now)
-				_ = browserstats.RecordRegistration(r.Context(), database, analyticsID, "domain_check_completed", "available", now)
+				_ = browserstats.StartRegistration(sqlContext, database, analyticsID, browserstats.RegistrationScope(domain), "ignite", igniteHash(attempt), now, now.Add(domainregistration.UnfinishedTTL))
+				_ = browserstats.RecordRegistration(sqlContext, database, analyticsID, "ai_client", arguments.Client, now)
+				_ = browserstats.RecordRegistration(sqlContext, database, analyticsID, "domain_check_completed", "available", now)
 			}
 			return err
 		})
@@ -66331,9 +67493,11 @@ func (a *App) invokeIgnite(r *http.Request, ownerDomain, operation string, argum
 }
 
 // Unverified registrations remain in the control database, before a site DB exists.
+var errIgniteAttemptUnavailable = errors.New("registration attempt is unavailable")
+
 func (a *App) igniteAttempt(ctx context.Context, secret string) (igniteAttempt, error) {
 	if len(secret) < 32 || len(secret) > 128 {
-		return igniteAttempt{}, errors.New("registration attempt is unavailable")
+		return igniteAttempt{}, errIgniteAttemptUnavailable
 	}
 	reply := make(chan igniteAttempt, 1)
 	err := a.withServerControlDatabaseRead(ctx, "ignite-attempt", func(database *sql.DB) error {
@@ -66346,15 +67510,18 @@ func (a *App) igniteAttempt(ctx context.Context, secret string) (igniteAttempt, 
 		reply <- attempt
 		return nil
 	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return igniteAttempt{}, errIgniteAttemptUnavailable
+	}
 	if err != nil {
-		return igniteAttempt{}, errors.New("registration attempt is unavailable")
+		return igniteAttempt{}, errors.New("registration storage is temporarily unavailable")
 	}
 	return <-reply, nil
 }
 
 func (a *App) igniteAttemptByConfirmation(ctx context.Context, formToken string) (string, igniteAttempt, error) {
 	if len(formToken) < 24 || len(formToken) > 128 {
-		return "", igniteAttempt{}, errors.New("registration attempt is unavailable")
+		return "", igniteAttempt{}, errIgniteAttemptUnavailable
 	}
 	reply := make(chan igniteConfirmationAttempt, 1)
 	err := a.withServerControlDatabaseRead(ctx, "ignite-email-attempt", func(database *sql.DB) error {
@@ -66373,8 +67540,11 @@ func (a *App) igniteAttemptByConfirmation(ctx context.Context, formToken string)
 		reply <- result
 		return nil
 	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", igniteAttempt{}, errIgniteAttemptUnavailable
+	}
 	if err != nil {
-		return "", igniteAttempt{}, errors.New("registration attempt is unavailable")
+		return "", igniteAttempt{}, err
 	}
 	result := <-reply
 	return result.hash, result.pending, nil
@@ -66441,8 +67611,8 @@ func (a *App) igniteCaptchaPage(w http.ResponseWriter, r *http.Request, ownerDom
 			renderIgniteCaptchaState(w, r, browserAttempt.domain, "recover_status_captcha_invalid", "account_captcha_help", browserSecret)
 			return
 		}
-		err = a.withServerControlDatabaseWrite(r.Context(), "ignite-captcha-complete", func(database *sql.DB) error {
-			result, updateErr := database.ExecContext(r.Context(), `UPDATE ignite_registrations SET captcha_verified=1,browser_ip=?,status='captcha' WHERE browser_hash=? AND status='pending' AND expires_at>?`, browserIP, igniteHash(browserSecret), time.Now().UTC().Format(time.RFC3339))
+		err = a.writeServerControlDatabase(r.Context(), "ignite-captcha-complete", func(sqlContext context.Context, database *sql.DB) error {
+			result, updateErr := database.ExecContext(sqlContext, `UPDATE ignite_registrations SET captcha_verified=1,browser_ip=?,status='captcha' WHERE browser_hash=? AND status='pending' AND expires_at>?`, browserIP, igniteHash(browserSecret), time.Now().UTC().Format(time.RFC3339))
 			if updateErr != nil {
 				return updateErr
 			}
@@ -66454,9 +67624,9 @@ func (a *App) igniteCaptchaPage(w http.ResponseWriter, r *http.Request, ownerDom
 				return errors.New("registration attempt expired")
 			}
 			var attemptHash string
-			if database.QueryRowContext(r.Context(), `SELECT attempt_hash FROM ignite_registrations WHERE browser_hash=?`, igniteHash(browserSecret)).Scan(&attemptHash) == nil {
-				if id, lookupErr := browserstats.RegistrationIDForSource(r.Context(), database, attemptHash); lookupErr == nil {
-					_ = browserstats.RecordRegistration(r.Context(), database, id, "captcha_completed", "", time.Now().UTC())
+			if database.QueryRowContext(sqlContext, `SELECT attempt_hash FROM ignite_registrations WHERE browser_hash=?`, igniteHash(browserSecret)).Scan(&attemptHash) == nil {
+				if id, lookupErr := browserstats.RegistrationIDForSource(sqlContext, database, attemptHash); lookupErr == nil {
+					_ = browserstats.RecordRegistration(sqlContext, database, id, "captcha_completed", "", time.Now().UTC())
 				}
 			}
 			return nil
@@ -66553,8 +67723,8 @@ func (a *App) igniteSendCode(r *http.Request, attemptSecret string, pending igni
 			a.releasePublicTrialIPAdmission(context.WithoutCancel(r.Context()), "create", admissionToken)
 		}
 	}()
-	err = a.withServerControlDatabaseWrite(r.Context(), "ignite-claim-email-step", func(database *sql.DB) error {
-		result, updateErr := database.ExecContext(r.Context(), `UPDATE ignite_registrations SET status='sending' WHERE attempt_hash=? AND status='captcha' AND expires_at>?`, igniteHash(attemptSecret), time.Now().UTC().Format(time.RFC3339))
+	err = a.writeServerControlDatabase(r.Context(), "ignite-claim-email-step", func(sqlContext context.Context, database *sql.DB) error {
+		result, updateErr := database.ExecContext(sqlContext, `UPDATE ignite_registrations SET status='sending' WHERE attempt_hash=? AND status='captcha' AND expires_at>?`, igniteHash(attemptSecret), time.Now().UTC().Format(time.RFC3339))
 		if updateErr != nil {
 			return updateErr
 		}
@@ -66587,8 +67757,8 @@ func (a *App) igniteSendCode(r *http.Request, attemptSecret string, pending igni
 	finishContext, finishCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
 	defer finishCancel()
 	if err != nil {
-		restoreErr := a.withServerControlDatabaseWrite(finishContext, "ignite-restore-email-step", func(database *sql.DB) error {
-			_, updateErr := database.ExecContext(finishContext, `UPDATE ignite_registrations SET status='captcha' WHERE attempt_hash=? AND status='sending'`, igniteHash(attemptSecret))
+		restoreErr := a.writeServerControlDatabase(finishContext, "ignite-restore-email-step", func(sqlContext context.Context, database *sql.DB) error {
+			_, updateErr := database.ExecContext(sqlContext, `UPDATE ignite_registrations SET status='captcha' WHERE attempt_hash=? AND status='sending'`, igniteHash(attemptSecret))
 			return updateErr
 		})
 		if restoreErr != nil {
@@ -66597,8 +67767,8 @@ func (a *App) igniteSendCode(r *http.Request, attemptSecret string, pending igni
 		return nil, err
 	}
 	a.linkRegistrationAnalyticsID(finishContext, a.registrationAnalyticsIDForSource(finishContext, igniteHash(attemptSecret)), mailMonitorFlowID(confirmation.Token))
-	err = a.withServerControlDatabaseWrite(finishContext, "ignite-code-sent", func(database *sql.DB) error {
-		result, updateErr := database.ExecContext(finishContext, `UPDATE ignite_registrations SET email=?,confirmation_token=?,confirmation_form_hash=?,status='email_sent',expires_at=? WHERE attempt_hash=? AND status='sending'`, address, confirmation.Token, igniteHash(confirmation.FormToken), time.Now().UTC().Add(registrationConfirmationTTL).Format(time.RFC3339), igniteHash(attemptSecret))
+	err = a.writeServerControlDatabase(finishContext, "ignite-code-sent", func(sqlContext context.Context, database *sql.DB) error {
+		result, updateErr := database.ExecContext(sqlContext, `UPDATE ignite_registrations SET email=?,confirmation_token=?,confirmation_form_hash=?,status='email_sent',expires_at=? WHERE attempt_hash=? AND status='sending'`, address, confirmation.Token, igniteHash(confirmation.FormToken), time.Now().UTC().Add(registrationConfirmationTTL).Format(time.RFC3339), igniteHash(attemptSecret))
 		if updateErr != nil {
 			return updateErr
 		}
@@ -66644,8 +67814,8 @@ func (a *App) igniteComplete(r *http.Request, attemptHash string, pending ignite
 			a.recordRegistrationAnalyticsForSource(r.Context(), attemptHash, "registration_failed", "email_code")
 			return nil, errors.New("email code is invalid or expired")
 		}
-		err := a.withServerControlDatabaseWrite(r.Context(), "ignite-email-verified", func(database *sql.DB) error {
-			result, updateErr := database.ExecContext(r.Context(), `UPDATE ignite_registrations SET status='verified',confirmation_form_hash=?,expires_at=? WHERE attempt_hash=? AND confirmation_token=? AND status='email_sent' AND expires_at>?`, igniteHash(saved.FormToken), time.Now().UTC().Add(domainregistration.UnfinishedTTL).Format(time.RFC3339), attemptHash, confirmation.Token, time.Now().UTC().Format(time.RFC3339))
+		err := a.writeServerControlDatabase(r.Context(), "ignite-email-verified", func(sqlContext context.Context, database *sql.DB) error {
+			result, updateErr := database.ExecContext(sqlContext, `UPDATE ignite_registrations SET status='verified',confirmation_form_hash=?,expires_at=? WHERE attempt_hash=? AND confirmation_token=? AND status='email_sent' AND expires_at>?`, igniteHash(saved.FormToken), time.Now().UTC().Add(domainregistration.UnfinishedTTL).Format(time.RFC3339), attemptHash, confirmation.Token, time.Now().UTC().Format(time.RFC3339))
 			if updateErr != nil {
 				return updateErr
 			}
@@ -66690,8 +67860,8 @@ func (a *App) igniteComplete(r *http.Request, attemptHash string, pending ignite
 	if !ownClaim && !a.publicTrialDomainAvailable(r.Context(), pending.domain) {
 		return nil, errors.New("site name is unavailable")
 	}
-	err = a.withServerControlDatabaseWrite(r.Context(), "ignite-claim-domain", func(database *sql.DB) error {
-		_, claimErr := domainregistration.Claim(r.Context(), database, pending.domain, confirmation.Token, pending.email, "registration")
+	err = a.writeServerControlDatabase(r.Context(), "ignite-claim-domain", func(sqlContext context.Context, database *sql.DB) error {
+		_, claimErr := domainregistration.Claim(sqlContext, database, pending.domain, confirmation.Token, pending.email, "registration")
 		return claimErr
 	})
 	if err != nil {
@@ -66702,8 +67872,8 @@ func (a *App) igniteComplete(r *http.Request, attemptHash string, pending ignite
 		return nil, err
 	}
 	siteCreatedAt := time.Now().UTC()
-	_ = a.withServerControlDatabaseWrite(r.Context(), "ignite-site-created-analytics", func(database *sql.DB) error {
-		_, updateErr := database.ExecContext(r.Context(), `UPDATE ignite_registrations SET analytics_site_created_at=? WHERE attempt_hash=? AND analytics_site_created_at=''`, siteCreatedAt.Format(time.RFC3339Nano), attemptHash)
+	_ = a.writeServerControlDatabase(r.Context(), "ignite-site-created-analytics", func(sqlContext context.Context, database *sql.DB) error {
+		_, updateErr := database.ExecContext(sqlContext, `UPDATE ignite_registrations SET analytics_site_created_at=? WHERE attempt_hash=? AND analytics_site_created_at=''`, siteCreatedAt.Format(time.RFC3339Nano), attemptHash)
 		return updateErr
 	})
 	a.recordRegistrationAnalyticsForSource(r.Context(), attemptHash, "user_created", "")
@@ -66712,13 +67882,13 @@ func (a *App) igniteComplete(r *http.Request, attemptHash string, pending ignite
 	if err := a.publicPublicationRequest("refresh", pending.domain); err != nil {
 		return nil, fmt.Errorf("site publication is unavailable: %w", err)
 	}
-	err = a.withServerControlDatabaseWrite(r.Context(), "ignite-finish", func(database *sql.DB) error {
-		transaction, beginErr := database.BeginTx(r.Context(), nil)
+	err = a.writeServerControlDatabase(r.Context(), "ignite-finish", func(sqlContext context.Context, database *sql.DB) error {
+		transaction, beginErr := database.BeginTx(sqlContext, nil)
 		if beginErr != nil {
 			return beginErr
 		}
 		defer transaction.Rollback()
-		claim, updateErr := transaction.ExecContext(r.Context(), `UPDATE domain_registration_claims SET token='' WHERE domain=? AND token=?`, pending.domain, confirmation.Token)
+		claim, updateErr := transaction.ExecContext(sqlContext, `UPDATE domain_registration_claims SET token='' WHERE domain=? AND token=?`, pending.domain, confirmation.Token)
 		if updateErr != nil {
 			return updateErr
 		}
@@ -66727,7 +67897,7 @@ func (a *App) igniteComplete(r *http.Request, attemptHash string, pending ignite
 			return errors.New("site domain claim was lost")
 		}
 		completedAt := time.Now().UTC()
-		attempt, updateErr := transaction.ExecContext(r.Context(), `UPDATE ignite_registrations SET status='complete',analytics_completed_at=? WHERE attempt_hash=? AND confirmation_token=? AND status='verified'`, completedAt.Format(time.RFC3339Nano), attemptHash, confirmation.Token)
+		attempt, updateErr := transaction.ExecContext(sqlContext, `UPDATE ignite_registrations SET status='complete',analytics_completed_at=? WHERE attempt_hash=? AND confirmation_token=? AND status='verified'`, completedAt.Format(time.RFC3339Nano), attemptHash, confirmation.Token)
 		if updateErr != nil {
 			return updateErr
 		}
@@ -66735,9 +67905,9 @@ func (a *App) igniteComplete(r *http.Request, attemptHash string, pending ignite
 		if countErr != nil || attemptCount != 1 {
 			return errors.New("registration attempt was lost")
 		}
-		if id, lookupErr := browserstats.RegistrationIDForSource(r.Context(), transaction, attemptHash); lookupErr == nil {
+		if id, lookupErr := browserstats.RegistrationIDForSource(sqlContext, transaction, attemptHash); lookupErr == nil {
 			for _, stage := range []string{"email_confirmed", "user_created", "site_created", "public_site_created", "registration_completed"} {
-				_ = browserstats.RecordRegistration(r.Context(), transaction, id, stage, "", completedAt)
+				_ = browserstats.RecordRegistration(sqlContext, transaction, id, stage, "", completedAt)
 			}
 		}
 		return transaction.Commit()

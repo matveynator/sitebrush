@@ -52,3 +52,24 @@ func TestHistoricalDiagnosticAndDisplayedDeliveryBoundary(t *testing.T) {
 		}
 	}
 }
+
+func TestDeliveryViewKeepsEnvelopeAndRedactsPeerText(t *testing.T) {
+	operation := Operation{Steps: []Event{
+		{
+			Kind: "email_confirm", MessageID: "message", Route: "local", Stage: "failed",
+			SMTPCode: "550", Detail: (Diagnostic{
+				Sender: "Sender <sitebrush@example.com>", SMTPServer: "mx.example.com:25",
+				SMTPStage: "acceptance", SMTPReply: "peer echoed private confirmation code 123456",
+			}).String(),
+			Transport: "transport=smtp mx=mx.example.com source=192.0.2.1:41200 protocol=starttls code=123456",
+		},
+	}}
+	operation.PrepareDeliveryView()
+	step := operation.Steps[0]
+	diagnostic := step.Diagnostic()
+	if operation.Sender != "sitebrush@example.com" || operation.MessageKind != "email_confirm" ||
+		diagnostic.SMTPStage != "acceptance" || diagnostic.Failure != "Message rejected" || diagnostic.SMTPServer != "mx.example.com:25" ||
+		!strings.Contains(step.Transport, "source=192.0.2.1:41200") || strings.Contains(step.Transport+step.Detail, "123456") {
+		t.Fatalf("unexpected delivery view: %+v %+v", operation, diagnostic)
+	}
+}

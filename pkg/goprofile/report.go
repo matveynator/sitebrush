@@ -26,6 +26,7 @@ const storageLimit = 32 << 20
 const profileLimit = 8 << 20
 
 type Command struct {
+	Blocking        bool    `json:"blocking,omitempty"`
 	DurationSeconds int     `json:"durationSeconds,omitempty"`
 	RunID           string  `json:"runID,omitempty"`
 	Function        int     `json:"function,omitempty"`
@@ -65,6 +66,10 @@ type Stage struct {
 	P99MS  float64 `json:"p99MS"`
 }
 type Report struct {
+	DatabaseActivity string                    `json:"databaseActivity,omitempty"`
+	Waits            []WaitStack               `json:"waits,omitempty"`
+	BlockingCaptured bool                      `json:"blockingCaptured,omitempty"`
+	BlockingPartial  bool                      `json:"blockingPartial,omitempty"`
 	DurationSeconds  int                       `json:"durationSeconds,omitempty"`
 	Runtime          *RuntimeReport            `json:"runtime,omitempty"`
 	RunID            string                    `json:"runID"`
@@ -117,11 +122,12 @@ type State struct {
 	Evicted         bool      `json:"evicted"`
 }
 type task struct {
-	command   Command
-	reply     chan State
-	abandoned <-chan struct{}
-	timings   *requesttiming.Collector
-	configure bool
+	command          Command
+	reply            chan State
+	abandoned        <-chan struct{}
+	timings          *requesttiming.Collector
+	databaseActivity func(<-chan struct{}) string
+	configure        bool
 }
 type artifact struct {
 	done         chan struct{}
@@ -158,6 +164,10 @@ func (session *Session) Exchange(command Command, abandoned <-chan struct{}) Sta
 }
 func (session *Session) SetTimings(timings *requesttiming.Collector) {
 	session.configure(task{command: Command{Action: "timings"}, timings: timings, configure: true})
+}
+
+func (session *Session) SetDatabaseActivity(snapshot func(<-chan struct{}) string) {
+	session.configure(task{command: Command{Action: "database-activity"}, databaseActivity: snapshot, configure: true})
 }
 
 func (session *Session) configure(configuration task) {
@@ -230,6 +240,7 @@ func (session *Session) run(role, version string, stop <-chan struct{}) {
 	var started time.Time
 	durationSeconds := DefaultDurationSeconds
 	var timings *requesttiming.Collector
+	var databaseActivity func(<-chan struct{}) string
 	evicted := false
 	timer := time.NewTicker(time.Second)
 	defer timer.Stop()
@@ -286,6 +297,12 @@ func (session *Session) run(role, version string, stop <-chan struct{}) {
 				} else {
 					state.Error = "Unknown profiler command"
 				}
+			case "database-activity":
+				if request.configure {
+					databaseActivity = request.databaseActivity
+				} else {
+					state.Error = "Unknown profiler command"
+				}
 			case "start":
 				requestedSeconds := request.command.DurationSeconds
 				if requestedSeconds == 0 {
@@ -324,7 +341,7 @@ func (session *Session) run(role, version string, stop <-chan struct{}) {
 					capturingRun = fmt.Sprintf("%d-%d", os.Getpid(), started.UnixNano())
 				}
 				cancel = make(chan struct{})
-				go collect(directory, role, version, capturingRun, started, durationSeconds, timings, cancel, stop, completed)
+				go collect(directory, role, version, capturingRun, started, durationSeconds, timings, cancel, stop, completed, request.command.Blocking, databaseActivity)
 				state.Busy = true
 				state.Started = started
 			case "cancel":
@@ -434,7 +451,7 @@ func parseProfile(file *os.File) (*profile.Profile, error) {
 	}
 	return profile.ParseUncompressed(decoded)
 }
-func collect(directory, role, version, runID string, started time.Time, durationSeconds int, timings *requesttiming.Collector, cancel, stop <-chan struct{}, completed chan<- capture) {
+func collect(directory, role, version, runID string, started time.Time, durationSeconds int, timings *requesttiming.Collector, cancel, stop <-chan struct{}, completed chan<- capture, blocking bool, databaseActivity func(<-chan struct{}) string) {
 	report := Report{RunID: runID, DurationSeconds: durationSeconds, System: runtime.GOOS, Architecture: runtime.GOARCH, GoVersion: runtime.Version(), User: processUser(), ID: fmt.Sprintf("%d-%d", os.Getpid(), started.UnixNano()), Role: role, PID: os.Getpid(), Version: version, Started: started}
 	record := artifact{}
 	defer func() {
@@ -468,6 +485,7 @@ func collect(directory, role, version, runID string, started time.Time, duration
 		record.meta.Frames = nil
 		record.meta.Memory = nil
 		record.meta.Goroutines = ""
+		record.meta.Waits = nil
 		record.meta.Stages = nil
 		record.meta.HTTPCalls = nil
 		record.meta.Runtime = nil
@@ -499,6 +517,18 @@ func collect(directory, role, version, runID string, started time.Time, duration
 		report.Error = err.Error()
 		return
 	}
+	var waitBaseline [2]*profile.Profile
+	waitKinds := [2]string{"block", "mutex"}
+	captureBlocking := blocking
+	previousMutexFraction := 0
+	if captureBlocking {
+		report.BlockingCaptured = true
+		for index, kind := range waitKinds {
+			waitBaseline[index], _ = waitProfile(kind)
+		}
+		runtime.SetBlockProfileRate(1)
+		previousMutexFraction = runtime.SetMutexProfileFraction(1)
+	}
 	duration := time.Duration(durationSeconds) * time.Second
 	timer := time.NewTimer(duration)
 	sampling := time.NewTicker(max(time.Second, duration/30))
@@ -521,9 +551,16 @@ recording:
 	}
 	sampling.Stop()
 	timer.Stop()
+	if captureBlocking {
+		runtime.SetBlockProfileRate(0)
+		runtime.SetMutexProfileFraction(previousMutexFraction)
+	}
 	report.Runtime.Samples = append(report.Runtime.Samples, sampler.sample(report.Started))
 	report.Runtime.Scheduler = sampler.scheduler()
 	report.CaptureFinished = time.Now()
+	if databaseActivity != nil {
+		report.DatabaseActivity = databaseActivity(stop)
+	}
 	if timingsReady && report.Error == "" {
 		var snapshotErr error
 		last, snapshotErr = timings.CaptureRequests(requestSession, true, stop)
@@ -577,7 +614,25 @@ recording:
 	}
 	var heap bytes.Buffer
 	heapErr := pprof.Lookup("heap").WriteTo(&limitedWriter{target: &heap, remaining: profileLimit}, 0)
-	report.Goroutines, err = captureGoroutineStates(64 << 10)
+	report.Goroutines, err = captureGoroutineStates(2 << 20)
+	if captureBlocking {
+		remaining := 2 << 20
+		for index, kind := range waitKinds {
+			snapshot, profileErr := waitProfile(kind)
+			if profileErr != nil || waitBaseline[index] == nil {
+				report.BlockingPartial = true
+				continue
+			}
+			for _, row := range waitProfileDelta(kind, waitBaseline[index], snapshot) {
+				remaining -= len(row.Stack) + 128
+				if remaining < 0 {
+					report.BlockingPartial = true
+					break
+				}
+				report.Waits = append(report.Waits, row)
+			}
+		}
+	}
 	if err != nil {
 		report.Truncated = true
 	}

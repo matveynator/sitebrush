@@ -12,6 +12,7 @@ import (
 // Reports belong to the delivery consumer. Only protocol metadata and recognized
 // reply summaries cross this boundary; an SMTP peer can reflect message secrets.
 type SMTPReport struct {
+	Stage       string `json:"smtp_stage,omitempty"`
 	MX          string `json:"mx,omitempty"`
 	Source      string `json:"source,omitempty"`
 	Destination string `json:"destination,omitempty"`
@@ -51,7 +52,18 @@ func smtpReply(code int, reply string) string {
 		case "4.2.2", "5.2.2":
 			return fields[0] + " · Mailbox full"
 		case "5.7.1":
-			return "5.7.1 · Delivery not authorized"
+			switch {
+			case strings.Contains(normalized, "ipv6 sending guidelines"), strings.Contains(normalized, "ptr record"):
+				return "5.7.1 · Reverse DNS or IPv6 authentication"
+			case strings.Contains(normalized, "not authorized to send email directly"):
+				return "5.7.1 · Source IP disallowed for direct sending"
+			case strings.Contains(normalized, "low reputation"):
+				return "5.7.1 · Sender reputation"
+			default:
+				return "5.7.1 · Delivery not authorized"
+			}
+		case "5.7.25":
+			return "5.7.25 · Reverse DNS does not match"
 		case "5.7.26":
 			return "5.7.26 · Sender unauthenticated"
 		}

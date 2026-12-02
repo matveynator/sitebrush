@@ -715,6 +715,107 @@
         min-width:520px;
       }
     }
+    [data-mail-journal] {
+      display: grid;
+      gap: .85rem;
+      margin-block: 1rem;
+    }
+    .mail-journal-card {
+      --mail-status-color: var(--theme-muted-foreground);
+      min-width: 0;
+      padding: clamp(.85rem, 2vw, 1.25rem);
+      border: 1px solid var(--theme-border);
+      border-inline-start: .25rem solid var(--mail-status-color);
+      border-radius: .75rem;
+      background: var(--theme-card);
+      overflow-wrap: anywhere;
+      color: var(--theme-foreground);
+    }
+    .mail-journal-card[data-tone="success"], .mail-journal-timeline [data-tone="success"] {
+      --mail-status-color: var(--theme-success, #22834f);
+    }
+    .mail-journal-card[data-tone="error"], .mail-journal-timeline [data-tone="error"] {
+      --mail-status-color: var(--theme-destructive, #b42735);
+    }
+    .mail-journal-card-heading {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: .35rem .85rem;
+      margin-block-end: .85rem;
+    }
+    .mail-journal-status {
+      padding: .2rem .55rem;
+      border-radius: .35rem;
+      color: var(--mail-status-color);
+      background: color-mix(in srgb, var(--mail-status-color) 12%, var(--theme-card));
+    }
+    .mail-journal-time {
+      color: var(--theme-muted-foreground);
+      font-size: .82rem;
+    }
+    .mail-journal-facts {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+      gap: .65rem 1rem;
+      margin-block-end: .9rem;
+    }
+    .mail-journal-facts dt { color: var(--theme-muted-foreground); font-size: .8rem; }
+    .mail-journal-facts dd { margin: .15rem 0 0; }
+    .mail-journal-error {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: .55rem 1rem;
+      padding: .65rem .8rem;
+      margin-block-end: .8rem;
+      border: 1px solid color-mix(in srgb, var(--theme-destructive) 38%, var(--theme-border));
+      border-radius: .5rem;
+      background: color-mix(in srgb, var(--theme-destructive) 8%, var(--theme-card));
+      color: var(--theme-destructive);
+    }
+    .mail-journal-error p { flex: 1 1 14rem; margin: 0; font-weight: 600; }
+    .mail-journal-copy-controls { display: grid; gap: .2rem; }
+    .mail-journal-copy-feedback:empty { display: none; }
+    .mail-journal-copy { border-color: currentColor; color: inherit; }
+    .mail-journal-copy:hover, .mail-journal-copy:focus-visible {
+      background: color-mix(in srgb, var(--theme-destructive) 15%, var(--theme-card));
+      color: var(--theme-destructive);
+    }
+    .mail-journal-details { margin-block: .35rem; }
+    .mail-journal-details summary { font-weight: 600; cursor: pointer; }
+    .mail-journal-timeline {
+      display: grid;
+      gap: .65rem;
+      margin: .7rem 0;
+      padding-inline-start: 1rem;
+      border-inline-start: 1px solid var(--theme-border);
+      list-style: none;
+    }
+    .mail-journal-timeline li { position: relative; --mail-status-color: var(--theme-muted-foreground); }
+    .mail-journal-timeline li::before {
+      content: "";
+      position: absolute;
+      inset-inline-start: -1.28rem;
+      inset-block-start: .5rem;
+      inline-size: .5rem;
+      block-size: .5rem;
+      border-radius: 50%;
+      background: var(--mail-status-color);
+    }
+    .mail-journal-timeline li strong { color: var(--mail-status-color); margin-inline-end: .5rem; }
+    .mail-journal-timeline li p { margin: .15rem 0 0; font-size: .875rem; }
+    [data-mail-copy-dialog] {
+      inline-size: min(42rem, calc(100vw - 2rem));
+      border: 1px solid var(--theme-border);
+      border-radius: .75rem;
+      padding: 1rem;
+      background: var(--theme-card);
+      color: var(--theme-foreground);
+    }
+    [data-mail-copy-dialog] textarea { inline-size: 100%; margin-block: .75rem; }
   </style>
   <link href="/p/static/technical_pages.css" rel="stylesheet">
 {{if .MailJournalEnabled}}<script defer src="/p/static/mail_journal.js"></script>{{end}}
@@ -2176,6 +2277,12 @@ SiteBrushAnalytics.formResult('contact', true);</code></pre><p class="small">{{i
   <section id="mail-security" class="card mb-4" data-mail-security><div class="card-body">
     <h2 class="h5">{{index .T "mail_journal_security"}}</h2>
     <p data-mail-feedback role="status">{{if .MailJournalUnavailable}}{{index .T "mail_monitor_unavailable"}}{{end}}</p>
+    <dialog data-mail-copy-dialog aria-labelledby="mail-copy-title">
+      <h3 id="mail-copy-title" class="h6">{{with index .T "mail_journal_copy_manual"}}{{.}}{{else}}Copy the log from the text field{{end}}</h3>
+      <textarea class="form-control" rows="12" readonly aria-labelledby="mail-copy-title"></textarea>
+      <form method="dialog"><button class="btn btn-outline-secondary btn-sm">{{with index .T "mail_journal_copy_close"}}{{.}}{{else}}Close{{end}}</button></form>
+    </dialog>
+
     <h3 class="h6">{{index .T "mail_journal_blocks"}}</h3><div data-mail-blocks></div>
     <h3 class="h6">{{index .T "mail_journal_incidents"}}</h3><div data-mail-abuse></div>
     <h3 class="h6 mt-3">{{index .T "mail_monitor_journal"}}</h3>
@@ -2201,12 +2308,14 @@ SiteBrushAnalytics.formResult('contact', true);</code></pre><p class="small">{{i
             <p class="small text-muted">{{index $.T "mail_journal_event_filter_hint"}}</p>
             <div class="expense-mail-monitor-events" data-mail-journal="{{$server.ID}}">
               {{range $expenseServer.MailOperations}}
-              <div class="expense-mail-monitor-event text-break">
-                <strong>{{with index $.T (printf "mail_monitor_stage_%s" .Stage)}}{{.}}{{else}}{{.Stage}}{{end}}</strong> · {{.Recipient}}
+              <div class="expense-mail-monitor-event mail-journal-card" data-tone="{{if eq .Stage "failed" "retry" "registration_rejected" "registration_failed" "recovery_failed" "recovery_mail_failed" "mail_blocked"}}error{{else if eq .Stage "accepted" "registration_complete" "recovery_complete" "registration_verified" "mail_unblocked"}}success{{else}}pending{{end}}">
+                <div class="mail-journal-card-heading"><strong class="mail-journal-status">{{with index $.T (printf "mail_monitor_stage_%s" .Stage)}}{{.}}{{else}}{{.Stage}}{{end}}</strong></div>
+                <div>{{with index $.T "mail_journal_sender"}}{{.}}{{else}}From{{end}}: {{if .Sender}}{{.Sender}}{{else}}{{index $.T "mail_journal_unknown"}}{{end}} · {{index $.T "mail_monitor_recipient"}}: {{if .Recipient}}{{.Recipient}}{{else}}{{index $.T "mail_journal_unknown"}}{{end}}</div>
+                <small>{{index $.T "mail_monitor_kind"}}: {{$kind := .Kind}}{{if .MessageKind}}{{$kind = .MessageKind}}{{end}}{{with index $.T (printf "mail_monitor_kind_%s" $kind)}}{{.}}{{else}}{{$kind}}{{end}}</small>
                 <small><time datetime="{{.UpdatedAt}}">{{.UpdatedAt}}</time> · {{.Domain}}</small>
                 <small>{{index $.T "mail_journal_initiator"}}: {{if .InitiatorIP}}{{.InitiatorIP}}{{with index $.MailJournalIPDetails .InitiatorIP}} · {{.Location}}{{end}}{{else}}{{index $.T "mail_journal_unknown"}}{{end}} · {{index $.T "mail_journal_installation"}}: {{.OriginInstallationID}}{{if .InstallationIP}} ({{.InstallationIP}}){{end}}</small>
                 <details><summary>{{index $.T "mail_journal_steps"}}</summary>{{range .Steps}}
-                  <p class="small mb-1"><time datetime="{{.CreatedAt}}">{{.CreatedAt}}</time> · {{with index $.T (printf "mail_monitor_stage_%s" .Stage)}}{{.}}{{else}}{{.Stage}}{{end}}{{if .AcceptedBy}} · {{.AcceptedBy}}{{end}}{{if .Transport}} · {{.Transport}}{{end}}{{if .SMTPCode}} · SMTP {{.SMTPCode}}{{end}}{{if .Detail}} · {{.Detail}}{{end}}</p>
+                  <p class="small mb-1"><time datetime="{{.CreatedAt}}">{{.CreatedAt}}</time> · {{with index $.T (printf "mail_monitor_stage_%s" .Stage)}}{{.}}{{else}}{{.Stage}}{{end}}{{if .AcceptedBy}} · {{.AcceptedBy}}{{end}}{{if .Transport}} · {{.Transport}}{{end}}{{if .SMTPCode}} · SMTP {{.SMTPCode}}{{end}}{{with .Diagnostic}}{{if .SMTPServer}} · {{.SMTPServer}}{{end}}{{if .SMTPStage}} · {{with index $.T (printf "mail_journal_smtp_%s" .SMTPStage)}}{{.}}{{else}}{{.SMTPStage}}{{end}}{{end}}{{if .SMTPReply}} · {{.SMTPReply}}{{else if .Failure}} · {{.Failure}}{{end}}{{end}}</p>
                 {{end}}</details>
               </div>
               {{else}}<div class="text-muted">{{index $.T "mail_monitor_empty"}}</div>{{end}}

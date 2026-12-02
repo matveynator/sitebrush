@@ -182,3 +182,35 @@ func pipeSMTPSender(connections chan<- net.Conn) DirectSender {
 		}
 	}}
 }
+
+func TestSMTPUsesConfiguredSourceIP(t *testing.T) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	sourceSeen := make(chan string, 1)
+	go func() {
+		connection, acceptErr := listener.Accept()
+		if acceptErr != nil {
+			return
+		}
+		defer connection.Close()
+		sourceSeen <- connection.RemoteAddr().String()
+		_, _ = fmt.Fprint(connection, "550 test stop after connection\r\n")
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	source := net.ParseIP("127.0.0.1")
+	sender := DirectSender{SourceIP: source}
+	_ = sender.sendToEndpoint(ctx, "localhost", listener.Addr().String(), "sender@example.org", "recipient@example.net", nil)
+	select {
+	case address := <-sourceSeen:
+		host, _, err := net.SplitHostPort(address)
+		if err != nil || !source.Equal(net.ParseIP(host)) {
+			t.Fatalf("unexpected SMTP peer: %s (%v)", address, err)
+		}
+	default:
+		t.Fatal("configured source could not open the SMTP connection")
+	}
+}

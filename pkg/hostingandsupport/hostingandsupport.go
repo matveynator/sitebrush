@@ -2240,7 +2240,11 @@ func (store Store) InvoiceByPublicToken(ctx context.Context, publicToken string)
 	return store.InvoiceByID(ctx, invoiceID)
 }
 
-func (store Store) PurgeDemoBilling(ctx context.Context, demoDomains []string, demoEmails []string, protectedEmails []string) error {
+func (store Store) PurgeDemoBilling(ctx context.Context, demoDomains []string, demoEmails []string, protectedEmails []string, progress ...func(string, int, int)) error {
+	report := func(string, int, int) {}
+	if len(progress) > 0 {
+		report = progress[0]
+	}
 	domainSet := make(map[string]struct{})
 	for _, domain := range demoDomains {
 		domain = strings.ToLower(strings.TrimSpace(domain))
@@ -2273,13 +2277,15 @@ func (store Store) PurgeDemoBilling(ctx context.Context, demoDomains []string, d
 	}
 	candidates := make([]invoiceCandidate, 0)
 	for rows.Next() {
+		report("scan", len(candidates), 0)
 		var candidate invoiceCandidate
 		if rows.Scan(&candidate.id, &candidate.domain) == nil {
 			candidates = append(candidates, candidate)
 		}
 	}
 	rows.Close()
-	for _, candidate := range candidates {
+	for index, candidate := range candidates {
+		report("purge", index, len(candidates)+1)
 		lineRows, queryErr := transaction.QueryContext(ctx, `SELECT id,COALESCE(domain,'') FROM billing_invoice_lines WHERE invoice_id=?`, candidate.id)
 		if queryErr != nil {
 			err = queryErr
@@ -2377,6 +2383,7 @@ func (store Store) PurgeDemoBilling(ctx context.Context, demoDomains []string, d
 		_ = transaction.Rollback()
 		return err
 	}
+	report("commit", len(candidates), len(candidates)+1)
 	return transaction.Commit()
 }
 
@@ -2826,7 +2833,18 @@ func replaceHostingSiteRows(ctx context.Context, transaction *sql.Tx, installati
 	return nil
 }
 
-func (store Store) SaveHostingSnapshot(ctx context.Context, snapshot HostingSnapshot) error {
+func (store Store) SaveHostingSnapshot(ctx context.Context, snapshot HostingSnapshot, progress ...func(string, int, int)) error {
+	report := func(string, int, int) {}
+	if len(progress) > 0 {
+		report = progress[0]
+	}
+	completed := 0
+	total := 4 + len(snapshot.Sites) + len(snapshot.Plans) + len(snapshot.Roles) + len(snapshot.Events)
+	report("registry", completed, total)
+	advance := func() {
+		completed++
+		report("registry", completed, total)
+	}
 	installationID := strings.TrimSpace(snapshot.InstallationID)
 	if installationID == "" {
 		return fmt.Errorf("installation id is required")
@@ -2867,10 +2885,12 @@ func (store Store) SaveHostingSnapshot(ctx context.Context, snapshot HostingSnap
 	}
 	_, err = transaction.ExecContext(ctx, `INSERT INTO client_hostings(installation_id,snapshot_version,installation_kind,owner_email,server_ip,server_status,server_domain,sitebrush_version,os_name,os_version,cpu_model,cpu_cores,cpu_usage_percent_1h,load_average_1h,top_cpu_process_name,top_cpu_process_pid,top_cpu_process_percent,top_cpu_processes_json,ram_total_bytes,server_uptime_seconds,storage_path,disk_free_bytes,disk_total_bytes,monthly_cost_minor,billing_currency,minimum_price_gb_minor,billing_cost_updated_at,first_seen_at,last_seen_at,observation_started_at,presence_slots,last_presence_bucket) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(installation_id) DO UPDATE SET snapshot_version=CASE WHEN excluded.snapshot_version>client_hostings.snapshot_version THEN excluded.snapshot_version ELSE client_hostings.snapshot_version END,installation_kind=CASE WHEN excluded.installation_kind<>'' THEN excluded.installation_kind ELSE client_hostings.installation_kind END,owner_email=excluded.owner_email,server_ip=excluded.server_ip,server_status=excluded.server_status,server_domain=excluded.server_domain,sitebrush_version=excluded.sitebrush_version,os_name=excluded.os_name,os_version=excluded.os_version,cpu_model=excluded.cpu_model,cpu_cores=excluded.cpu_cores,cpu_usage_percent_1h=excluded.cpu_usage_percent_1h,load_average_1h=excluded.load_average_1h,top_cpu_process_name=excluded.top_cpu_process_name,top_cpu_process_pid=excluded.top_cpu_process_pid,top_cpu_process_percent=excluded.top_cpu_process_percent,top_cpu_processes_json=excluded.top_cpu_processes_json,ram_total_bytes=excluded.ram_total_bytes,server_uptime_seconds=excluded.server_uptime_seconds,storage_path=excluded.storage_path,disk_free_bytes=excluded.disk_free_bytes,disk_total_bytes=excluded.disk_total_bytes,monthly_cost_minor=excluded.monthly_cost_minor,billing_currency=excluded.billing_currency,minimum_price_gb_minor=excluded.minimum_price_gb_minor,billing_cost_updated_at=excluded.billing_cost_updated_at,last_seen_at=excluded.last_seen_at,observation_started_at=excluded.observation_started_at,presence_slots=excluded.presence_slots,last_presence_bucket=excluded.last_presence_bucket`,
 		installationID, snapshot.Version, installationKind, strings.ToLower(strings.TrimSpace(snapshot.OwnerEmail)), strings.TrimSpace(snapshot.ServerIP), strings.TrimSpace(snapshot.ServerStatus), strings.ToLower(strings.TrimSpace(snapshot.ServerDomain)), strings.TrimSpace(snapshot.SitebrushVersion), strings.TrimSpace(snapshot.OSName), strings.TrimSpace(snapshot.OSVersion), strings.TrimSpace(snapshot.CPUModel), snapshot.CPUCores, snapshot.CPUUsagePercent, snapshot.LoadAverage, strings.TrimSpace(snapshot.TopCPUProcessName), snapshot.TopCPUProcessPID, snapshot.TopCPUProcessPercent, topCPUProcessesJSON, snapshot.RAMTotalBytes, snapshot.ServerUptimeSeconds, strings.TrimSpace(snapshot.StoragePath), snapshot.DiskFreeBytes, snapshot.DiskTotalBytes, snapshot.MonthlyCostMinor, normalizeBillingCurrency(snapshot.BillingCurrency), snapshot.MinimumPriceGBMinor, strings.TrimSpace(snapshot.BillingCostUpdatedAt), now, now, observationStartedAt, presenceSlots, lastPresenceBucket)
+	advance()
 	if err == nil && snapshot.MonthlyCostMinor > 0 && normalizeBillingCurrency(snapshot.BillingCurrency) != "" && snapshot.MinimumPriceGBMinor > 0 && strings.TrimSpace(snapshot.BillingCostUpdatedAt) != "" {
 		_, err = transaction.ExecContext(ctx, `INSERT OR IGNORE INTO hosting_server_cost_policies(installation_id,monthly_cost_minor,currency,minimum_price_gb_minor,effective_at,created_at) VALUES(?,?,?,?,?,?)`,
 			installationID, snapshot.MonthlyCostMinor, normalizeBillingCurrency(snapshot.BillingCurrency), snapshot.MinimumPriceGBMinor, strings.TrimSpace(snapshot.BillingCostUpdatedAt), now)
 	}
+	advance()
 	if err == nil && strings.TrimSpace(snapshot.BillingCostUpdatedAt) != "" {
 		expensePolicy := expenses.NormalizePolicy(expenses.ServerPolicy{
 			InstallationID:            installationID,
@@ -2896,6 +2916,7 @@ func (store Store) SaveHostingSnapshot(ctx context.Context, snapshot HostingSnap
 		_, err = transaction.ExecContext(ctx, `INSERT INTO server_resource_checks(installation_id,cpu_usage_percent,load_average,top_cpu_process_name,top_cpu_process_pid,top_cpu_process_percent,ram_total_bytes,disk_free_bytes,disk_total_bytes,checked_at) VALUES(?,?,?,?,?,?,?,?,?,?)`,
 			installationID, snapshot.CPUUsagePercent, snapshot.LoadAverage, strings.TrimSpace(snapshot.TopCPUProcessName), snapshot.TopCPUProcessPID, snapshot.TopCPUProcessPercent, snapshot.RAMTotalBytes, snapshot.DiskFreeBytes, snapshot.DiskTotalBytes, now)
 	}
+	advance()
 	if err == nil {
 		err = replaceHostingSiteRows(ctx, transaction, installationID, snapshot)
 	}
@@ -2903,6 +2924,7 @@ func (store Store) SaveHostingSnapshot(ctx context.Context, snapshot HostingSnap
 		_, err = transaction.ExecContext(ctx, `DELETE FROM registry_installation_plans WHERE installation_id=?`, installationID)
 	}
 	for _, site := range snapshot.Sites {
+		advance()
 		if err != nil {
 			break
 		}
@@ -2928,6 +2950,7 @@ func (store Store) SaveHostingSnapshot(ctx context.Context, snapshot HostingSnap
 		}
 	}
 	for _, plan := range snapshot.Plans {
+		advance()
 		if err != nil {
 			break
 		}
@@ -2943,6 +2966,7 @@ func (store Store) SaveHostingSnapshot(ctx context.Context, snapshot HostingSnap
 			installationID, planName, plan.QuotaBytes, plan.SiteLimit, plan.AnalyticsReportLimit, strings.TrimSpace(plan.Price), strings.TrimSpace(plan.Currency), strings.TrimSpace(plan.BillingPeriod), strings.TrimSpace(plan.PaidStatus), defaultFlag, now)
 	}
 	for _, role := range snapshot.Roles {
+		advance()
 		if err != nil {
 			break
 		}
@@ -2963,6 +2987,7 @@ func (store Store) SaveHostingSnapshot(ctx context.Context, snapshot HostingSnap
 			installationID, email, roleName, scope, domain, now)
 	}
 	for _, event := range snapshot.Events {
+		advance()
 		if err != nil {
 			break
 		}
@@ -2978,10 +3003,12 @@ func (store Store) SaveHostingSnapshot(ctx context.Context, snapshot HostingSnap
 			installationID, eventKey, strings.TrimSpace(event.Kind), strings.TrimSpace(event.Status), strings.ToLower(strings.TrimSpace(event.Email)), strings.ToLower(strings.TrimSpace(event.Domain)), strings.TrimSpace(event.Message), eventCreatedAt)
 	}
 	if err != nil {
+		report("rollback", completed, total)
 		_ = transaction.Rollback()
 		_ = store.LogRegistrySyncEventWithSummary(ctx, installationID, "error", err.Error(), syncSummary)
 		return err
 	}
+	report("commit", completed, total)
 	if err = transaction.Commit(); err != nil {
 		_ = store.LogRegistrySyncEventWithSummary(ctx, installationID, "error", err.Error(), syncSummary)
 		return err
