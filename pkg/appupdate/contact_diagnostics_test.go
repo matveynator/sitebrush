@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"runtime"
 	"syscall"
 	"testing"
 	"time"
@@ -17,6 +18,9 @@ import (
 
 func TestContactFallbackRejectsIdentityProtocolAndTargetFailures(t *testing.T) {
 	closedTLS := fmt.Errorf("tls: failed to send closeNotify alert (but connection was closed anyway): %w", &net.OpError{Op: "write", Net: "tcp", Err: &os.SyscallError{Syscall: "write", Err: syscall.EPIPE}})
+	winsockReset := fmt.Errorf("tls: failed to send closeNotify alert (but connection was closed anyway): %w", &net.OpError{
+		Op: "write", Net: "tcp", Err: &os.SyscallError{Syscall: "wsasend", Err: syscall.Errno(10054)},
+	})
 	for _, scenario := range []struct {
 		name      string
 		err       error
@@ -35,6 +39,7 @@ func TestContactFallbackRejectsIdentityProtocolAndTargetFailures(t *testing.T) {
 		{"expired authenticated session", netchan.ErrSessionExpired, true},
 		{"expired session with EOF", errors.Join(netchan.ErrSessionExpired, io.EOF), true},
 		{"expired session with failed TLS shutdown", fmt.Errorf("supervisor disconnected: %w", errors.Join(netchan.ErrSessionExpired, io.EOF, closedTLS, net.ErrClosed)), true},
+		{"expired session with Winsock reset during TLS shutdown", errors.Join(netchan.ErrSessionExpired, winsockReset), runtime.GOOS == "windows"},
 		{"TLS shutdown with identity rejection", errors.Join(closedTLS, x509.UnknownAuthorityError{Cert: &x509.Certificate{}}), false},
 		{"TLS shutdown with protocol rejection", errors.Join(closedTLS, netchan.ErrSchemaMismatch), false},
 		{"TLS shutdown with TLS alert", errors.Join(closedTLS, errors.New("tls: access denied")), false},

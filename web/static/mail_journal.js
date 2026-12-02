@@ -222,7 +222,10 @@ function mailDeliveryHelp(diagnosis, russian) {
   }
   function renderOperation(operation, inspection) {
     const steps = [...operation.Steps].sort(function compareSteps(firstStep, secondStep) { return (firstStep.CreatedAt || '\uffff').localeCompare(secondStep.CreatedAt || '\uffff'); });
-    const statusStep = steps.findLast(function sameStatus(step) { return step.Stage === operation.Stage; });
+    const statusStep = steps.findLast(function sameStatus(step) {
+      const relayAcceptance = step.Stage === 'accepted' && step.AcceptedBy === 'central_relay';
+      return relayAcceptance ? operation.Stage === 'relay_accepted' : step.Stage === operation.Stage;
+    });
     const status = statusStep ? stepLabel(statusStep) : label('mail_monitor_stage_' + operation.Stage);
     const tone = stageTone(operation.Stage, statusStep && statusStep.AcceptedBy);
     const operationElement = element('article', undefined, 'expense-mail-monitor-event mail-journal-card');
@@ -230,8 +233,10 @@ function mailDeliveryHelp(diagnosis, russian) {
     const heading = element('div', undefined, 'mail-journal-card-heading');
     heading.append(element('strong', status, 'mail-journal-status'), element('small', readableTime(operation.UpdatedAt), 'mail-journal-time'));
     operationElement.append(heading);
-    const mostRecentTransport = steps.findLast(function hasConnection(step) { return Boolean(step.Transport || deliveryDiagnostic(step.Detail).smtp_server); });
-    const deliveryStep = mostRecentTransport || steps.findLast(function hasRoute(step) { return Boolean(step.Route); });
+    function hasConnection(step) { return Boolean(step.Transport || deliveryDiagnostic(step.Detail).smtp_server); }
+    const deliveryStep = statusStep && hasConnection(statusStep)
+      ? statusStep
+      : steps.findLast(hasConnection) || steps.findLast(function hasRoute(step) { return Boolean(step.Route); });
     const facts = operationFacts(operation, deliveryStep);
     const factsElement = element('dl', undefined, 'mail-journal-facts');
     facts.forEach(function renderFact(fact) {
@@ -272,7 +277,7 @@ function mailDeliveryHelp(diagnosis, russian) {
     const smtpStartedAt = smtpAttempts.length ? smtpAttempts[smtpAttempts.length - 1].CreatedAt : '';
     const retryAt = retrySteps.length ? retrySteps[retrySteps.length - 1].CreatedAt : '';
     const smtpAttemptActive = smtpAttempts.length > 0 && (!smtpStartedAt || !retryAt || retryAt <= smtpStartedAt);
-    if (!smtpAttemptActive && !['accepted', 'failed', 'cancelled', 'recovery_complete', 'registration_complete', 'cancel_requested', 'cancel_too_late'].includes(operation.Stage) && operation.MessageID) operationElement.append(actionButton(label('mail_journal_cancel'), { Action: 'cancel', OperationID: operation.ID, MessageID: operation.MessageID, ServerID: inspection ? inspection.server : '' }));
+    if (!smtpAttemptActive && !['accepted', 'failed', 'cancelled', 'recovery_complete', 'registration_complete', 'cancel_requested', 'cancel_too_late'].includes(operation.Stage) && operation.MessageID) operationElement.append(actionButton(label('mail_journal_cancel'), { Action: 'cancel', OperationID: operation.ID, MessageID: inspection ? operation.MessageID : '', ServerID: inspection ? inspection.server : '' }));
     if (operation.InitiatorIP) {
       const blockAction = blockButton(operation.OriginInstallationID, operation.InitiatorIP, operation.ID);
       if (blockAction) operationElement.append(blockAction);

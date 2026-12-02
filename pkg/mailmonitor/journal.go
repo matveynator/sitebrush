@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/netip"
-	"slices"
 	"strings"
 	"time"
 
@@ -119,6 +118,44 @@ func digestID(identity string) string {
 	return hex.EncodeToString(digest[:])
 }
 
+func (store Store) journalOrigin(ctx context.Context, event Event) (string, error) {
+	origin := event.InstallationID
+	if event.Metadata != nil && event.Metadata.OriginInstallationID != "" {
+		origin = event.Metadata.OriginInstallationID
+	} else if origin == "local" && event.MessageID != "" {
+		// The legacy relay already stored the authenticated owner on its outbox.
+		// Reuse that evidence when projecting history from before metadata existed.
+		rows, err := store.DB.QueryContext(ctx, `SELECT installation_id FROM mail_outbox WHERE message_id=?`, event.MessageID)
+		if err != nil {
+			return "", err
+		}
+		var owner string
+		if rows.Next() {
+			err = rows.Scan(&owner)
+		}
+		if err == nil {
+			err = rows.Err()
+		}
+		rows.Close()
+		if err != nil {
+			return "", err
+		}
+		if owner != "" {
+			origin = owner
+		}
+	}
+	if origin == "local" && (event.Metadata == nil || event.Metadata.OriginInstallationID == "") {
+		localOrigin, err := store.State(ctx, "local_origin")
+		if err != nil {
+			return "", err
+		}
+		if localOrigin != "" {
+			origin = localOrigin
+		}
+	}
+	return origin, nil
+}
+
 func (store Store) project(ctx context.Context, event Event) error {
 	// Reuse authenticated diagnostics already persisted by earlier releases.
 	diagnostic := event.Diagnostic()
@@ -134,39 +171,9 @@ func (store Store) project(ctx context.Context, event Event) error {
 		}
 	}
 
-	origin := event.InstallationID
-	if event.Metadata != nil && event.Metadata.OriginInstallationID != "" {
-		origin = event.Metadata.OriginInstallationID
-	} else if origin == "local" && event.MessageID != "" {
-		// The legacy relay already stored the authenticated owner on its outbox.
-		// Reuse that evidence when projecting history from before metadata existed.
-		rows, err := store.DB.QueryContext(ctx, `SELECT installation_id FROM mail_outbox WHERE message_id=?`, event.MessageID)
-		if err != nil {
-			return err
-		}
-		var owner string
-		if rows.Next() {
-			err = rows.Scan(&owner)
-		}
-		if err == nil {
-			err = rows.Err()
-		}
-		rows.Close()
-		if err != nil {
-			return err
-		}
-		if owner != "" {
-			origin = owner
-		}
-	}
-	if origin == "local" && (event.Metadata == nil || event.Metadata.OriginInstallationID == "") {
-		localOrigin, err := store.State(ctx, "local_origin")
-		if err != nil {
-			return err
-		}
-		if localOrigin != "" {
-			origin = localOrigin
-		}
+	origin, err := store.journalOrigin(ctx, event)
+	if err != nil {
+		return err
 	}
 	if event.FlowID == "" && event.MessageID != "" {
 		rows, err := store.DB.QueryContext(ctx, `SELECT flow_id FROM mail_monitor_events WHERE installation_id=? AND message_id=? AND flow_id<>'' ORDER BY created_at LIMIT 1`, origin, event.MessageID)
@@ -247,6 +254,55 @@ func (store Store) project(ctx context.Context, event Event) error {
 			operation.InstallationIP = event.Metadata.InstallationIP
 		}
 	}
+	operation.observeStage(event)
+	// One visible step per phase and reporting installation; retries update that
+	// phase rather than multiplying the visible or serialized history.
+	replaced := false
+	for index := range operation.Steps {
+		previous := operation.Steps[index]
+		if previous.Stage == event.Stage && previous.InstallationID == event.InstallationID && previous.MessageID == event.MessageID {
+			if event.CreatedAt >= previous.CreatedAt {
+				operation.Steps[index] = event
+			}
+			replaced = true
+			break
+		}
+	}
+	if !replaced && len(operation.Steps) < 32 {
+		operation.Steps = append(operation.Steps, event)
+	}
+	operation.updateStage(event)
+	encoded, err := json.Marshal(operation)
+	if err != nil {
+		return err
+	}
+	_, err = store.DB.ExecContext(ctx, `INSERT INTO mail_journal(operation_id,origin_id,handled_local,created_at,updated_at,stage,kind,recipient,payload) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(operation_id) DO UPDATE SET handled_local=excluded.handled_local,created_at=excluded.created_at,updated_at=excluded.updated_at,stage=excluded.stage,kind=excluded.kind,recipient=excluded.recipient,payload=excluded.payload`, operation.ID, origin, operation.HandledLocally, operation.CreatedAt, operation.UpdatedAt, operation.Stage, operation.Kind, operation.Recipient, string(encoded))
+	if err != nil {
+		return err
+	}
+	stage := event.Stage
+	if stage == "accepted" && event.AcceptedBy == "central_relay" {
+		stage = "relay_accepted"
+	}
+	if err := store.recordStage(ctx, operation.ID, stage, event.Kind, event.CreatedAt); err != nil {
+		return err
+	}
+	counterIdentity := event.MessageID
+	switch stage {
+	case "registration_requested", "registration_complete", "recovery_requested", "recovery_complete":
+		counterIdentity = operation.ID
+	case "queued", "accepted", "failed", "relay_accepted", "cancelled":
+	default:
+		return nil
+	}
+	if counterIdentity == "" {
+		counterIdentity = event.ID
+	}
+	_, err = store.DB.ExecContext(ctx, `INSERT INTO mail_journal_counters(operation_id,identity,stage,occurred_at) VALUES(?,?,?,?) ON CONFLICT(operation_id,identity,stage) DO NOTHING`, operation.ID, counterIdentity, stage, event.CreatedAt)
+	return err
+}
+
+func (operation *Operation) observeStage(event Event) {
 	switch event.Stage {
 	case "queued":
 		operation.QueuedAt = firstTime(operation.QueuedAt, event.CreatedAt)
@@ -279,22 +335,9 @@ func (store Store) project(ctx context.Context, event Event) error {
 		operation.RecoveryCompleteAt = firstTime(operation.RecoveryCompleteAt, event.CreatedAt)
 		operation.Kind = "recovery"
 	}
-	// One visible step per phase and reporting installation; retries update that
-	// phase rather than multiplying the visible or serialized history.
-	replaced := false
-	for index := range operation.Steps {
-		previous := operation.Steps[index]
-		if previous.Stage == event.Stage && previous.InstallationID == event.InstallationID && previous.MessageID == event.MessageID {
-			if event.CreatedAt >= previous.CreatedAt {
-				operation.Steps[index] = event
-			}
-			replaced = true
-			break
-		}
-	}
-	if !replaced && len(operation.Steps) < 32 {
-		operation.Steps = append(operation.Steps, event)
-	}
+}
+
+func (operation *Operation) updateStage(event Event) {
 	phase := event
 	smtpPhaseFound := false
 	for _, step := range operation.Steps {
@@ -325,34 +368,6 @@ func (store Store) project(ctx context.Context, event Event) error {
 	case operation.FailedAt != "":
 		operation.Stage = "failed"
 	}
-	encoded, err := json.Marshal(operation)
-	if err != nil {
-		return err
-	}
-	_, err = store.DB.ExecContext(ctx, `INSERT INTO mail_journal(operation_id,origin_id,handled_local,created_at,updated_at,stage,kind,recipient,payload) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(operation_id) DO UPDATE SET handled_local=excluded.handled_local,created_at=excluded.created_at,updated_at=excluded.updated_at,stage=excluded.stage,kind=excluded.kind,recipient=excluded.recipient,payload=excluded.payload`, operation.ID, origin, operation.HandledLocally, operation.CreatedAt, operation.UpdatedAt, operation.Stage, operation.Kind, operation.Recipient, string(encoded))
-	if err != nil {
-		return err
-	}
-	stage := event.Stage
-	if stage == "accepted" && event.AcceptedBy == "central_relay" {
-		stage = "relay_accepted"
-	}
-	if err := store.recordStage(ctx, operation.ID, stage, event.Kind, event.CreatedAt); err != nil {
-		return err
-	}
-	counterIdentity := event.MessageID
-	switch stage {
-	case "registration_requested", "registration_complete", "recovery_requested", "recovery_complete":
-		counterIdentity = operation.ID
-	case "queued", "accepted", "failed", "relay_accepted", "cancelled":
-	default:
-		return nil
-	}
-	if counterIdentity == "" {
-		counterIdentity = event.ID
-	}
-	_, err = store.DB.ExecContext(ctx, `INSERT INTO mail_journal_counters(operation_id,identity,stage,occurred_at) VALUES(?,?,?,?) ON CONFLICT(operation_id,identity,stage) DO NOTHING`, operation.ID, counterIdentity, stage, event.CreatedAt)
-	return err
 }
 
 // One row per observed phase and mail kind keeps history filtering independent
@@ -630,46 +645,125 @@ func (store Store) CounterPage(ctx context.Context, installationID, stage string
 		return nil, 0, err
 	}
 	defer rows.Close()
-	operations := make([]Operation, 0)
+	type countedMessage struct {
+		encoded, identity, occurred string
+	}
+	var counted []countedMessage
 	total := 0
 	for rows.Next() {
-		var encoded, identity, occurred string
-		if err := rows.Scan(&encoded, &identity, &occurred, &total); err != nil {
+		var message countedMessage
+		if err := rows.Scan(&message.encoded, &message.identity, &message.occurred, &total); err != nil {
 			return nil, 0, err
 		}
-		var operation Operation
-		if err := json.Unmarshal([]byte(encoded), &operation); err != nil {
-			return nil, 0, err
-		}
-		operations = append(operations, counterMailView(operation, identity, stage, occurred))
+		counted = append(counted, message)
 	}
-	return operations, total, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, 0, err
+	}
+
+	operations := make([]Operation, 0, len(counted))
+	for _, message := range counted {
+		var operation Operation
+		if err := json.Unmarshal([]byte(message.encoded), &operation); err != nil {
+			return nil, 0, err
+		}
+		steps, err := store.messageEvents(ctx, operation, message.identity)
+		if err != nil {
+			return nil, 0, err
+		}
+		operations = append(operations, counterMailView(operation, steps, stage, message.occurred))
+	}
+	return operations, total, nil
 }
 
-func counterMailView(operation Operation, identity, stage, occurred string) Operation {
-	operation.Steps = slices.DeleteFunc(operation.Steps, func(step Event) bool {
-		return step.MessageID != identity && (step.MessageID != "" || step.ID != identity)
-	})
-	operation.MessageID, operation.Sender = "", ""
-	operation.Stage, operation.UpdatedAt = stage, occurred
-	latest := ""
-	for _, step := range operation.Steps {
-		if step.Recipient != "" {
-			operation.Recipient = step.Recipient
+func (store Store) messageEvents(ctx context.Context, operation Operation, identity string) ([]Event, error) {
+	rows, err := store.DB.QueryContext(ctx, `SELECT id,installation_id,flow_id,message_id,kind,stage,domain,recipient,route,accepted_by,attempt,smtp_code,detail,created_at
+		FROM mail_monitor_events WHERE installation_id IN ('local',?) AND (message_id=? OR (message_id='' AND id=?))
+		AND (flow_id='' OR flow_id=?) ORDER BY created_at,id,installation_id`, operation.OriginInstallationID, identity, identity, operation.FlowID)
+	if err != nil {
+		return nil, err
+	}
+	events, err := scanEvents(rows)
+	rows.Close()
+	if err != nil {
+		return nil, err
+	}
+	events, err = store.withMetadata(ctx, events)
+	if err != nil {
+		return nil, err
+	}
+	matching := events[:0]
+	for _, event := range events {
+		origin, err := store.journalOrigin(ctx, event)
+		if err != nil {
+			return nil, err
 		}
-		if stage == "queued" && step.CreatedAt >= latest {
-			latest = step.CreatedAt
-			operation.Stage = step.Stage
-			if step.Stage == "accepted" && step.AcceptedBy == "central_relay" {
-				operation.Stage = "relay_accepted"
-			}
-		}
-		if step.MessageID != "" {
-			operation.MessageID = step.MessageID
+		if origin == operation.OriginInstallationID {
+			matching = append(matching, event)
 		}
 	}
-	operation.PrepareDeliveryView()
-	return operation
+	return matching, nil
+}
+
+// HasMessage also authorizes cancellation of resends outside the display history.
+func (store Store) HasMessage(ctx context.Context, operation Operation, messageID string) (bool, error) {
+	rows, err := store.DB.QueryContext(ctx, `SELECT 1 FROM mail_journal_counters WHERE operation_id=? AND identity=? LIMIT 1`, operation.ID, messageID)
+	if err != nil {
+		return false, err
+	}
+	found := rows.Next()
+	err = rows.Err()
+	rows.Close()
+	if err != nil || !found {
+		return false, err
+	}
+	steps, err := store.messageEvents(ctx, operation, messageID)
+	if err != nil {
+		return false, err
+	}
+	for _, step := range steps {
+		if step.MessageID == messageID {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func counterMailView(operation Operation, steps []Event, stage, occurred string) Operation {
+	message := Operation{
+		ID: operation.ID, OriginInstallationID: operation.OriginInstallationID, FlowID: operation.FlowID,
+		Stage: stage, UpdatedAt: occurred, CreatedAt: occurred, Steps: steps,
+	}
+	if len(steps) > 0 {
+		message.CreatedAt = steps[0].CreatedAt
+	}
+	for _, step := range steps {
+		message.observeStage(step)
+		message.Kind = step.Kind
+		if step.Domain != "" {
+			message.Domain = step.Domain
+		}
+		if step.Recipient != "" {
+			message.Recipient = step.Recipient
+		}
+		if step.MessageID != "" {
+			message.MessageID = step.MessageID
+		}
+		if step.Metadata != nil && step.Metadata.InitiatorIP != "" {
+			message.InitiatorIP = step.Metadata.InitiatorIP
+		}
+		if step.Metadata != nil && step.Metadata.InstallationIP != "" {
+			message.InstallationIP = step.Metadata.InstallationIP
+		}
+	}
+	if stage == "queued" && len(steps) > 0 {
+		message.updateStage(steps[len(steps)-1])
+	}
+	message.PrepareDeliveryView()
+	return message
 }
 
 // Rebuild is only run by a migration, before the database owner admits traffic.

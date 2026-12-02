@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"runtime"
 	"strings"
 	"syscall"
 
@@ -79,11 +80,18 @@ func contactTLSFailure(problem error) bool {
 		var writeFailure *net.OpError
 		if message != "tls: failed to send closeNotify alert (but connection was closed anyway): " ||
 			!errors.As(cause, &writeFailure) || writeFailure.Op != "write" ||
-			!(errors.Is(cause, syscall.EPIPE) || errors.Is(cause, syscall.ECONNRESET) || errors.Is(cause, net.ErrClosed)) {
+			!contactWriteClosed(cause) {
 			return true
 		}
 	}
 	return cause != nil && contactTLSFailure(cause)
+}
+
+func contactWriteClosed(problem error) bool {
+	// Windows TCP wrappers retain the Winsock errno rather than POSIX ECONNRESET.
+	const wsaConnectionReset syscall.Errno = 10054
+	return errors.Is(problem, syscall.EPIPE) || errors.Is(problem, syscall.ECONNRESET) ||
+		errors.Is(problem, net.ErrClosed) || (runtime.GOOS == "windows" && errors.Is(problem, wsaConnectionReset))
 }
 
 type contactDiagnostics struct {

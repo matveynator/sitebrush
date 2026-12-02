@@ -412,3 +412,76 @@ func TestCounterPageMatchesFailuresAndAcceptancesForIndividualMessages(t *testin
 		}
 	}
 }
+
+func TestQueuedCounterRetainsSMTPAcceptanceAfterRelayAcknowledgment(t *testing.T) {
+	store := Store{DB: journalTestDatabase(t)}
+	ctx := context.Background()
+	now := time.Now().UTC()
+	for index, event := range []Event{
+		{ID: "queued", InstallationID: "desktop", Stage: "queued", Route: "relay"},
+		{ID: "smtp", InstallationID: "local", Stage: "accepted", AcceptedBy: "recipient_smtp", Route: "local"},
+		{ID: "relay", InstallationID: "desktop", Stage: "accepted", AcceptedBy: "central_relay", Route: "relay"},
+	} {
+		event.MessageID = "message"
+		event.Kind = "email_confirm"
+		event.CreatedAt = now.Add(time.Duration(index) * time.Second).Format(timestampLayout)
+		event.Metadata = &mailout.Metadata{OriginInstallationID: "desktop"}
+		if err := store.Append(ctx, event); err != nil {
+			t.Fatal(err)
+		}
+	}
+	operations, count, err := store.CounterPage(ctx, "desktop", "queued", now.Add(-time.Hour), 1)
+	if err != nil || count != 1 || len(operations) != 1 || operations[0].Stage != "accepted" || len(operations[0].Steps) != 3 {
+		t.Fatalf("count=%d operations=%+v error=%v", count, operations, err)
+	}
+}
+
+func TestCounterLoadsAndAuthorizesResendsBeyondDisplayHistory(t *testing.T) {
+	store := Store{DB: journalTestDatabase(t)}
+	ctx := context.Background()
+	now := time.Now().UTC()
+	const latestMessage = "resend-35"
+	for index := 0; index <= 35; index++ {
+		event := Event{InstallationID: "local", FlowID: "registration", MessageID: fmt.Sprintf("resend-%d", index),
+			Kind: "email_confirm", Stage: "queued", Recipient: fmt.Sprintf("recipient-%d@example.org", index),
+			CreatedAt: now.Add(time.Duration(index) * time.Second).Format(timestampLayout),
+			Metadata:  &mailout.Metadata{OriginInstallationID: "desktop"}}
+		if err := store.Append(ctx, event); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for index, event := range []Event{
+		{ID: "smtp-retry", InstallationID: "local", FlowID: "registration", Stage: "retry", Route: "local", Metadata: &mailout.Metadata{OriginInstallationID: "desktop"}},
+		{ID: "different-origin", InstallationID: "local", FlowID: "registration", Stage: "accepted", Route: "local", Recipient: "other@example.org", Metadata: &mailout.Metadata{OriginInstallationID: "other"}},
+		{ID: "different-flow", InstallationID: "desktop", FlowID: "different", Stage: "accepted", Route: "local", Recipient: "other@example.org", Metadata: &mailout.Metadata{OriginInstallationID: "desktop"}},
+	} {
+		event.MessageID, event.Kind = latestMessage, "email_confirm"
+		event.CreatedAt = now.Add(time.Duration(40+index) * time.Second).Format(timestampLayout)
+		if err := store.Append(ctx, event); err != nil {
+			t.Fatal(err)
+		}
+	}
+	operations, count, err := store.CounterPage(ctx, "desktop", "queued", now.Add(-time.Hour), 1)
+	if err != nil || count != 36 || len(operations) != 36 {
+		t.Fatalf("count=%d length=%d error=%v", count, len(operations), err)
+	}
+	message := operations[0]
+	if message.MessageID != latestMessage || message.Recipient != "recipient-35@example.org" || message.Stage != "retry" || len(message.Steps) != 2 {
+		t.Fatalf("wrong counted message: %+v", message)
+	}
+	operation, found, err := store.Operation(ctx, message.ID)
+	if err != nil || !found {
+		t.Fatalf("operation found=%v error=%v", found, err)
+	}
+	for _, step := range operation.Steps {
+		if step.MessageID == latestMessage {
+			t.Fatalf("fixture unexpectedly preserved resend in bounded history: %+v", step)
+		}
+	}
+	if allowed, err := store.HasMessage(ctx, operation, latestMessage); err != nil || !allowed {
+		t.Fatalf("resend authorized=%v error=%v", allowed, err)
+	}
+	if allowed, err := store.HasMessage(ctx, operation, "unrelated"); err != nil || allowed {
+		t.Fatalf("unrelated message authorized=%v error=%v", allowed, err)
+	}
+}

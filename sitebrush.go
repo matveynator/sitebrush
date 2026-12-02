@@ -63280,7 +63280,11 @@ func (a *App) applyMailJournalCommand(r *http.Request, command mailJournalComman
 			}
 			messageID := operation.MessageID
 			if command.MessageID != "" {
-				if !slices.ContainsFunc(operation.Steps, func(step mailmonitor.Event) bool { return step.MessageID == command.MessageID }) {
+				found, err := store.HasMessage(r.Context(), operation, command.MessageID)
+				if err != nil {
+					return err
+				}
+				if !found {
 					return errors.New("mail message unavailable")
 				}
 				messageID = command.MessageID
