@@ -39567,3 +39567,36 @@ func TestControlWriterEscalatesWhenRestartLimitIsReached(t *testing.T) {
 		t.Fatal("writer did not escalate after exhausting restarts")
 	}
 }
+
+func TestMailIncidentMigrationMergesDailyObservations(t *testing.T) {
+	last := time.Date(2026, 12, 2, 14, 0, 0, 0, time.Local)
+	first := last.AddDate(0, 0, -1)
+	const detail = "sender_domain=example.org source=46.4.4.46 reason=SMTP source is missing matching reverse DNS"
+	records, changed := migrateSMTPSourceIncidents([]controlIncident{
+		{ID: "new", Event: "smtp-source", Detail: detail, Updated: last},
+		{ID: "old", Event: "smtp-source", Detail: detail, Updated: first},
+	})
+	if !changed || len(records) != 1 || records[0].Count != 2 || len(records[0].Days) != 2 || !records[0].FirstSeen.Equal(first) || !records[0].LastSeen.Equal(last) {
+		t.Fatalf("migration=%v records=%+v", changed, records)
+	}
+	observation := smtpSourceIncident("example.org", "46.4.4.46", "rdns")
+	observation.Updated = last.Add(time.Minute)
+	records[0].ReviewedBy = "administrator"
+	recovered := mergeControlIncident(records[0], observation)
+	observation.Active = true
+	observation.Updated = last.Add(2 * time.Minute)
+	recurrence := mergeControlIncident(recovered, observation)
+	if recovered.Active || recovered.ReviewedBy == "" || recurrence.ReviewedBy != "" || recurrence.Count != 3 || recurrence.Days[1].Count != 2 || records[0].Days[1].Count != 1 {
+		t.Fatalf("recovered=%+v recurrence=%+v previous=%+v", recovered, recurrence, records[0])
+	}
+}
+
+func TestRecommendedMailSPFPreservesOtherSendersAndRepairsAddressMechanism(t *testing.T) {
+	current := []string{"v=spf1 mx ip4:46.4.4.46 ip:195.201.87.33 ip4:95.213.164.170 ~all"}
+	addresses := []net.IP{net.ParseIP("46.4.4.46"), net.ParseIP("195.201.87.33"), net.ParseIP("2a01:4f8:13b:4224::2")}
+	want := "v=spf1 ip4:46.4.4.46 ip4:195.201.87.33 ip6:2a01:4f8:13b:4224::2 mx ip4:95.213.164.170 ~all"
+	record, needsMerge, invalid := recommendedMailSPF(current, addresses)
+	if record != want || needsMerge || !invalid {
+		t.Fatalf("SPF=%q needsMerge=%v invalid=%v", record, needsMerge, invalid)
+	}
+}

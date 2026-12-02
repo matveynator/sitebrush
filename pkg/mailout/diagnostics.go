@@ -62,10 +62,14 @@ func smtpReply(code int, reply string) string {
 			default:
 				return "5.7.1 · Delivery not authorized"
 			}
-		case "5.7.25":
-			return "5.7.25 · Reverse DNS does not match"
-		case "5.7.26":
-			return "5.7.26 · Sender unauthenticated"
+		case "4.7.23", "5.7.25":
+			return fields[0] + " · Reverse DNS does not match"
+		case "4.7.24":
+			return fields[0] + " · SPF record needs review"
+		case "4.7.26", "5.7.26":
+			return fields[0] + " · Sender unauthenticated"
+		case "4.7.27", "5.7.27":
+			return fields[0] + " · SPF validation failed"
 		}
 		normalized = strings.Join(fields[1:], " ")
 	}

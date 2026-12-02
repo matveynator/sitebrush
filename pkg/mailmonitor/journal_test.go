@@ -382,3 +382,33 @@ func TestSMTPRetryStatusSurvivesLateOriginEvents(t *testing.T) {
 		t.Fatalf("SMTP retry hidden by relay acceptance: %+v %d %v", operations, count, err)
 	}
 }
+
+func TestCounterPageMatchesFailuresAndAcceptancesForIndividualMessages(t *testing.T) {
+	store := Store{DB: journalTestDatabase(t)}
+	ctx := context.Background()
+	now := time.Now().UTC()
+	for index, event := range []Event{
+		{MessageID: "one", Stage: "queued"},
+		{MessageID: "two", Stage: "queued"},
+		{MessageID: "one", Stage: "failed"},
+		{MessageID: "two", Stage: "failed"},
+		{MessageID: "one", Stage: "accepted"},
+	} {
+		event.InstallationID, event.FlowID, event.Kind = "local", "same-flow", "email_confirm"
+		event.CreatedAt = now.Add(time.Duration(index) * time.Second).Format(timestampLayout)
+		if err := store.Append(ctx, event); err != nil {
+			t.Fatal(err)
+		}
+	}
+	since := now.Add(-time.Hour)
+	counters, err := store.JournalCounts(ctx, "local", since)
+	if err != nil || counters.Queued != 2 || counters.Failed != 1 || counters.Accepted != 1 {
+		t.Fatalf("counters=%+v error=%v", counters, err)
+	}
+	for stage, messageID := range map[string]string{"failed": "two", "accepted": "one"} {
+		operations, count, err := store.CounterPage(ctx, "local", stage, since, 1)
+		if err != nil || count != 1 || len(operations) != 1 || operations[0].MessageID != messageID {
+			t.Fatalf("stage=%s count=%d operations=%+v error=%v", stage, count, operations, err)
+		}
+	}
+}

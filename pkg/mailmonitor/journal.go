@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/netip"
+	"slices"
 	"strings"
 	"time"
 
@@ -575,10 +576,13 @@ func (store Store) Journal(ctx context.Context, filter Filter) ([]Operation, int
 	return operations, count, rows.Err()
 }
 
+const journalCounterFrom = ` FROM mail_journal INNER JOIN mail_journal_counters c ON mail_journal.operation_id=c.operation_id`
+const journalCounterScope = ` AND c.occurred_at>=? AND (c.stage<>'failed' OR NOT EXISTS(SELECT 1 FROM mail_journal_counters delivered WHERE delivered.operation_id=c.operation_id AND delivered.identity=c.identity AND delivered.stage='accepted'))`
+
 func (store Store) JournalCounts(ctx context.Context, installationID string, since time.Time) (Counts, error) {
 	where, arguments := journalFilter(Filter{InstallationID: installationID, Since: since})
 	arguments = append(arguments, since.UTC().Format(timestampLayout))
-	rows, err := store.DB.QueryContext(ctx, `SELECT c.stage,COUNT(*) FROM mail_journal INNER JOIN mail_journal_counters c ON mail_journal.operation_id=c.operation_id`+where+` AND c.occurred_at>=? AND (c.stage<>'failed' OR NOT EXISTS(SELECT 1 FROM mail_journal_counters delivered WHERE delivered.operation_id=c.operation_id AND delivered.identity=c.identity AND delivered.stage='accepted')) GROUP BY c.stage`, arguments...)
+	rows, err := store.DB.QueryContext(ctx, `SELECT c.stage,COUNT(*)`+journalCounterFrom+where+journalCounterScope+` GROUP BY c.stage`, arguments...)
 	if err != nil {
 		return Counts{}, err
 	}
@@ -612,6 +616,60 @@ func (store Store) JournalCounts(ctx context.Context, installationID string, sin
 		}
 	}
 	return counts, rows.Err()
+}
+
+const CounterPageSize = 50
+
+// CounterPage lists individual counted messages, including resends within one account operation.
+func (store Store) CounterPage(ctx context.Context, installationID, stage string, since time.Time, page int) ([]Operation, int, error) {
+	where, arguments := journalFilter(Filter{InstallationID: installationID, Since: since})
+	arguments = append(arguments, since.UTC().Format(timestampLayout), stage, CounterPageSize, (page-1)*CounterPageSize)
+	rows, err := store.DB.QueryContext(ctx, `SELECT mail_journal.payload,c.identity,c.occurred_at,COUNT(*) OVER ()`+journalCounterFrom+where+journalCounterScope+
+		` AND c.stage=? ORDER BY c.occurred_at DESC,c.operation_id DESC,c.identity DESC LIMIT ? OFFSET ?`, arguments...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	operations := make([]Operation, 0)
+	total := 0
+	for rows.Next() {
+		var encoded, identity, occurred string
+		if err := rows.Scan(&encoded, &identity, &occurred, &total); err != nil {
+			return nil, 0, err
+		}
+		var operation Operation
+		if err := json.Unmarshal([]byte(encoded), &operation); err != nil {
+			return nil, 0, err
+		}
+		operations = append(operations, counterMailView(operation, identity, stage, occurred))
+	}
+	return operations, total, rows.Err()
+}
+
+func counterMailView(operation Operation, identity, stage, occurred string) Operation {
+	operation.Steps = slices.DeleteFunc(operation.Steps, func(step Event) bool {
+		return step.MessageID != identity && (step.MessageID != "" || step.ID != identity)
+	})
+	operation.MessageID, operation.Sender = "", ""
+	operation.Stage, operation.UpdatedAt = stage, occurred
+	latest := ""
+	for _, step := range operation.Steps {
+		if step.Recipient != "" {
+			operation.Recipient = step.Recipient
+		}
+		if stage == "queued" && step.CreatedAt >= latest {
+			latest = step.CreatedAt
+			operation.Stage = step.Stage
+			if step.Stage == "accepted" && step.AcceptedBy == "central_relay" {
+				operation.Stage = "relay_accepted"
+			}
+		}
+		if step.MessageID != "" {
+			operation.MessageID = step.MessageID
+		}
+	}
+	operation.PrepareDeliveryView()
+	return operation
 }
 
 // Rebuild is only run by a migration, before the database owner admits traffic.

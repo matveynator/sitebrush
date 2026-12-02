@@ -13,8 +13,8 @@ import (
 	"net/mail"
 	"net/smtp"
 	"os"
-	"sort"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -91,16 +91,34 @@ func (sender DirectSender) Send(ctx context.Context, message Message) error {
 		return err
 	}
 	payload := buildMessagePayloadWithID(fromAddress, toAddress, message.Subject, message.Body, message.HTMLBody, message.MessageID)
-	var lastErr error
+	var lastOtherFailure error
+	var lastReport SMTPReport
+	allRefused := len(targetHosts) > 0
 	for _, targetHost := range targetHosts {
-		if err := sender.sendToHost(ctx, targetHost, fromAddress.Address, toAddress.Address, payload); err != nil {
-			lastErr = err
+		err := sender.sendToHost(ctx, targetHost, fromAddress.Address, toAddress.Address, payload)
+		if err == nil {
+			return nil
+		}
+		var attempt smtpDeliveryError
+		if errors.As(err, &attempt) && attempt.report.Stage == "connect" && errors.Is(err, syscall.ECONNREFUSED) {
 			continue
 		}
-		return nil
+		allRefused = false
+		lastOtherFailure = err
+		lastReport = attempt.report
 	}
-	if lastErr != nil {
-		return lastErr
+	if allRefused {
+		return PermanentError{Err: RecipientRouteError{Reason: RecipientConnectionRefused}}
+	}
+	if lastOtherFailure != nil {
+		select {
+		case <-sender.reports:
+		default:
+		}
+		if lastReport.Stage != "" {
+			lastReport.publish(sender.reports)
+		}
+		return lastOtherFailure
 	}
 	return errors.New("no mail hosts found")
 }
@@ -167,7 +185,7 @@ func legacySMTPConfig(targetHost string) *tls.Config {
 }
 
 func (sender DirectSender) sendSMTP(ctx context.Context, targetHost, endpoint, fromAddress, toAddress string, payload []byte, mode string) (deliveryErr error) {
-	report := SMTPReport{Stage: "connect", Failure: "SMTP connection failed"}
+	report := SMTPReport{Stage: "connect", Server: endpoint, MX: targetHost, Failure: "SMTP connection failed"}
 	defer func() {
 		if deliveryErr != nil {
 			report = smtpFailure(report, deliveryErr)
@@ -321,29 +339,7 @@ func addressDomain(address *mail.Address) string {
 }
 
 func lookupMailHosts(ctx context.Context, domain string) ([]string, error) {
-	mxRecords, err := net.DefaultResolver.LookupMX(ctx, domain)
-	if err == nil && len(mxRecords) > 0 {
-		sort.Slice(mxRecords, func(left, right int) bool {
-			return mxRecords[left].Pref < mxRecords[right].Pref
-		})
-		hosts := make([]string, 0, len(mxRecords))
-		for _, mxRecord := range mxRecords {
-			host := strings.Trim(strings.TrimSpace(mxRecord.Host), ".")
-			if host != "" {
-				hosts = append(hosts, host)
-			}
-		}
-		if len(hosts) > 0 {
-			return hosts, nil
-		}
-	}
-	if err != nil {
-		var dnsErr *net.DNSError
-		if !errors.As(err, &dnsErr) || !dnsErr.IsNotFound {
-			return nil, fmt.Errorf("lookup MX for %s: %w", domain, err)
-		}
-	}
-	return []string{domain}, nil
+	return resolveRecipientDomain(ctx, net.DefaultResolver, domain)
 }
 
 func buildMessagePayload(fromAddress, toAddress *mail.Address, subject, body string, htmlBody ...string) []byte {
