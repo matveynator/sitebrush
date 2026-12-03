@@ -54,10 +54,11 @@
     const title = document.createElement('strong');
     let label = incident.event;
     if (russian && incident.event === 'gmail-delivery') label = incident.active ? 'Почта в Gmail не доставляется' : 'Доставка в Gmail восстановлена';
-    if (russian && incident.event === 'smtp-spf') label = incident.active ? 'Проверка SPF выявила ошибку' : 'Настройка SPF проверена';
-    if (incident.event === 'smtp-source') label = incident.code === 'spf'
-      ? (russian ? 'Проверка SPF отправителя' : 'Sender SPF check')
-      : (russian ? 'Проверка обратного DNS' : 'Reverse DNS check');
+    if (incident.event === 'smtp-spf') {
+      label = russian ? 'Настройка DNS для почты не завершена' : 'Mail DNS setup is incomplete';
+      row.className = 'alert alert-warning';
+    }
+    if (incident.event === 'smtp-source') label = russian ? 'Проверка SPF отправителя' : 'Sender SPF check';
     if (incident.event === 'mail-recipient') label = russian ? 'Домен получателя' : 'Recipient domain';
     title.textContent = new Date(incident.lastSeen || incident.updated).toLocaleString() + ' · ' + label;
     const detail = document.createElement('p');
@@ -103,10 +104,7 @@
   function renderIncidentHelp(row, incident) {
     const hint = document.createElement('p');
     if (incident.event === 'smtp-source') {
-      hint.textContent = incident.code === 'spf'
-        ? (russian ? 'SiteBrush остановил отправку до подключения. Проверьте SPF для исходящего IP.' : 'SiteBrush stopped before connecting. Check SPF for the outbound IP.')
-        : (russian ? 'SiteBrush остановил отправку до подключения. Настройте PTR у провайдера IP и запись A/AAAA для имени из PTR. Проверьте с сервера командой dig -x ' : 'SiteBrush stopped before connecting. Configure PTR at the IP provider and A/AAAA for its hostname. Check from the server with dig -x ') + incident.source;
-      if (incident.code !== 'spf') hint.textContent += russian ? ' и сверьте адреса командами dig ИМЯ A и dig ИМЯ AAAA.' : ' and check the addresses using dig HOST A and dig HOST AAAA.';
+      hint.textContent = russian ? 'SiteBrush остановил отправку до подключения. Проверьте SPF для исходящего IP.' : 'SiteBrush stopped before connecting. Check SPF for the outbound IP.';
     } else if (incident.event === 'mail-recipient') {
       hint.textContent = russian ? 'Проверьте адрес получателя и MX или A/AAAA его домена. Для предупреждений о диске проверьте email владельца установки.' : 'Check the recipient address and its MX or A/AAAA records. For disk alerts, check the installation owner’s email.';
     } else if (incident.event === 'smtp-spf') {
@@ -116,29 +114,59 @@
     }
     if (incident.event === 'gmail-delivery') hint.textContent = mailDeliveryHelp(incident.detail, russian);
     if (hint.textContent) row.append(hint);
+    if (incident.event !== 'smtp-spf') return;
+    const addresses = incident.mailIPs || [];
+    if (addresses.length) {
+      const ptrHelp = document.createElement('p');
+      ptrHelp.textContent = russian ? 'У провайдера IP задайте PTR для каждого адреса на главное имя сервера.' : 'At your IP provider, set the PTR of each address to the main server hostname.';
+      const ptrRecords = document.createElement('pre');
+      ptrRecords.textContent = addresses.map(address => address + ' → ' + incident.domain + '.').join('\n');
+      const forwardHelp = document.createElement('p');
+      forwardHelp.textContent = russian ? 'В DNS-зоне этого имени должны быть соответствующие A и AAAA. Сохраните остальные записи зоны.' : 'The DNS zone for this hostname needs the corresponding A and AAAA records. Keep the rest of the zone records.';
+      const forwardRecords = document.createElement('pre');
+      forwardRecords.textContent = addresses.map(address => '@ IN ' + (address.includes(':') ? 'AAAA ' : 'A ') + address).join('\n');
+      row.append(ptrHelp, ptrRecords, forwardHelp, forwardRecords);
+    }
+    if (incident.ptrIssues && incident.ptrIssues.length) {
+      const observed = document.createElement('details');
+      const heading = document.createElement('summary');
+      heading.textContent = russian ? 'Что вернул DNS с этого сервера' : 'DNS results from this server';
+      const issues = document.createElement('pre');
+      issues.textContent = incident.ptrIssues.join('\n');
+      observed.append(heading, issues);
+      row.append(observed);
+    }
     if (!incident.spf) return;
+    // TXT character strings are concatenated by the resolver without any separator.
+    const quotedSPF = (incident.spf.match(/.{1,255}/g) || []).map(part => JSON.stringify(part)).join(' ');
     const label = document.createElement('label');
-    label.textContent = 'TXT · ' + incident.domain + ' (@)';
+    label.textContent = (incident.spfNeedsMerge ? (russian ? 'Черновик для объединения' : 'Draft for merging') : 'TXT') + ' · ' + incident.domain;
     const record = document.createElement('textarea');
     record.className = 'form-control';
     record.readOnly = true;
     record.rows = 2;
-    record.value = incident.spf;
+    record.value = '@ IN TXT ' + quotedSPF;
     label.append(record);
     const copy = document.createElement('button');
     copy.type = 'button';
     copy.className = 'btn btn-outline-secondary btn-sm';
-    copy.textContent = russian ? 'Копировать SPF' : 'Copy SPF';
+    copy.textContent = russian ? 'Копировать строку TXT' : 'Copy TXT record';
     copy.addEventListener('click', async function copySPF() {
       try {
-        await navigator.clipboard.writeText(incident.spf);
+        await navigator.clipboard.writeText(record.value);
         copy.textContent = russian ? 'Скопировано' : 'Copied';
       } catch {
         record.focus();
         record.select();
       }
     });
-    row.append(label, copy);
+    const legacy = document.createElement('details');
+    const legacyHeading = document.createElement('summary');
+    legacyHeading.textContent = russian ? 'Устаревший формат SPF, для справки' : 'Legacy SPF format, for reference';
+    const legacyRecord = document.createElement('pre');
+    legacyRecord.textContent = '@ IN SPF ' + quotedSPF;
+    legacy.append(legacyHeading, legacyRecord);
+    row.append(label, copy, legacy);
   }
 
   function render() {
@@ -150,15 +178,19 @@
     const incidentKey = JSON.stringify(entries);
     if (model.incidentKey === incidentKey) return;
     model.incidentKey = incidentKey;
-    const critical = entries.filter(function needsAttention(incident) { return incident.active || !incident.reviewedBy; });
-    const reviewed = entries.filter(function wasReviewed(incident) { return !incident.active && incident.reviewedBy; });
+    function mailDNSConfiguration(incident) {
+      return incident.event === 'smtp-spf' || (incident.event === 'smtp-source' && incident.code === 'rdns');
+    }
+    const critical = entries.filter(function needsAttention(incident) { return !mailDNSConfiguration(incident) && (incident.active || !incident.reviewedBy); });
+    const reviewed = entries.filter(function wasReviewed(incident) { return !mailDNSConfiguration(incident) && !incident.active && incident.reviewedBy; });
     banner.hidden = critical.length === 0;
     incidents.replaceChildren(...critical.map(incidentRow));
     history.hidden = reviewed.length === 0;
     history.querySelector('ul').replaceChildren(...reviewed.map(incidentRow));
-    const mailEntries = critical.filter(function isMailIncident(incident) {
-      return incident.event === 'smtp-spf' || incident.event === 'smtp-source' || incident.event === 'gmail-delivery' || incident.event === 'mail-recipient';
-    });
+    const mailEntries = [
+      ...entries.filter(function incompleteMailDNS(incident) { return incident.event === 'smtp-spf' && incident.active; }),
+      ...critical.filter(function isMailIncident(incident) { return incident.event === 'smtp-source' || incident.event === 'gmail-delivery' || incident.event === 'mail-recipient'; })
+    ];
     mailPanels.forEach(function renderMailIncidents(mailPanel) {
       mailPanel.hidden = mailEntries.length === 0;
       mailPanel.querySelector('ul').replaceChildren(...mailEntries.map(incidentRow));

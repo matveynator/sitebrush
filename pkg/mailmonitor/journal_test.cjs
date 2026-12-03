@@ -77,8 +77,14 @@ connection.handlers.message({data: JSON.stringify(snapshot('attempt', [null, {st
 assert.ok(!feedback.textContent.includes('TypeError'), 'missing timestamps do not break the journal');
 assert.match(text(journal), new RegExp(labels.mail_journal_unknown));
 assert.ok(!descendants(journal).some(element => element.tagName === 'button' && element.textContent === labels.mail_journal_cancel), 'an SMTP attempt without a known timestamp cannot be cancelled');
-connection.handlers.message({data: JSON.stringify(snapshot('retry', [{stage: 'attempt', route: 'local', created_at: '2026-10-21T12:00:20Z'}, {stage: 'retry', route: 'local', created_at: '2026-10-21T12:00:30Z'}]))});
-assert.ok(descendants(journal).some(element => element.tagName === 'button' && element.textContent === labels.mail_journal_cancel), 'a scheduled SMTP retry can be cancelled');
+const retrySnapshot = snapshot('retry', [{stage: 'attempt', route: 'local', created_at: '2026-10-21T12:00:20Z'}, {stage: 'retry', route: 'local', created_at: '2026-10-21T12:00:20Z', transport: 'transport=smtp source=46.4.4.46'}]);
+retrySnapshot.Servers[0].MailOperations[0].RetryMessageID = 'retry-message';
+connection.handlers.message({data: JSON.stringify(retrySnapshot)});
+const cancelRetry = descendants(journal).find(element => element.tagName === 'button' && element.textContent === labels.mail_journal_cancel_retry);
+assert.ok(cancelRetry, 'a scheduled SMTP retry can be cancelled with equal timestamps');
+cancelRetry.click();
+assert.equal(connection.sent.at(-1).MessageID, 'retry-message');
+assert.match(text(journal), /46\.4\.4\.46/);
 const publicSnapshot = snapshot('queued', []);
 publicSnapshot.Servers[0].MailOperations[0].InitiatorIP = '8.8.8.8';
 publicSnapshot.IPDetails['8.8.8.8'] = {Location: 'Mountain View, California, United States', CanBlock: true};
@@ -106,4 +112,20 @@ assert.ok(!connection.address.searchParams.has('expenses'));
 assert.ok(!connection.address.searchParams.has('analytics'), 'server counters do not request the security journal');
 connection.handlers.message({data: JSON.stringify(snapshot('recovery_complete', []))});
 assert.equal(counter.textContent, '1 / 1', 'statistics keep live delivery counters');
+
+const diagnosticsSource = fs.readFileSync(path.join(root, 'web/static/server_control_diagnostics.js'), 'utf8');
+const incidentHelp = diagnosticsSource.slice(diagnosticsSource.indexOf('  function renderIncidentHelp('), diagnosticsSource.indexOf('  function render()'));
+const diagnosticsContext = {document, russian: true};
+vm.runInNewContext(incidentHelp, diagnosticsContext);
+const mailDNS = new Element('li');
+diagnosticsContext.renderIncidentHelp(mailDNS, {
+  event: 'smtp-spf', domain: 'sitebrush.com', mailIPs: ['46.4.4.46', '2a01:4f8:13b:4224::2'],
+  spf: 'v=spf1 ip4:46.4.4.46 ip6:2a01:4f8:13b:4224::2 mx -all',
+  ptrIssues: ['46.4.4.46 · sitebrush.com. → 127.0.0.1']
+});
+assert.equal(descendants(mailDNS).find(element => element.tagName === 'textarea').value, '@ IN TXT "v=spf1 ip4:46.4.4.46 ip6:2a01:4f8:13b:4224::2 mx -all"');
+assert.match(text(mailDNS), /@ IN SPF "v=spf1/);
+assert.match(text(mailDNS), /46\.4\.4\.46 → sitebrush\.com\./);
+assert.match(text(mailDNS), /@ IN AAAA 2a01:4f8:13b:4224::2/);
+assert.match(text(mailDNS), /sitebrush\.com\. → 127\.0\.0\.1/);
 console.log('mail journal rendering, transport, counters and cancellation passed');

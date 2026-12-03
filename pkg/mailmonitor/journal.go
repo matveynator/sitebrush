@@ -20,6 +20,7 @@ type Operation struct {
 	OriginInstallationID    string
 	FlowID                  string
 	MessageID               string
+	RetryMessageID          string `json:",omitempty"`
 	Kind                    string
 	Domain                  string
 	Recipient               string

@@ -11,9 +11,13 @@ import (
 // Produce the same bounded delivery details for the initial page and its live
 // updates. Older events may contain free text from an SMTP peer or a relay.
 func (operation *Operation) PrepareDeliveryView() {
-	var senderStep, kindStep Event
+	var senderStep, kindStep, retryStep Event
+	operation.RetryMessageID = ""
 	for index := range operation.Steps {
 		step := &operation.Steps[index]
+		if operation.Stage == "retry" && step.Stage == "retry" && step.MessageID != "" && deliveryStepPreferred(*step, retryStep) {
+			operation.RetryMessageID, retryStep = step.MessageID, *step
+		}
 		diagnostic := step.Diagnostic()
 		sender := JournalMailbox(diagnostic.Sender)
 		if sender != "" && deliveryStepPreferred(*step, senderStep) {
@@ -32,6 +36,9 @@ func (operation *Operation) PrepareDeliveryView() {
 		clean.SMTPReply, clean.Failure = journalDeliveryReason(*step, diagnostic)
 		step.Detail = clean.String()
 		step.Metadata = nil
+	}
+	if operation.Stage == "retry" && operation.RetryMessageID == "" {
+		operation.RetryMessageID = operation.MessageID
 	}
 }
 

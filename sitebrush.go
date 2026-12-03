@@ -366,6 +366,14 @@ type systemMailRouteSnapshot struct {
 	err       error
 }
 
+type systemMailDNSCheck struct {
+	domain    string
+	primary   string
+	addresses []net.IP
+	records   []string
+	lookupErr error
+}
+
 type mailDeliveryCompletion struct {
 	recipientCheckFailed bool
 	diagnostic           string
@@ -4889,6 +4897,8 @@ type controlIncident struct {
 	Source        string               `json:"source,omitempty"`
 	SPF           string               `json:"spf,omitempty"`
 	SPFNeedsMerge bool                 `json:"spfNeedsMerge,omitempty"`
+	MailIPs       []string             `json:"mailIPs,omitempty"`
+	PTRIssues     []string             `json:"ptrIssues,omitempty"`
 	ID            string               `json:"id"`
 	Event         string               `json:"event"`
 	Detail        string               `json:"detail"`
@@ -5075,6 +5085,8 @@ func (a *App) runControlIncidentJournal(stop <-chan struct{}, requests <-chan co
 			response.Incidents = slices.Clone(records)
 			for index := range response.Incidents {
 				response.Incidents[index].Days = slices.Clone(response.Incidents[index].Days)
+				response.Incidents[index].MailIPs = slices.Clone(response.Incidents[index].MailIPs)
+				response.Incidents[index].PTRIssues = slices.Clone(response.Incidents[index].PTRIssues)
 			}
 			request.reply <- response
 		}
@@ -38625,8 +38637,13 @@ func (a *App) submitDurableMailTask(stop <-chan struct{}, task mailout.Task) err
 	if a.durableMailTasks == nil {
 		return errors.New("durable mail process is not running")
 	}
-	if err := a.checkMailRecipient(stop, task.Message, true); err != nil {
+	if err := a.checkMailRecipient(stop, task.Message, true); mailout.IsPermanentFailure(err) {
 		return err
+	}
+	select {
+	case <-stop:
+		return errors.New("mail submission canceled")
+	default:
 	}
 	accepted := make(chan error, 1)
 	task.Accepted = accepted
@@ -38922,7 +38939,7 @@ func (a *App) deliverMailRecord(stop <-chan struct{}, record mailout.Record, tra
 		return a.sendMailoutTaskThroughNetChan(deliveryContext, record, transportReports...)
 	}
 	reportMailTransport(transportReports, "transport=smtp")
-	return a.defaultEmailSender()(deliveryContext, record.Message)
+	return a.defaultEmailSender(transportReports...)(deliveryContext, record.Message)
 }
 
 func mailExpirationForKind(kind string, now time.Time) time.Time {
@@ -38999,11 +39016,13 @@ func (a *App) serviceMailRoute(ctx context.Context, domain, languageCode string)
 
 func (a *App) startSystemMailRouteProcess(stop <-chan struct{}) chan systemMailRouteRequest {
 	requests := make(chan systemMailRouteRequest)
+	dnsChecks := make(chan systemMailDNSCheck, 1)
+	go a.runSystemMailDNSChecks(stop, dnsChecks)
 	go func() {
 		refreshTicker := time.NewTicker(5 * time.Minute)
 		defer refreshTicker.Stop()
 		observed := make(chan systemMailRouteSnapshot, 1)
-		query := func() { observed <- a.inspectSystemMailRoute() }
+		query := func() { observed <- a.inspectSystemMailRoute(dnsChecks) }
 		var snapshot systemMailRouteSnapshot
 		var readyRequests <-chan systemMailRouteRequest
 		refreshing := true
@@ -39041,7 +39060,7 @@ func (a *App) startSystemMailRouteProcess(stop <-chan struct{}) chan systemMailR
 
 func (a *App) currentSystemMailRoute(ctx context.Context) systemMailRouteSnapshot {
 	if a.mailRouting == nil {
-		return a.inspectSystemMailRoute()
+		return a.inspectSystemMailRoute(nil)
 	}
 	reply := make(chan systemMailRouteSnapshot, 1)
 	request := systemMailRouteRequest{reply: reply}
@@ -39058,7 +39077,7 @@ func (a *App) currentSystemMailRoute(ctx context.Context) systemMailRouteSnapsho
 	}
 }
 
-func (a *App) inspectSystemMailRoute() systemMailRouteSnapshot {
+func (a *App) inspectSystemMailRoute(dnsChecks chan<- systemMailDNSCheck) systemMailRouteSnapshot {
 	snapshot := systemMailRouteSnapshot{
 		route:     mailout.RouteRelay,
 		domain:    "sitebrush.com",
@@ -39094,8 +39113,15 @@ func (a *App) inspectSystemMailRoute() systemMailRouteSnapshot {
 			snapshot.err = err
 			return snapshot
 		}
-		serverIPs = []net.IP{net.ParseIP(inventory.Primary(ipRecords))}
-		a.checkSystemMailSPF(lookupContext, systemDomain, inventory, ipRecords, txtRecords, txtErr)
+		primary := inventory.Primary(ipRecords)
+		serverIPs = []net.IP{net.ParseIP(primary)}
+		if dnsChecks != nil {
+			// Settings checks must not postpone selection of the delivery route.
+			select {
+			case dnsChecks <- systemMailDNSCheck{domain: systemDomain, primary: primary, addresses: inventory.Candidates(), records: slices.Clone(txtRecords), lookupErr: txtErr}:
+			default:
+			}
+		}
 	} else {
 		var err error
 		serverIPs, _, err = detectServerIPCandidates(lookupContext)
@@ -39114,31 +39140,74 @@ func (a *App) inspectSystemMailRoute() systemMailRouteSnapshot {
 	return snapshot
 }
 
-func (a *App) checkSystemMailSPF(ctx context.Context, domain string, inventory serverip.Snapshot, domainIPs []net.IP, records []string, lookupErr error) {
-	addresses := inventory.Candidates()
-	if len(addresses) == 0 {
-		return
-	}
-	primary := inventory.Primary(domainIPs)
-	recommendation, needsMerge, invalid := recommendedMailSPF(records, addresses)
-	incident := controlIncident{ID: "smtp-spf-" + domain, Event: "smtp-spf", Domain: domain, Source: primary, SPF: recommendation, SPFNeedsMerge: needsMerge || lookupErr != nil}
-	var missing []string
-	for _, address := range addresses {
-		if lookupErr == nil && !smtpSPFAllows(ctx, domain, records, address) {
-			missing = append(missing, address.String())
+func (a *App) runSystemMailDNSChecks(stop <-chan struct{}, checks <-chan systemMailDNSCheck) {
+	for {
+		select {
+		case <-stop:
+			return
+		case check := <-checks:
+			a.checkSystemMailDNS(stop, check)
 		}
 	}
-	switch {
-	case lookupErr != nil:
-		incident.Detail = "SPF lookup failed · domain=" + domain
-	case len(missing) > 0 || invalid:
-		incident.Detail = fmt.Sprintf("SPF needs attention · domain=%s primary=%s covered=%d/%d missing=%s", domain, primary, len(addresses)-len(missing), len(addresses), strings.Join(missing, ","))
+}
+
+func (a *App) checkSystemMailDNS(stop <-chan struct{}, check systemMailDNSCheck) {
+	boundary, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+	go func() {
+		select {
+		case <-stop:
+			cancel()
+		case <-boundary.Done():
+		}
+	}()
+	var issues []string
+	for _, address := range check.addresses {
+		if errors.Is(boundary.Err(), context.Canceled) {
+			return
+		}
+		lookup, finish := context.WithTimeout(boundary, 3*time.Second)
+		err := verifySMTPReverseDNS(lookup, net.DefaultResolver, address, check.domain)
+		finish()
+		if err != nil {
+			issues = append(issues, address.String()+" · "+mailmonitor.SafeError(err))
+		}
+	}
+	select {
+	case <-stop:
+		return
 	default:
-		incident.Detail = "SPF covers the public addresses of " + domain
-		a.recordMailIncident(incident)
+	}
+	a.recordSystemMailDNS(boundary, check, issues)
+}
+
+func (a *App) recordSystemMailDNS(ctx context.Context, check systemMailDNSCheck, ptrIssues []string) {
+	if len(check.addresses) == 0 {
 		return
 	}
-	incident.Active = true
+	recommendation, needsMerge, invalid := recommendedMailSPF(check.records, check.addresses)
+	incident := controlIncident{ID: "smtp-spf-" + check.domain, Event: "smtp-spf", Domain: check.domain, Source: check.primary, SPF: recommendation, SPFNeedsMerge: needsMerge || check.lookupErr != nil, PTRIssues: ptrIssues}
+	var missing []string
+	for _, address := range check.addresses {
+		incident.MailIPs = append(incident.MailIPs, address.String())
+		lookup, finish := context.WithTimeout(ctx, 3*time.Second)
+		if check.lookupErr == nil && !smtpSPFAllows(lookup, check.domain, check.records, address) {
+			missing = append(missing, address.String())
+		}
+		finish()
+	}
+	switch {
+	case check.lookupErr != nil:
+		incident.Detail = "SPF lookup failed · domain=" + check.domain
+	case len(missing) > 0 || invalid:
+		incident.Detail = fmt.Sprintf("SPF needs attention · domain=%s primary=%s covered=%d/%d missing=%s", check.domain, check.primary, len(check.addresses)-len(missing), len(check.addresses), strings.Join(missing, ","))
+	default:
+		incident.Detail = "SPF covers the public addresses of " + check.domain
+	}
+	if len(ptrIssues) > 0 {
+		incident.Detail += fmt.Sprintf(" · PTR/A/AAAA checks need attention for %d addresses", len(ptrIssues))
+	}
+	incident.Active = check.lookupErr != nil || len(missing) > 0 || invalid || len(ptrIssues) > 0
 	a.recordMailIncident(incident)
 }
 
@@ -43431,6 +43500,13 @@ func safeMailDeliveryError(err error) error {
 	if err == nil {
 		return nil
 	}
+	var recipientError mailout.RecipientRouteError
+	if errors.As(err, &recipientError) {
+		switch recipientError.Reason {
+		case mailout.RecipientDomainInvalid, mailout.RecipientNoMail, mailout.RecipientNoRoute, mailout.RecipientDNSUnavailable, mailout.RecipientConnectionRefused:
+			return errors.New(recipientError.Reason)
+		}
+	}
 	return fmt.Errorf("delivery error type=%T smtp=%s", err, smtpStatusCodeFromError(err))
 }
 
@@ -43783,7 +43859,7 @@ func (a *App) deleteRegistrationConfirmation(ctx context.Context, token string) 
 	}
 }
 
-func (a *App) defaultEmailSender() mailout.Sender {
+func (a *App) defaultEmailSender(transportReports ...chan<- string) mailout.Sender {
 	sender := a.sendEmail
 	if sender == nil {
 		hostName := strings.TrimSpace(os.Getenv("SITEBRUSH_SMTP_HOSTNAME"))
@@ -43810,25 +43886,9 @@ func (a *App) defaultEmailSender() mailout.Sender {
 				if direct.SourceIP == nil {
 					return errors.New("main external SMTP source is unavailable")
 				}
+				reportMailTransport(transportReports, "transport=smtp source="+direct.SourceIP.String())
 				domain := emailAddressDomain(message.From)
-				spf := smtpSourceIncident(domain, direct.SourceIP.String(), "spf")
-				reverse := smtpSourceIncident(domain, direct.SourceIP.String(), "rdns")
-				sourceErr := verifyDirectSMTPSource(ctx, domain, direct.SourceIP)
-				switch {
-				case sourceErr == nil:
-					a.recordMailIncident(spf)
-					a.recordMailIncident(reverse)
-				case errors.Is(sourceErr, errSMTPSourceReverseDNS):
-					a.recordMailIncident(spf)
-					reverse.Detail, reverse.Active = mailmonitor.SafeError(sourceErr), true
-					a.recordMailIncident(reverse)
-				default:
-					spf.Detail, spf.Active = mailmonitor.SafeError(sourceErr), true
-					a.recordMailIncident(spf)
-				}
-				if sourceErr != nil {
-					return sourceErr
-				}
+				return a.sendDirectMailWithSPFCheck(ctx, domain, direct.SourceIP, message, direct.Send, verifyDirectSMTPSPF)
 			}
 			return direct.Send(ctx, message)
 		}
@@ -43854,7 +43914,19 @@ func (a *App) defaultEmailSender() mailout.Sender {
 var errSMTPSourceSPF = errors.New("SMTP source is not authorized by SPF")
 var errSMTPSourceReverseDNS = errors.New("SMTP source is missing matching reverse DNS")
 
-func verifyDirectSMTPSource(ctx context.Context, domain string, source net.IP) error {
+func (a *App) sendDirectMailWithSPFCheck(ctx context.Context, domain string, source net.IP, message mailout.Message, send mailout.Sender, verify func(context.Context, string, net.IP) error) error {
+	spf := smtpSourceIncident(domain, source.String(), "spf")
+	if err := verify(ctx, domain, source); err != nil {
+		spf.Detail, spf.Active = mailmonitor.SafeError(err), true
+		a.recordMailIncident(spf)
+		return err
+	}
+	a.recordMailIncident(spf)
+	// PTR is tracked in server settings and the SMTP peer decides acceptance.
+	return send(ctx, message)
+}
+
+func verifyDirectSMTPSPF(ctx context.Context, domain string, source net.IP) error {
 	records, err := net.DefaultResolver.LookupTXT(ctx, domain)
 	if err != nil {
 		return fmt.Errorf("lookup SMTP envelope sender SPF: %w", err)
@@ -43862,20 +43934,32 @@ func verifyDirectSMTPSource(ctx context.Context, domain string, source net.IP) e
 	if !smtpSPFAllows(ctx, domain, records, source) {
 		return fmt.Errorf("%w: %s", errSMTPSourceSPF, source)
 	}
-	names, err := net.DefaultResolver.LookupAddr(ctx, source.String())
+	return nil
+}
+
+type smtpReverseDNSResolver interface {
+	LookupAddr(context.Context, string) ([]string, error)
+	LookupIPAddr(context.Context, string) ([]net.IPAddr, error)
+}
+
+func verifySMTPReverseDNS(ctx context.Context, resolver smtpReverseDNSResolver, source net.IP, hostname string) error {
+	names, err := resolver.LookupAddr(ctx, source.String())
 	if err != nil {
 		return fmt.Errorf("%w: %v", errSMTPSourceReverseDNS, err)
 	}
+	if len(names) == 0 {
+		return fmt.Errorf("%w: no PTR for %s", errSMTPSourceReverseDNS, source)
+	}
 	var checked []string
 	for _, name := range names {
-		addresses, err := net.DefaultResolver.LookupIPAddr(ctx, name)
+		addresses, err := resolver.LookupIPAddr(ctx, name)
 		if err != nil {
 			checked = append(checked, name+" → DNS lookup failed")
 			continue
 		}
 		var resolved []string
 		for _, address := range addresses {
-			if address.IP.Equal(source) {
+			if address.IP.Equal(source) && strings.EqualFold(strings.TrimSuffix(name, "."), hostname) {
 				return nil
 			}
 			resolved = append(resolved, address.IP.String())

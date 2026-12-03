@@ -2319,6 +2319,7 @@ SiteBrushAnalytics.formResult('contact', true);</code></pre><p class="small">{{i
                 <details><summary>{{index $.T "mail_journal_steps"}}</summary>{{range .Steps}}
                   <p class="small mb-1"><time datetime="{{.CreatedAt}}">{{.CreatedAt}}</time> · {{with index $.T (printf "mail_monitor_stage_%s" .Stage)}}{{.}}{{else}}{{.Stage}}{{end}}{{if .AcceptedBy}} · {{.AcceptedBy}}{{end}}{{if .Transport}} · {{.Transport}}{{end}}{{if .SMTPCode}} · SMTP {{.SMTPCode}}{{end}}{{with .Diagnostic}}{{if .SMTPServer}} · {{.SMTPServer}}{{end}}{{if .SMTPStage}} · {{with index $.T (printf "mail_journal_smtp_%s" .SMTPStage)}}{{.}}{{else}}{{.SMTPStage}}{{end}}{{end}}{{if .SMTPReply}} · {{.SMTPReply}}{{else if .Failure}} · {{.Failure}}{{end}}{{end}}</p>
                 {{end}}</details>
+                {{if .RetryMessageID}}<button type="button" class="btn btn-outline-secondary btn-sm" data-mail-cancel-retry="{{.RetryMessageID}}" data-mail-operation="{{.ID}}" disabled>{{index $.T "mail_journal_cancel_retry"}}</button>{{end}}
               </div>
               {{else}}<div class="text-muted">{{index $.T "mail_monitor_empty"}}</div>{{end}}
             </div>

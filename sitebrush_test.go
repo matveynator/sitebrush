@@ -2801,14 +2801,14 @@ func TestSystemMailRouteUsesLocalSMTPOnlyAfterAddressAndSPFAreReady(t *testing.T
 		return []string{"v=spf1 ip4:203.0.113.10 ~all"}, nil
 	}
 
-	localRoute := application.inspectSystemMailRoute()
+	localRoute := application.inspectSystemMailRoute(nil)
 	if localRoute.route != mailout.RouteLocal || localRoute.domain != "mail.example" || localRoute.from != "SiteBrush <sitebrush@mail.example>" {
 		t.Fatalf("local route = %#v", localRoute)
 	}
 	lookupTXTRecords = func(domain string) ([]string, error) {
 		return []string{"v=spf1 ip4:198.51.100.20 ~all"}, nil
 	}
-	relayRoute := application.inspectSystemMailRoute()
+	relayRoute := application.inspectSystemMailRoute(nil)
 	if relayRoute.route != mailout.RouteRelay || relayRoute.from != "SiteBrush <sitebrush@sitebrush.com>" {
 		t.Fatalf("relay route = %#v", relayRoute)
 	}
@@ -33070,6 +33070,82 @@ func TestMailMonitorDurableDeliveryAndAtomicQueue(t *testing.T) {
 	}
 }
 
+type mailRecipientDNSFailureFixture struct{}
+
+func (mailRecipientDNSFailureFixture) LookupMX(_ context.Context, domain string) ([]*net.MX, error) {
+	if domain == "temporary.example.org." {
+		return nil, &net.DNSError{Err: "server failure", IsTemporary: true}
+	}
+	return nil, &net.DNSError{Err: "no such host", IsNotFound: true}
+}
+
+func (mailRecipientDNSFailureFixture) LookupIPAddr(context.Context, string) ([]net.IPAddr, error) {
+	return nil, &net.DNSError{Err: "no such host", IsNotFound: true}
+}
+
+func TestMailQueueDistinguishesPermanentAndTemporaryRecipientDNS(t *testing.T) {
+	application, _ := newTestApplication(t)
+	enableMailMonitorForTest(t, application)
+	application.mailRecipientDNS = mailRecipientDNSFailureFixture{}
+	application.sendEmail = func(context.Context, mailout.Message) error {
+		t.Error("SMTP called without a recipient route")
+		return errors.New("unexpected SMTP attempt")
+	}
+	stop, done := make(chan struct{}), make(chan struct{})
+	tasks := make(chan mailout.Task, 2)
+	application.durableMailTasks = tasks
+	newTask := func(recipient string) mailout.Task {
+		return mailout.NewTask("invoice", mailout.RouteLocal, mailout.Message{From: "sender@example.org", To: recipient, Subject: "Invoice", Body: "body"}, time.Now().Add(time.Hour), nil)
+	}
+	rejected := newTask("admin@demo.example")
+	if err := application.submitDurableMailTask(stop, rejected); !mailout.IsPermanentFailure(err) || mailDeliveryFailure(err) != mailout.RecipientDomainInvalid {
+		t.Fatalf("reserved domain admission: %v", err)
+	}
+	ctx := context.Background()
+	queued := newTask("admin@nonexistent.example.org")
+	if err := application.withMailOutboxTransaction(ctx, "test-queued-mail", func(db *sql.Tx) error {
+		_, err := mailout.Insert(ctx, db, queued)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	go func() { defer close(done); application.runDurableMailProcess(stop, tasks) }()
+	defer func() { close(stop); <-done }()
+	temporary := newTask("admin@temporary.example.org")
+	if err := application.submitDurableMailTask(stop, temporary); err != nil {
+		t.Fatalf("temporary DNS failure rejected at submission: %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var permanentRecord, temporaryRecord mailout.Record
+		if err := application.withServerControlDatabaseRead(ctx, "test-recipient-outcomes", func(db *sql.DB) error {
+			if _, found, err := mailout.ByID(ctx, db, rejected.ID); err != nil || found {
+				t.Errorf("reserved message created an outbox row: found=%t err=%v", found, err)
+			}
+			var err error
+			permanentRecord, _, err = mailout.ByID(ctx, db, queued.ID)
+			if err != nil {
+				return err
+			}
+			temporaryRecord, _, err = mailout.ByID(ctx, db, temporary.ID)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if permanentRecord.Status == mailout.StatusFailed && temporaryRecord.LastError != "" {
+			if permanentRecord.LastError != mailout.RecipientNoRoute || permanentRecord.Attempts != 0 || !permanentRecord.NextAttempt.IsZero() ||
+				temporaryRecord.Status != mailout.StatusPending || temporaryRecord.LastError != mailout.RecipientDNSUnavailable || temporaryRecord.Attempts != 0 {
+				t.Fatalf("permanent=%+v temporary=%+v", permanentRecord, temporaryRecord)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("recipient checks did not settle")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func TestMailMonitorSyncAcknowledgmentReplayAndIsolation(t *testing.T) {
 	application, _ := newTestApplication(t)
 	enableMailMonitorForTest(t, application)
@@ -39526,19 +39602,81 @@ func TestMailHealthReportsMissingSecondaryIPAndGmailFailure(t *testing.T) {
 		{IP: primary, Public: true, Active: true},
 		{IP: secondary, Public: true, Active: true},
 	}}
-	application.checkSystemMailSPF(context.Background(), domain, inventory, nil, []string{"v=spf1 ip4:" + primary + " -all"}, nil)
+	application.recordSystemMailDNS(context.Background(), systemMailDNSCheck{domain: domain, primary: primary, addresses: inventory.Candidates(), records: []string{"v=spf1 ip4:" + primary + " -all"}}, []string{secondary + " · PTR missing"})
 	message := mailout.Message{From: "sitebrush@" + domain, To: "private@gmail.com"}
 	application.recordGmailDelivery(message, mailout.SMTPReport{Source: "[2a01:4f8:13b:4224::2]:25", Stage: "acceptance", Code: "550", Reply: "5.7.1 · Delivery not authorized"}, errors.New("delivery failed"))
 	current := application.exchangeControlIncident(controlIncidentRequest{}, nil)
 	if len(current.Incidents) != 2 || !current.Incidents[0].Active || !current.Incidents[1].Active ||
 		!strings.Contains(current.Incidents[0].Detail, "smtp=550") || strings.Contains(current.Incidents[0].Detail, message.To) ||
-		!strings.Contains(current.Incidents[1].Detail, "covered=1/2") || !strings.Contains(current.Incidents[1].Detail, secondary) {
+		!strings.Contains(current.Incidents[1].Detail, "covered=1/2") || !strings.Contains(current.Incidents[1].Detail, secondary) ||
+		len(current.Incidents[1].PTRIssues) != 1 || len(current.Incidents[1].MailIPs) != 2 {
 		t.Fatalf("mail health incidents: %+v", current)
 	}
 	application.recordGmailDelivery(message, mailout.SMTPReport{}, nil)
 	recovered := application.exchangeControlIncident(controlIncidentRequest{}, nil)
 	if len(recovered.Incidents) != 2 || recovered.Incidents[0].Active || !recovered.Incidents[1].Active {
 		t.Fatalf("Gmail recovery closed the wrong incident: %+v", recovered)
+	}
+	application.recordSystemMailDNS(context.Background(), systemMailDNSCheck{domain: domain, primary: primary, addresses: inventory.Candidates(), records: []string{"v=spf1 ip4:" + primary + " ip6:" + secondary + " -all"}}, nil)
+	recovered = application.exchangeControlIncident(controlIncidentRequest{}, nil)
+	if recovered.Incidents[0].Active {
+		t.Fatalf("DNS setup warning stayed active after recovery: %+v", recovered)
+	}
+}
+
+type smtpReverseDNSFixture struct {
+	names     []string
+	addresses []net.IPAddr
+	err       error
+}
+
+func (fixture smtpReverseDNSFixture) LookupAddr(context.Context, string) ([]string, error) {
+	return fixture.names, fixture.err
+}
+
+func (fixture smtpReverseDNSFixture) LookupIPAddr(context.Context, string) ([]net.IPAddr, error) {
+	return fixture.addresses, nil
+}
+
+func TestSMTPReverseDNSAdvisoryDoesNotDecideDelivery(t *testing.T) {
+	ctx := context.Background()
+	const domain = "sitebrush.com"
+	source := net.ParseIP("46.4.4.46")
+	correct := smtpReverseDNSFixture{names: []string{domain + "."}, addresses: []net.IPAddr{{IP: source}}}
+	if err := verifySMTPReverseDNS(ctx, correct, source, domain); err != nil {
+		t.Fatal(err)
+	}
+	for _, scenario := range []struct {
+		name     string
+		resolver smtpReverseDNSFixture
+	}{
+		{"missing", smtpReverseDNSFixture{}},
+		{"loopback", smtpReverseDNSFixture{names: []string{domain + "."}, addresses: []net.IPAddr{{IP: net.IPv4(127, 0, 0, 1)}}}},
+		{"timeout", smtpReverseDNSFixture{err: context.DeadlineExceeded}},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			diagnosis := verifySMTPReverseDNS(ctx, scenario.resolver, source, domain)
+			if !errors.Is(diagnosis, errSMTPSourceReverseDNS) {
+				t.Fatalf("reverse DNS diagnosis = %v", diagnosis)
+			}
+			application := &App{}
+			smtpResult := &textproto.Error{Code: 451, Msg: "temporary SMTP failure"}
+			message := mailout.Message{From: "sitebrush@" + domain, To: "admin@example.net"}
+			verifySPF := func(context.Context, string, net.IP) error { return nil }
+			send := func(_ context.Context, delivered mailout.Message) error {
+				if delivered.To != message.To {
+					t.Errorf("unexpected recipient: %q", delivered.To)
+				}
+				return smtpResult
+			}
+			if err := application.sendDirectMailWithSPFCheck(ctx, domain, source, message, send, verifySPF); !errors.Is(err, smtpResult) {
+				t.Fatalf("SMTP result was not used: %v", err)
+			}
+			verifySPF = func(context.Context, string, net.IP) error { return errSMTPSourceSPF }
+			if err := application.sendDirectMailWithSPFCheck(ctx, domain, source, message, send, verifySPF); !errors.Is(err, errSMTPSourceSPF) {
+				t.Fatalf("SPF rejection was bypassed: %v", err)
+			}
+		})
 	}
 }
 

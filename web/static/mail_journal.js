@@ -277,7 +277,12 @@ function mailDeliveryHelp(diagnosis, russian) {
     const smtpStartedAt = smtpAttempts.length ? smtpAttempts[smtpAttempts.length - 1].CreatedAt : '';
     const retryAt = retrySteps.length ? retrySteps[retrySteps.length - 1].CreatedAt : '';
     const smtpAttemptActive = smtpAttempts.length > 0 && (!smtpStartedAt || !retryAt || retryAt <= smtpStartedAt);
-    if (!smtpAttemptActive && !['accepted', 'failed', 'cancelled', 'recovery_complete', 'registration_complete', 'cancel_requested', 'cancel_too_late'].includes(operation.Stage) && operation.MessageID) operationElement.append(actionButton(label('mail_journal_cancel'), { Action: 'cancel', OperationID: operation.ID, MessageID: inspection ? operation.MessageID : '', ServerID: inspection ? inspection.server : '' }));
+    if (operation.Stage === 'retry') {
+      const retryMessageID = operation.RetryMessageID || operation.MessageID;
+      if (retryMessageID) operationElement.append(actionButton(label('mail_journal_cancel_retry'), { Action: 'cancel', OperationID: operation.ID, MessageID: retryMessageID, ServerID: inspection ? inspection.server : '' }));
+    } else if (!smtpAttemptActive && !['accepted', 'failed', 'cancelled', 'recovery_complete', 'registration_complete', 'cancel_requested', 'cancel_too_late'].includes(operation.Stage) && operation.MessageID) {
+      operationElement.append(actionButton(label('mail_journal_cancel'), { Action: 'cancel', OperationID: operation.ID, MessageID: inspection ? operation.MessageID : '', ServerID: inspection ? inspection.server : '' }));
+    }
     if (operation.InitiatorIP) {
       const blockAction = blockButton(operation.OriginInstallationID, operation.InitiatorIP, operation.ID);
       if (blockAction) operationElement.append(blockAction);
@@ -456,7 +461,12 @@ function mailDeliveryHelp(diagnosis, russian) {
     }
     socketURL.hash = '';
     journalModel.connection = new WebSocket(socketURL);
-    journalModel.connection.addEventListener('open', function connected() { journalModel.feedback = ''; showFeedback(); if (journalModel.counter) requestCounterPage(journalModel.counter.page); });
+    journalModel.connection.addEventListener('open', function connected() {
+      document.querySelectorAll('[data-mail-cancel-retry]').forEach(function enableRetryCancellation(button) { button.disabled = false; });
+      journalModel.feedback = '';
+      showFeedback();
+      if (journalModel.counter) requestCounterPage(journalModel.counter.page);
+    });
     journalModel.connection.addEventListener('message', function receiveSnapshot(messageEvent) {
       try {
         const response = JSON.parse(messageEvent.data);
@@ -480,10 +490,16 @@ function mailDeliveryHelp(diagnosis, russian) {
     });
     journalModel.connection.addEventListener('error', function connectionFailed() { journalModel.feedback = label('mail_journal_disconnected'); showFeedback(); });
     journalModel.connection.addEventListener('close', function disconnected() {
+      document.querySelectorAll('[data-mail-cancel-retry]').forEach(function disableRetryCancellation(button) { button.disabled = true; });
       journalModel.feedback = label('mail_journal_disconnected'); showFeedback();
       if (!journalModel.retryTimer) journalModel.retryTimer = window.setTimeout(function reconnect() { journalModel.retryTimer = null; connect(); }, 3000);
     });
   }
+  document.querySelectorAll('[data-mail-cancel-retry]').forEach(function bindRetryCancellation(button) {
+    button.addEventListener('click', function cancelRetry() {
+      sendCommand({ Action: 'cancel', OperationID: button.dataset.mailOperation, MessageID: button.dataset.mailCancelRetry });
+    });
+  });
   document.querySelectorAll('time[datetime]').forEach(function formatInitialTime(timeElement) { timeElement.textContent = readableTime(timeElement.dateTime); });
   connect();
 })();
