@@ -10,6 +10,26 @@ import (
 	"github.com/matveynator/sitebrush/v2/pkg/mailout"
 )
 
+func TestJournalOrdersRetryAndNextSMTPAttemptAtSameTime(t *testing.T) {
+	first := Event{Route: "local", Stage: "attempt", MessageID: "scheduled", Attempt: 1, CreatedAt: time.Now().UTC().Format(timestampLayout)}
+	retry := first
+	retry.Stage = "retry"
+	operation := Operation{MessageID: "different-resend", Steps: []Event{first, retry}}
+	operation.updateStage(retry)
+	operation.PrepareDeliveryView()
+	if operation.Stage != "retry" || operation.RetryMessageID != retry.MessageID {
+		t.Fatalf("retry was hidden or pointed at a different message: %+v", operation)
+	}
+	next := first
+	next.Attempt++
+	operation.Steps = append(operation.Steps, next)
+	operation.updateStage(next)
+	operation.PrepareDeliveryView()
+	if operation.Stage != "attempt" || operation.RetryMessageID != "" {
+		t.Fatalf("active SMTP attempt still offered cancellation: %+v", operation)
+	}
+}
+
 func TestJournalCancellationAndAccountOutcomesKeepFinalState(t *testing.T) {
 	for _, scenario := range []struct {
 		stages []string
