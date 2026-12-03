@@ -169,6 +169,71 @@ func TestConversionVisitorMapAndDailyCalendar(t *testing.T) {
 	}
 }
 
+func TestConversionAdministratorVisitorsByUTCDay(t *testing.T) {
+	firstDay := time.Date(2026, 11, 9, 23, 55, 0, 0, time.UTC)
+	secondDay := firstDay.Add(10 * time.Minute)
+	site := New(firstDay)
+	guest := conversionEvent("1111111111111111", "2222222222222222", "/", 1, Signal{Kind: "page"})
+	if !site.Record(guest, firstDay, 4<<20) {
+		t.Fatal("guest visit rejected")
+	}
+
+	// Restore history written before role classification was available.
+	snapshot, err := json.Marshal(site)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored := New(secondDay)
+	if err := json.Unmarshal(snapshot, restored); err != nil {
+		t.Fatal(err)
+	}
+	administrator := conversionEvent(guest.Visitor, "3333333333333333", "/", 1, Signal{Kind: "page"})
+	administrator.Administrator = true
+	guest.Sequence++
+	if !restored.Record(guest, secondDay, 4<<20) || !restored.Record(administrator, secondDay, 4<<20) || restored.Record(administrator, secondDay, 4<<20) {
+		t.Fatal("failed to distinguish a new day, authenticated visit and duplicate retry")
+	}
+	administrator.Sequence++
+	if !restored.Record(administrator, secondDay, 4<<20) {
+		t.Fatal("subsequent batch rejected")
+	}
+	snapshot, err = json.Marshal(restored)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted := New(secondDay)
+	if err := json.Unmarshal(snapshot, restarted); err != nil {
+		t.Fatal(err)
+	}
+	if reason := restarted.RecordConversion(administrator, secondDay, 4<<20); reason != ConversionSequenceRejected {
+		t.Fatalf("retry after restart rejection = %q", reason)
+	}
+	report := restarted.Report(secondDay, 7).Conversion
+	if report.Visitors != 1 || len(report.Daily) != 2 || report.Daily[0] != (ConversionDay{Date: "2026-11-09", Visitors: 1}) || report.Daily[1] != (ConversionDay{Date: "2026-11-10", Visitors: 1, AdministratorVisitors: 1}) {
+		t.Fatalf("unexpected daily totals: %+v", report.Daily)
+	}
+	if len(report.Locations) != 1 || strings.Join(report.Locations[0].AdministratorDays, ",") != "2026-11-10" {
+		t.Fatalf("unexpected administrator visits: %+v", report.Locations)
+	}
+	restarted.Prune(secondDay.AddDate(0, 0, 91))
+	expired := restarted.Report(secondDay.AddDate(0, 0, 91), 90).Conversion
+	if len(expired.Locations) != 0 || len(expired.Daily) != 2 || expired.Daily[1].AdministratorVisitors != 1 {
+		t.Fatal("administrator aggregate did not outlive visitor details")
+	}
+}
+
+func TestConversionReportsMemoryRejection(t *testing.T) {
+	now := time.Now().UTC()
+	site := New(now)
+	event := conversionEvent("1111111111111111", "2222222222222222", "/", 1, Signal{Kind: "page"})
+	if reason := site.RecordConversion(event, now, 32<<10); reason != ConversionMemoryLimit {
+		t.Fatalf("memory rejection = %q", reason)
+	}
+	if !site.LastEvent.IsZero() || !site.Conversion.Incomplete {
+		t.Fatal("rejected observation changed the last accepted timestamp or hid data loss")
+	}
+}
+
 func TestSourceQualityAggregatesExactReferrersAndLandingPages(t *testing.T) {
 	now := time.Now().UTC()
 	site := New(now)

@@ -5865,6 +5865,7 @@ type browserAnalyticsReceipt struct {
 	View      string `json:"view"`
 	Sequence  int    `json:"sequence"`
 	Accepted  bool   `json:"accepted"`
+	Reason    string `json:"reason,omitempty"`
 }
 type browserAnalyticsStorageJob struct {
 	limit  int64
@@ -6060,7 +6061,7 @@ func writeBrowserAnalyticsSession(connection *websocket.Conn, outbound <-chan st
 	}
 }
 
-func acknowledgeBrowserAnalytics(envelope browserAnalyticsEnvelope, accepted bool) {
+func acknowledgeBrowserAnalytics(envelope browserAnalyticsEnvelope, reason string) {
 	if envelope.reply == nil {
 		return
 	}
@@ -6070,7 +6071,7 @@ func acknowledgeBrowserAnalytics(envelope browserAnalyticsEnvelope, accepted boo
 	default:
 	}
 	select {
-	case envelope.reply <- browserAnalyticsReceipt{Operation: "ack", View: envelope.event.View, Sequence: envelope.event.Sequence, Accepted: accepted}:
+	case envelope.reply <- browserAnalyticsReceipt{Operation: "ack", View: envelope.event.View, Sequence: envelope.event.Sequence, Accepted: reason == "", Reason: reason}:
 	case <-envelope.stop:
 	default:
 	}
@@ -6261,7 +6262,7 @@ func (a *App) runBrowserAnalytics(stopRequested <-chan struct{}) {
 				slot.pending = append(slot.pending, envelope)
 			} else {
 				slot.lost = true
-				acknowledgeBrowserAnalytics(envelope, false)
+				acknowledgeBrowserAnalytics(envelope, "pending_queue_full")
 			}
 			return
 		}
@@ -6274,17 +6275,22 @@ func (a *App) runBrowserAnalytics(stopRequested <-chan struct{}) {
 			return
 		}
 		if slot.state.BatchRecorded(envelope.event) {
-			acknowledgeBrowserAnalytics(envelope, true)
+			acknowledgeBrowserAnalytics(envelope, "")
 			return
 		}
 		a.enrichConversionLocation(slot.state, &envelope.event, envelope.received, stopRequested)
 		slot.state.ProcessingLagMS = max(0, time.Since(envelope.received).Milliseconds())
 		slot.state.QueuePercent = len(a.browserAnalytics) * 100 / max(1, cap(a.browserAnalytics))
-		accepted := slot.state.Record(envelope.event, envelope.received, siteLimit)
-		if !accepted {
+		var reason string
+		if envelope.event.Version == 2 {
+			reason = string(slot.state.RecordConversion(envelope.event, envelope.received, siteLimit))
+		} else if !slot.state.Record(envelope.event, envelope.received, siteLimit) {
+			reason = "legacy_observation_rejected"
+		}
+		if reason != "" {
 			slot.lost = slot.lost || slot.state.Incomplete
 		}
-		acknowledgeBrowserAnalytics(envelope, accepted)
+		acknowledgeBrowserAnalytics(envelope, reason)
 	}
 	applyResult := func(result browserAnalyticsStorageResult) {
 		defer budget.Record(time.Now())
@@ -7144,6 +7150,12 @@ func (a *App) prepareConversionEvent(event *browserstats.Event, r *http.Request)
 	event.Browser = ""
 	event.OS = ""
 	event.Address = canonicalAccountIP(accountClientIP(r))
+	// Role classification is optional, read-only, and never delays page delivery.
+	if a.db != nil && hasSitebrushSessionCookie(r) {
+		boundary, cancel := context.WithTimeout(r.Context(), 250*time.Millisecond)
+		event.Administrator = a.analyticsAdministratorSessionAllowed(r.WithContext(boundary))
+		cancel()
+	}
 	if (len(event.Replay) > 0 || event.ReplayRecording) && !event.ReplayAllowed {
 		preferences, _ := a.readAnalyticsReplayPreferences(a.analyticsEventDomain(r, ""))
 		event.ReplayAllowed = browserstats.ReplaySampled(event.Session, preferences)
@@ -7197,23 +7209,25 @@ func (a *App) analyticsConfigurationMessage(r *http.Request, encoded string) (st
 	return string(payload), true
 }
 
-// The public collector bypasses navigation gates; commands still use the
-// authenticated account's own IP policy, rather than another owner's allowlist.
 func (a *App) analyticsAdministratorAllowed(r *http.Request) bool {
+	return a.analyticsAdministratorSessionAllowed(r) && a.isAdminRequest(r)
+}
+
+// The collector bypasses navigation gates, so this check uses the account's
+// own IP policy without renewing the session or updating trusted addresses.
+func (a *App) analyticsAdministratorSessionAllowed(r *http.Request) bool {
 	cookie, err := r.Cookie("sitebrush_session")
-	if err != nil {
+	if err != nil || cookie.Value == "" || a.db == nil {
 		return false
 	}
 	domain := a.siteDomain(r.Context(), r)
+	boundary := contextWithDomain(r.Context(), domain)
 	var email string
 	var lastUsed int64
-	if a.db.QueryRowContext(r.Context(), `SELECT u.email,s.last_used_at FROM sessions s JOIN users u ON (u.domain||'|'||u.email)=s.user_email WHERE s.token=? AND u.domain=? AND u.is_admin=1`, cookie.Value, domain).Scan(&email, &lastUsed) != nil || lastUsed != 0 && !accountauth.SessionActive(lastUsed, time.Now()) {
+	if a.db.QueryRowContext(boundary, `SELECT u.email,s.last_used_at FROM sessions s JOIN users u ON (u.domain||'|'||u.email)=s.user_email WHERE s.token=? AND u.domain=? AND u.is_admin=1`, cookie.Value, domain).Scan(&email, &lastUsed) != nil || lastUsed != 0 && !accountauth.SessionActive(lastUsed, time.Now()) {
 		return false
 	}
-	if a.adminIPLoginBlocked(r.Context(), domain, accountClientIP(r), email) {
-		return false
-	}
-	return a.isAdminRequest(r)
+	return !a.adminIPLoginBlocked(boundary, domain, accountClientIP(r), email)
 }
 
 // The preview reads authored static HTML; it never renders a visitor session.
@@ -49827,6 +49841,9 @@ func (a *App) serveManagedPageContent(w http.ResponseWriter, r *http.Request, do
 			w.Header().Set("X-Robots-Tag", "noindex, nofollow")
 			w.Header().Set("Cache-Control", "no-store")
 		}
+		if publicOrdinaryRequest(r) {
+			content = injectPublishedAnalytics(content)
+		}
 		pageHTML := a.injectContextMenuForRequest(r, domain, pagePath, content, isAdmin, adminEmail, domainFrozen)
 		if debtOverlay := siteDebtOverlayHTML(a.publicRequestDecision(r)); debtOverlay != "" {
 			pageHTML = injectMenuScriptIntoHTML(pageHTML, debtOverlay)
@@ -60986,12 +61003,7 @@ func injectPublishedAnalytics(html string) string {
 	if strings.Contains(html, `src="/p/static/analytics.js?v=`) {
 		return html
 	}
-	script := analyticsScriptTag(html)
-	closingBody := strings.LastIndex(strings.ToLower(html), "</body>")
-	if closingBody < 0 {
-		return html + script
-	}
-	return html[:closingBody] + script + html[closingBody:]
+	return injectMenuScriptIntoHTML(html, analyticsScriptTag(html))
 }
 
 func (a *App) servePublishedStaticFileForAdmin(w http.ResponseWriter, r *http.Request, domain, pagePath string, adminEmail string) bool {

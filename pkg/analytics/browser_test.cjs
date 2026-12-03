@@ -167,8 +167,10 @@ console.log('security analytics: country pagination, unique IP visibility and ta
 // use the darkest green, and the legend covers every count without overlap.
 const dashboardSource = fs.readFileSync(path.join(__dirname, '../../web/static/analytics_dashboard.js'), 'utf8');
 const calendarHelpers = dashboardSource.slice(dashboardSource.indexOf('    function calendarActivityLevel('), dashboardSource.indexOf('    function renderVisitCalendar('));
-const calendarContext = {};
+const calendarContext = {label: key => ({cx_visitors: 'visitors', cx_including_administrators: 'Administrators'})[key]};
 vm.runInNewContext(calendarHelpers, calendarContext);
+assert.equal(calendarContext.calendarDayLabel('2026-11-09', {Visitors: 3}), '2026-11-09 · 3 visitors');
+assert.equal(calendarContext.calendarDayLabel('2026-11-10', {Visitors: 3, AdministratorVisitors: 1}), '2026-11-10 · 3 visitors · Administrators 1');
 for (const annualMaximum of [0,1,2,3,4,7,100,1000]) {
     const intervals = calendarContext.calendarActivityRanges(annualMaximum);
     for (let visitorCount = 0; visitorCount <= annualMaximum; visitorCount++) {

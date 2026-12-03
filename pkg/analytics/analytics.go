@@ -17,6 +17,7 @@ type Event struct {
 	Replay          []ReplayEvent   `json:"replay,omitempty"`
 	ReplayRecording bool            `json:"replay_recording,omitempty"`
 	ReplayAllowed   bool            `json:"-"`
+	Administrator   bool            `json:"-"`
 	Change          *PageChange     `json:"-"`
 	Location        VisitorLocation `json:"-"`
 	Version         int             `json:"version,omitempty"`
@@ -275,7 +276,7 @@ func increment(counters map[string]int, label string) {
 
 func (site *Site) Record(event Event, now time.Time, limit int64) bool {
 	if event.Version == 2 {
-		return site.recordConversion(event, now, limit)
+		return site.RecordConversion(event, now, limit) == ""
 	}
 	if site.Conversion != nil {
 		site.Conversion.Incomplete = true
