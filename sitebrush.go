@@ -294,6 +294,7 @@ type App struct {
 	analyticsLosses                chan string
 	browserAnalytics               chan browserAnalyticsEnvelope
 	analyticsConnections           chan struct{}
+	analyticsHTTPConnections       chan struct{}
 	geoIP                          *geoip.Resolver
 	tlsHandshakeNoiseEvents        chan tlsHandshakeNoiseEvent
 	tlsHandshakeNoiseOverflow      chan struct{}
@@ -5634,7 +5635,8 @@ func (a *App) startAnalyticsWorkers(ctx context.Context) {
 	}
 	a.analyticsQuotaRequests = make(chan browserstats.DiskQuotaRequest, 16)
 	quotaDone := make(chan struct{})
-	go a.runAnalyticsDiskQuota(a.analyticsQuotaRequests, ctx.Done(), quotaDone)
+	quotaStop := make(chan struct{})
+	go a.runAnalyticsDiskQuota(a.analyticsQuotaRequests, quotaStop, quotaDone)
 	a.securityAnalytics = make(chan siteAnalyticsEvent, 1024)
 	a.securityLosses = make(chan string, 64)
 	a.analyticsShutdownRequested = ctx.Done()
@@ -5654,6 +5656,7 @@ func (a *App) startAnalyticsWorkers(ctx context.Context) {
 		<-ctx.Done()
 		<-browserFinished
 		<-securityFinished
+		close(quotaStop)
 		<-quotaDone
 	}()
 }
@@ -5987,13 +5990,15 @@ func (a *App) browserAnalyticsSocket(w http.ResponseWriter, r *http.Request) {
 			if event.Version == 2 {
 				event.ReplayAllowed = browserstats.ReplaySampled(event.Session, preferences)
 				if !a.prepareConversionEvent(&event, r) {
-					return
+					acknowledgeBrowserAnalytics(browserAnalyticsEnvelope{event: event, reply: receipts, stop: sessionStop}, "filtered_client")
+					continue
 				}
 				select {
 				case a.browserAnalytics <- browserAnalyticsEnvelope{domain: domain, event: event, received: now, reply: receipts, stop: sessionStop}:
 				default:
 					a.markAnalyticsLoss(domain)
-					return
+					acknowledgeBrowserAnalytics(browserAnalyticsEnvelope{event: event, reply: receipts, stop: sessionStop}, "pending_queue_full")
+					continue
 				}
 				if !rulesSent {
 					select {
@@ -6125,33 +6130,45 @@ func (a *App) browserAnalyticsStorage(jobs <-chan browserAnalyticsStorageJob, re
 			if !open {
 				return
 			}
-			started := time.Now()
 			var err error
 			if job.load {
 				job.state = browserstats.New(time.Now().UTC())
 				boundary, cancel := context.WithTimeout(contextWithDomain(storageContext, job.domain), 5*time.Second)
-				loaded := a.analyticsStorageExchange(browserstats.StorageRequest{Operation: browserstats.LoadHistory, Domain: job.domain, Limit: job.limit, Stop: boundary.Done()})
+				loaded := a.analyticsStorageExchange(browserstats.StorageRequest{Operation: browserstats.LoadHistory, Domain: job.domain, Limit: 6 << 20, Stop: boundary.Done()})
 				cancel()
 				err = loaded.Err
 				if errors.Is(err, sql.ErrNoRows) {
 					err = nil
 				} else if err == nil {
+					started := time.Now()
 					err = json.Unmarshal([]byte(loaded.Text), job.state)
+					budget.RecordBounded(started, time.Second)
 				}
-				if goals, goalErr := a.readAnalyticsGoals(job.domain); goalErr == nil {
-					job.state.Goals = goals
+				if err == nil {
+					if goals, goalErr := a.readAnalyticsGoals(job.domain); goalErr == nil {
+						job.state.Goals = goals
+					}
+					started := time.Now()
+					job.state.Prune(time.Now().UTC())
+					budget.RecordBounded(started, time.Second)
+					if job.state.Used > job.limit {
+						err = errors.New("restored browser details exceed memory budget")
+					}
 				}
-				job.state.Prune(time.Now().UTC())
-				if err == nil && job.state.Used > job.limit {
-					err = errors.New("restored browser history exceeds memory budget")
+				if err != nil {
+					job.state = nil
 				}
 			} else {
 				if goals, goalErr := a.readAnalyticsGoals(job.domain); goalErr == nil {
 					job.state.Goals = goals
 				}
 				// This worker owns the state until compact snapshots have been prepared.
+				started := time.Now()
 				job.state.Prune(time.Now().UTC())
+				budget.RecordBounded(started, time.Second)
+				a.enrichBrowserVisitorLocations(job.state, stop)
 				a.captureAnalyticsReplayPages(job.domain, job.state, stop)
+				started = time.Now()
 				snapshot, marshalErr := json.Marshal(job.state)
 				reports := map[string]browserstats.Report{}
 				for _, days := range []int{1, 7, 30, 90} {
@@ -6161,6 +6178,7 @@ func (a *App) browserAnalyticsStorage(jobs <-chan browserAnalyticsStorageJob, re
 				now := time.Now().UTC()
 				yesterday := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC).Add(-time.Nanosecond)
 				archiveJSON, archiveErr := json.Marshal(map[string]browserstats.Report{now.Format("2006-01-02"): job.state.Report(now, 1), yesterday.Format("2006-01-02"): job.state.Report(yesterday, 1)})
+				budget.RecordBounded(started, time.Second)
 				err = errors.Join(marshalErr, reportErr, archiveErr)
 				if err == nil {
 					// The state returns before SQL starts; subsequent observations never wait
@@ -6198,7 +6216,6 @@ func (a *App) browserAnalyticsStorage(jobs <-chan browserAnalyticsStorageJob, re
 					}
 				}
 			}
-			budget.Record(started)
 			select {
 			case results <- browserAnalyticsStorageResult{domain: job.domain, state: job.state, err: err, saved: !job.load && job.state == nil}:
 			case <-stop:
@@ -6240,11 +6257,119 @@ func (a *App) saveBrowserAnalyticsSnapshot(ctx context.Context, domain, snapshot
 	return a.analyticsStorageExchange(browserstats.StorageRequest{Operation: browserstats.SaveBrowser, Domain: domain, State: snapshot, Report: reports, Stop: ctx.Done()}).Err
 }
 
+// The compact visit writer owns its batch and resolves aliases off the
+// collector loop. The optional snapshot cache cannot delay a visit receipt.
+func (a *App) writeBrowserAudience(input <-chan browserAnalyticsEnvelope, details chan<- browserAnalyticsEnvelope, stop <-chan struct{}) {
+	boundary, cancelBoundary := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	defer close(done)
+	defer cancelBoundary()
+	go func() {
+		select {
+		case <-stop:
+			cancelBoundary()
+		case <-done:
+		}
+	}()
+	resolutions := map[string]analyticsDomainResolution{}
+	for {
+		var first browserAnalyticsEnvelope
+		select {
+		case <-stop:
+			return
+		case envelope, open := <-input:
+			if !open {
+				return
+			}
+			first = envelope
+		}
+		batch := []browserAnalyticsEnvelope{first}
+		batchWindow := time.NewTimer(25 * time.Millisecond)
+	gather:
+		for len(batch) < 32 {
+			select {
+			case <-stop:
+				batchWindow.Stop()
+				return
+			case <-batchWindow.C:
+				break gather
+			case envelope, open := <-input:
+				if !open {
+					break gather
+				}
+				batch = append(batch, envelope)
+			}
+		}
+		batchWindow.Stop()
+		domains := make([]string, 0, len(batch))
+		byDomain := make(map[string][]browserAnalyticsEnvelope)
+		for _, envelope := range batch {
+			domain := a.resolveAnalyticsDomain(envelope.domain, resolutions)
+			if domain == "" {
+				acknowledgeBrowserAnalytics(envelope, "site_unavailable")
+				continue
+			}
+			envelope.domain = domain
+			if len(byDomain[domain]) == 0 {
+				domains = append(domains, domain)
+			}
+			byDomain[domain] = append(byDomain[domain], envelope)
+		}
+		for _, domain := range domains {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			observations := byDomain[domain]
+			visits := make([]browserstats.AudienceBatch, len(observations))
+			for index, envelope := range observations {
+				visits[index] = browserstats.NewAudienceBatch(envelope.event, envelope.received)
+			}
+			writeBoundary, cancel := context.WithTimeout(boundary, 2*time.Second)
+			result := a.analyticsStorageExchange(browserstats.StorageRequest{Operation: browserstats.SaveAudience, Domain: domain, Audience: visits, Stop: writeBoundary.Done()})
+			cancel()
+			if result.Err != nil || len(result.Audience) != len(observations) {
+				for _, envelope := range observations {
+					acknowledgeBrowserAnalytics(envelope, "storage_unavailable")
+				}
+				a.markAnalyticsLoss(domain)
+				// One message per failed batch, without visitor identifiers.
+				log.Printf("browser analytics visit write failed domain=%q: %v", domain, result.Err)
+				continue
+			}
+			for index, envelope := range observations {
+				receipt := result.Audience[index]
+				acknowledgeBrowserAnalytics(envelope, receipt.Reason)
+				if receipt.Reason != "" || receipt.Duplicate {
+					continue
+				}
+				envelope.reply, envelope.stop = nil, nil
+				select {
+				case details <- envelope:
+				default:
+					a.markAnalyticsLoss(domain)
+				}
+			}
+		}
+	}
+}
+
 func (a *App) runBrowserAnalytics(stopRequested <-chan struct{}) {
 	jobs := make(chan browserAnalyticsStorageJob, 2)
 	results := make(chan browserAnalyticsStorageResult, 2)
+	visits := make(chan browserAnalyticsEnvelope, 64)
+	details := make(chan browserAnalyticsEnvelope, 64)
+	visitsDone := make(chan struct{})
 	stop := make(chan struct{})
-	defer close(stop)
+	go func() {
+		defer close(visitsDone)
+		a.writeBrowserAudience(visits, details, stop)
+	}()
+	defer func() {
+		close(stop)
+		<-visitsDone
+	}()
 	go a.browserAnalyticsStorage(jobs, results, stop)
 	go a.browserAnalyticsStorage(jobs, results, stop)
 	var budget workbudget.Budget
@@ -6290,7 +6415,6 @@ func (a *App) runBrowserAnalytics(stopRequested <-chan struct{}) {
 			acknowledgeBrowserAnalytics(envelope, "")
 			return
 		}
-		a.enrichConversionLocation(slot.state, &envelope.event, envelope.received, stopRequested)
 		slot.state.ProcessingLagMS = max(0, time.Since(envelope.received).Milliseconds())
 		slot.state.QueuePercent = len(a.browserAnalytics) * 100 / max(1, cap(a.browserAnalytics))
 		var reason string
@@ -6301,11 +6425,13 @@ func (a *App) runBrowserAnalytics(stopRequested <-chan struct{}) {
 		}
 		if reason != "" {
 			slot.lost = slot.lost || slot.state.Incomplete
+			slot.state.LastLossReason = reason
 		}
 		acknowledgeBrowserAnalytics(envelope, reason)
 	}
 	applyResult := func(result browserAnalyticsStorageResult) {
-		defer budget.Record(time.Now())
+		started := time.Now()
+		defer func() { budget.RecordBounded(started, 250*time.Millisecond) }()
 		slot := slots[result.domain]
 		if slot == nil {
 			return
@@ -6314,6 +6440,9 @@ func (a *App) runBrowserAnalytics(stopRequested <-chan struct{}) {
 			slot.saving = false
 			if result.err != nil {
 				log.Printf("browser analytics save failed domain=%q: %v", result.domain, result.err)
+				if slot.state != nil {
+					slot.state.LastLossReason = "snapshot_write_failed"
+				}
 				slot.lost = true
 				slot.dirty = true
 			}
@@ -6348,19 +6477,19 @@ func (a *App) runBrowserAnalytics(stopRequested <-chan struct{}) {
 	// Draining shutdown uses the same admission path as normal consumption. A
 	// queued first visit must create its slot before it can be persisted.
 	admit := func(envelope browserAnalyticsEnvelope) bool {
-		defer budget.Record(time.Now())
-		envelope.domain = a.resolveAnalyticsDomain(envelope.domain, resolutions)
+		started := time.Now()
+		defer func() { budget.RecordBounded(started, 250*time.Millisecond) }()
+		if envelope.event.Version != 2 || envelope.event.Change != nil {
+			envelope.domain = a.resolveAnalyticsDomain(envelope.domain, resolutions)
+		}
 		if envelope.domain == "" {
 			return false
 		}
 		slot := slots[envelope.domain]
 		if slot == nil {
 			if len(slots) >= 8 {
-				for domain, candidate := range slots {
-					if !candidate.busy && !candidate.saving && !candidate.dirty {
-						delete(slots, domain)
-						break
-					}
+				if domain := oldestCleanBrowserAnalyticsSlot(slots); domain != "" {
+					delete(slots, domain)
 				}
 				if len(slots) >= 8 {
 					a.markAnalyticsLoss(envelope.domain)
@@ -6382,6 +6511,19 @@ func (a *App) runBrowserAnalytics(stopRequested <-chan struct{}) {
 		return true
 	}
 
+	submit := func(envelope browserAnalyticsEnvelope) {
+		if envelope.event.Version != 2 || envelope.event.Change != nil {
+			admit(envelope)
+			return
+		}
+		select {
+		case visits <- envelope:
+		default:
+			acknowledgeBrowserAnalytics(envelope, "pending_queue_full")
+			a.markAnalyticsLoss(envelope.domain)
+		}
+	}
+
 	for {
 		budget.Wait(stopRequested)
 		select {
@@ -6390,7 +6532,16 @@ func (a *App) runBrowserAnalytics(stopRequested <-chan struct{}) {
 			defer deadline.Stop()
 			for len(a.browserAnalytics) > 0 {
 				envelope := <-a.browserAnalytics
-				admit(envelope)
+				submit(envelope)
+			}
+			close(visits)
+			select {
+			case <-deadline.C:
+				return
+			case <-visitsDone:
+			}
+			for len(details) > 0 {
+				admit(<-details)
 			}
 			for {
 				var outbound chan browserAnalyticsStorageJob
@@ -6435,10 +6586,10 @@ func (a *App) runBrowserAnalytics(stopRequested <-chan struct{}) {
 			} else if len(lostDomains) < 64 {
 				lostDomains[domain] = true
 			}
+		case envelope := <-details:
+			admit(envelope)
 		case envelope := <-a.browserAnalytics:
-			if !admit(envelope) {
-				continue
-			}
+			submit(envelope)
 			processed++
 			if processed%128 == 0 {
 				select {
@@ -6471,11 +6622,8 @@ func (a *App) runBrowserAnalytics(stopRequested <-chan struct{}) {
 					lastMaintenance = now
 				} else {
 					if len(slots) >= 8 {
-						for candidateDomain, candidate := range slots {
-							if !candidate.busy && !candidate.saving && !candidate.dirty {
-								delete(slots, candidateDomain)
-								break
-							}
+						if candidate := oldestCleanBrowserAnalyticsSlot(slots); candidate != "" {
+							delete(slots, candidate)
 						}
 					}
 					if len(slots) < 8 {
@@ -6495,9 +6643,6 @@ func (a *App) runBrowserAnalytics(stopRequested <-chan struct{}) {
 			allScheduled := true
 			for _, slot := range slots {
 				if slot.state != nil && !slot.busy {
-					if slot.state.Conversion != nil {
-						slot.dirty = true
-					}
 					for _, session := range slot.state.Experience.Recent {
 						if !session.Complete && now.Sub(session.Last) > 30*time.Minute {
 							slot.dirty = true
@@ -6924,6 +7069,27 @@ func securityBlockReasonFirstObservation(block httpsecurity.SecurityBlock, reaso
 
 // IP addresses support the requested visitor map, never identity generation.
 // GeoIP lookup happens in the analytics process, away from public page delivery.
+func (a *App) enrichBrowserVisitorLocations(state *browserstats.Site, stop <-chan struct{}) {
+	if a.geoIP == nil || state.Conversion == nil || len(a.browserAnalytics) > cap(a.browserAnalytics)/4 {
+		return
+	}
+	now := time.Now().UTC()
+	remaining := 16
+	for identity, visitor := range state.Conversion.Visitors {
+		if visitor.Location.Address == "" || visitor.Location.Known || now.Sub(visitor.Location.CheckedAt) < time.Minute {
+			continue
+		}
+		event := browserstats.Event{Version: 2, Visitor: identity, Address: visitor.Location.Address}
+		a.enrichConversionLocation(state, &event, now, stop)
+		event.Location.Last = visitor.Location.Last
+		visitor.Location = event.Location
+		remaining--
+		if remaining == 0 {
+			return
+		}
+	}
+}
+
 func (a *App) enrichConversionLocation(state *browserstats.Site, event *browserstats.Event, now time.Time, stop <-chan struct{}) {
 	if event.Version != 2 || event.Address == "" {
 		return
@@ -7104,7 +7270,7 @@ func analyticsGoalsJSON(goals []browserstats.Goal) string {
 // Beacon is a compatibility adapter into the same bounded channel as WebSocket.
 func (a *App) browserAnalyticsBeacon(w http.ResponseWriter, r *http.Request) {
 	origin, err := url.Parse(r.Header.Get("Origin"))
-	if err != nil || origin.Host != r.Host || origin.Scheme != requestScheme(r) || a.browserAnalytics == nil {
+	if err != nil || origin.Host != r.Host || origin.Scheme != requestScheme(r) || origin.User != nil || origin.Path != "" || a.browserAnalytics == nil {
 		http.Error(w, "invalid analytics origin", http.StatusForbidden)
 		return
 	}
@@ -7121,16 +7287,49 @@ func (a *App) browserAnalyticsBeacon(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !a.prepareConversionEvent(&event, r) {
-		w.WriteHeader(http.StatusNoContent)
+		http.Error(w, "filtered_client", http.StatusUnprocessableEntity)
 		return
 	}
-	select {
-	case a.browserAnalytics <- browserAnalyticsEnvelope{domain: a.analyticsEventDomain(r, ""), event: event, received: time.Now().UTC()}:
-		w.WriteHeader(http.StatusNoContent)
-	default:
-		a.markAnalyticsLoss(a.analyticsEventDomain(r, ""))
-		http.Error(w, "analytics busy", http.StatusServiceUnavailable)
+	if a.analyticsHTTPConnections != nil {
+		select {
+		case a.analyticsHTTPConnections <- struct{}{}:
+			defer func() { <-a.analyticsHTTPConnections }()
+		default:
+			writeBrowserAnalyticsRetry(w, "pending_queue_full")
+			return
+		}
 	}
+	reply := make(chan browserAnalyticsReceipt, 1)
+	domain := a.analyticsEventDomain(r, "")
+	select {
+	case a.browserAnalytics <- browserAnalyticsEnvelope{domain: domain, event: event, received: time.Now().UTC(), reply: reply, stop: r.Context().Done()}:
+	default:
+		a.markAnalyticsLoss(domain)
+		writeBrowserAnalyticsRetry(w, "pending_queue_full")
+		return
+	}
+	deadline := time.NewTimer(3 * time.Second)
+	defer deadline.Stop()
+	select {
+	case <-r.Context().Done():
+		return
+	case <-deadline.C:
+		writeBrowserAnalyticsRetry(w, "ack_timeout")
+	case receipt := <-reply:
+		switch receipt.Reason {
+		case "":
+			w.WriteHeader(http.StatusNoContent)
+		case "view_sequence", "filtered_client":
+			http.Error(w, receipt.Reason, http.StatusUnprocessableEntity)
+		default:
+			writeBrowserAnalyticsRetry(w, receipt.Reason)
+		}
+	}
+}
+
+func writeBrowserAnalyticsRetry(w http.ResponseWriter, reason string) {
+	w.Header().Set("Retry-After", "1")
+	http.Error(w, reason, http.StatusServiceUnavailable)
 }
 func (a *App) prepareConversionEvent(event *browserstats.Event, r *http.Request) bool {
 	if event.Referrer == "" {
@@ -7650,7 +7849,7 @@ func (a *App) browserAnalyticsView(r *http.Request, domain string) browserAnalyt
 		days = 7
 	}
 	dashboard := browserAnalyticsDashboard{Days: days}
-	result := a.analyticsStorageExchange(browserstats.StorageRequest{Operation: browserstats.ReadBrowserReport, Domain: domain, Stop: r.Context().Done()})
+	result := a.analyticsStorageExchange(browserstats.StorageRequest{Operation: browserstats.ReadBrowserReport, Domain: domain, Days: days, Stop: r.Context().Done()})
 	if result.Err != nil {
 		dashboard.Error = !errors.Is(result.Err, sql.ErrNoRows)
 		if dashboard.Error {
@@ -7746,9 +7945,26 @@ func analyticsConfiguredMemoryLimit() int64 {
 	}
 	return megabytes * 1024 * 1024
 }
+func oldestCleanBrowserAnalyticsSlot(slots map[string]*browserAnalyticsSlot) string {
+	var oldest string
+	var lastSeen time.Time
+	for domain, slot := range slots {
+		if slot.busy || slot.saving || slot.dirty {
+			continue
+		}
+		if oldest == "" || slot.lastSeen.Before(lastSeen) || slot.lastSeen.Equal(lastSeen) && domain < oldest {
+			oldest, lastSeen = domain, slot.lastSeen
+		}
+	}
+	return oldest
+}
+
 func browserAnalyticsStateForSave(slot *browserAnalyticsSlot) *browserstats.Site {
 	if slot.lost {
 		slot.state.Incomplete = true
+		if slot.state.LastLossReason == "" {
+			slot.state.LastLossReason = "observation_lost"
+		}
 		slot.lost = false
 	}
 	return slot.state
@@ -11603,7 +11819,7 @@ func runSitebrushServer(ctx context.Context, config serverRunConfig) error {
 	}
 	var siteDatabaseRouter *perSiteDBRouter
 	aiCapabilityStatePath := filepath.Join(storageRealRoot, "security", "ai-capabilities.json")
-	application := &App{storagePath: effectiveStoragePath, storageRealRoot: storageRealRoot, dbPath: effectiveDBPath, debug: config.Debug, desktopMode: config.DesktopMode, nativeFileDialog: desktop.NativeFileDialogSupported(), grabTracker: newGrabProgressTracker(), grabCancels: newGrabCancelTracker(), trialPreviews: newPublicTrialPreviewStore(), paidTrialSlots: make(chan struct{}, 2), publishTracker: newPublishProgressTracker(), analyticsEvents: make(chan siteAnalyticsEvent, 1024), analyticsLosses: make(chan string, 64), browserAnalyticsLosses: make(chan string, 64), browserAnalytics: make(chan browserAnalyticsEnvelope, 512), analyticsConnections: make(chan struct{}, publicsite.VisitorAnalyticsLimit), aiCapabilities: nil}
+	application := &App{storagePath: effectiveStoragePath, storageRealRoot: storageRealRoot, dbPath: effectiveDBPath, debug: config.Debug, desktopMode: config.DesktopMode, nativeFileDialog: desktop.NativeFileDialogSupported(), grabTracker: newGrabProgressTracker(), grabCancels: newGrabCancelTracker(), trialPreviews: newPublicTrialPreviewStore(), paidTrialSlots: make(chan struct{}, 2), publishTracker: newPublishProgressTracker(), analyticsEvents: make(chan siteAnalyticsEvent, 1024), analyticsLosses: make(chan string, 64), browserAnalyticsLosses: make(chan string, 64), browserAnalytics: make(chan browserAnalyticsEnvelope, 512), analyticsConnections: make(chan struct{}, publicsite.VisitorAnalyticsLimit), analyticsHTTPConnections: make(chan struct{}, publicsite.VisitorAnalyticsLimit), aiCapabilities: nil}
 	application.requestTimings = startRequestTimingCounters(config.RequestTimings || config.Profiler, config.RequestTimings, ctx.Done(), "application")
 	application.profiler = profilerSession
 	profilerSession.SetTimings(application.requestTimings)
@@ -19510,7 +19726,7 @@ func (a *App) aiAnalyticsEndpoint(w http.ResponseWriter, r *http.Request, domain
 		_ = json.NewEncoder(w).Encode(browserstats.AISecurityView(state.Report(now, days), domain, now, days, available, limit, offset))
 		return
 	}
-	response := a.analyticsStorageExchange(browserstats.StorageRequest{Operation: browserstats.ReadBrowserReport, Domain: domain, Stop: r.Context().Done()})
+	response := a.analyticsStorageExchange(browserstats.StorageRequest{Operation: browserstats.ReadBrowserReport, Domain: domain, Days: days, Stop: r.Context().Done()})
 	if response.Err != nil && !errors.Is(response.Err, sql.ErrNoRows) {
 		http.Error(w, "analytics temporarily unavailable", http.StatusServiceUnavailable)
 		return

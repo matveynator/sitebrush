@@ -668,7 +668,7 @@ func TestDesktopArtifactBuildOrchestrationWithStubCommands(t *testing.T) {
 	writeCommandStub(t, commandDirectory, "sips", `previous=""; for argument in "$@"; do if [ "$previous" = "--out" ]; then printf icon > "$argument"; fi; previous="$argument"; done`)
 	writeCommandStub(t, commandDirectory, "iconutil", `previous=""; for argument in "$@"; do if [ "$previous" = "-o" ]; then printf icon > "$argument"; fi; previous="$argument"; done`)
 	writeCommandStub(t, commandDirectory, "hdiutil", `for argument in "$@"; do last="$argument"; done; printf dmg > "$last"`)
-	writeCommandStub(t, commandDirectory, "ln", `exit 0`)
+	writeCommandStub(t, commandDirectory, "codesign", `case "$1" in --force|--verify) exit 0;; *) exit 98;; esac`)
 	t.Setenv("PATH", commandDirectory)
 
 	root := t.TempDir()

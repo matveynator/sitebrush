@@ -33,6 +33,7 @@ const (
 	ReadPreferences
 	SavePreferences
 	InitializeConfiguration
+	SaveAudience
 )
 
 type StorageRequest struct {
@@ -41,6 +42,8 @@ type StorageRequest struct {
 	State      string
 	Report     string
 	Archive    string
+	Audience   []AudienceBatch
+	Days       int
 	Limit      int64
 	Stop       <-chan struct{}
 	Quota      chan<- DiskQuotaRequest
@@ -49,9 +52,10 @@ type StorageRequest struct {
 	abandoned  <-chan struct{}
 }
 type StorageResult struct {
-	Text  string
-	Err   error
-	Bytes int64
+	Text     string
+	Err      error
+	Bytes    int64
+	Audience []AudienceReceipt
 }
 type Repository interface {
 	Exchange(StorageRequest) StorageResult
@@ -307,7 +311,7 @@ func (store *Store) executeWithDatabase(directory string, request StorageRequest
 		return StorageResult{Err: errors.New("unsafe analytics database")}
 	}
 	_, databaseErr := os.Stat(databasePath)
-	mutating := os.IsNotExist(databaseErr) || request.Operation == SaveBrowser || request.Operation == SaveSecurity || request.Operation == SaveConfiguration || request.Operation == InitializeConfiguration || request.Operation == SavePreferences || request.Operation == SaveTechnical
+	mutating := os.IsNotExist(databaseErr) || request.Operation == SaveBrowser || request.Operation == SaveAudience || request.Operation == SaveSecurity || request.Operation == SaveConfiguration || request.Operation == InitializeConfiguration || request.Operation == SavePreferences || request.Operation == SaveTechnical
 	if request.Quota != nil {
 		defer func() {
 			if actual, actualErr := directoryBytes(directory); actualErr == nil {
@@ -394,9 +398,17 @@ func (store *Store) executeWithDatabase(directory string, request StorageRequest
 		kind = "preferences"
 	}
 	switch request.Operation {
+	case SaveAudience:
+		return saveAudience(boundary, database, request.Audience)
 	case LoadHistory, ReadBrowserReport, ReadTechnicalReport, ReadSecurity, ReadConfiguration, ReadPreferences:
 		var size int64
 		if err := database.QueryRowContext(boundary, `SELECT LENGTH(body) FROM checkpoints WHERE kind=?`, kind).Scan(&size); err != nil {
+			if kind == "browser-report" && errors.Is(err, sql.ErrNoRows) {
+				body, reportErr := reportWithAudience(boundary, database, "", request.Days)
+				if body != "" || reportErr != nil {
+					return StorageResult{Text: body, Err: reportErr}
+				}
+			}
 			return StorageResult{Err: err}
 		}
 		maximum := request.Limit
@@ -419,6 +431,9 @@ func (store *Store) executeWithDatabase(directory string, request StorageRequest
 				}
 				body = cleaned
 			}
+		}
+		if kind == "browser-report" && err == nil {
+			body, err = reportWithAudience(boundary, database, body, request.Days)
 		}
 		return StorageResult{Text: body, Err: err}
 	case SavePreferences:
@@ -478,7 +493,11 @@ func (store *Store) executeWithDatabase(directory string, request StorageRequest
 		}
 		hour := time.Now().UTC().Format("2006-01-02T15")
 		if request.Archive != "" && archivedHour[request.Domain] != hour {
-			if err := writeDailyArchive(directory, request.Archive, time.Now().UTC()); err != nil {
+			archive, err := archiveWithAudience(boundary, database, request.Archive)
+			if err != nil {
+				return StorageResult{Err: err}
+			}
+			if err := writeDailyArchive(directory, archive, time.Now().UTC()); err != nil {
 				return StorageResult{Err: err}
 			}
 			if len(archivedHour) >= 4096 {

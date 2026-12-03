@@ -132,6 +132,7 @@
     const analyticsScript = document.createElement('script');
     analyticsScript.src = '/p/static/analytics.js' + (loaderScript ? new URL(loaderScript.src).search : '');
     analyticsScript.async = true;
+    analyticsScript.fetchPriority = 'low';
     analyticsScript.dataset.sitebrushOwned = 'true';
     analyticsScript.dataset.analyticsLayout = loaderScript ? loaderScript.dataset.analyticsLayout || '' : '';
     analyticsScript.onerror = function reportAnalyticsFailure() { console.debug('SiteBrush analytics is unavailable'); };
@@ -141,6 +142,6 @@
     if ('requestIdleCallback' in window) window.requestIdleCallback(loadAnalytics, {timeout: 1500});
     else window.setTimeout(loadAnalytics, 100);
   }
-  if (document.readyState === 'complete') scheduleAnalytics();
-  else window.addEventListener('load', scheduleAnalytics, {once: true});
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', scheduleAnalytics, {once: true});
+  else scheduleAnalytics();
 })();

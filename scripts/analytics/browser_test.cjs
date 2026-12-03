@@ -97,9 +97,25 @@ assert.ok(['chromium','webkit'].includes(browserEngine),'Unsupported browser eng
   const visitorPage = await visitorContext.newPage();
   const sentFrames = []; let replayConfigured, batchAcknowledged; const configured=new Promise(resolve=>{replayConfigured=resolve;}); const acknowledged=new Promise(resolve=>{batchAcknowledged=resolve;});
   visitorPage.on('websocket',socket=>{socket.on('framesent',frame=>{sentFrames.push(JSON.parse(frame.payload));});socket.on('framereceived',frame=>{const response=JSON.parse(frame.payload);if(response.operation==='rules'&&response.replay.enabled)replayConfigured();if(response.operation==='ack'&&response.accepted)batchAcknowledged();});});
-  await visitorPage.goto(process.env.SITEBRUSH_ANALYTICS_URL+'/?utm_source=github&token=url-secret');
-  await visitorPage.waitForFunction(()=>!!window.SiteBrushAnalytics);
-  await configured; await acknowledged;
+  let releaseImage;
+  const imageHeld = new Promise(resolve => { releaseImage = resolve; });
+  await visitorPage.route('**/slow-analytics-fixture.png', async image => {
+   await imageHeld;
+   await image.fulfill({status: 204});
+  });
+  await visitorPage.route('**/?utm_source=github&token=url-secret', async navigation => {
+   const response = await navigation.fetch();
+   const html = await response.text();
+   await navigation.fulfill({response, body: html.replace('</body>', '<img src="/slow-analytics-fixture.png" alt=""></body>')});
+  });
+  try {
+   await visitorPage.goto(process.env.SITEBRUSH_ANALYTICS_URL+'/?utm_source=github&token=url-secret', {waitUntil:'domcontentloaded'});
+   await visitorPage.waitForFunction(()=>!!window.SiteBrushAnalytics);
+   await configured; await acknowledged;
+   assert.equal(await visitorPage.evaluate(()=>document.readyState),'interactive','a slow resource delayed visit acknowledgement');
+  } finally {
+   releaseImage();
+  }
   await visitorPage.locator('#name').fill('visitor-secret');
   await visitorPage.locator('#plan').selectOption('pro');
   await visitorPage.locator('#password').fill('password-secret');

@@ -85,6 +85,7 @@ type FormObservation struct {
 }
 type ConversionState struct {
 	AudienceSince     time.Time
+	PrunedDay         string `json:",omitempty"`
 	Replay            *ReplayState
 	Changes           []PageChange
 	Version           int
@@ -341,7 +342,7 @@ func (site *Site) RecordConversion(event Event, now time.Time, limit int64) Conv
 		state.Incomplete = true
 		site.Incomplete = true
 	}
-	if dayKey(site.LastEvent) != dayKey(now) {
+	if state.PrunedDay < dayKey(now) {
 		site.pruneConversion(now)
 	}
 	// Admission never discards accepted identities to make room for later traffic.
@@ -705,6 +706,7 @@ func (site *Site) pruneConversion(now time.Time) {
 	if state == nil {
 		return
 	}
+	state.PrunedDay = dayKey(now)
 	for index := range state.Changes {
 		if state.Changes[index].Result == nil && !now.Before(state.Changes[index].At.Add(2*ImpactWindow)) {
 			impact := pageImpact(state, state.Changes[index], now)

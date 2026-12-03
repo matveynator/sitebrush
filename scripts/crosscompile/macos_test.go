@@ -244,7 +244,18 @@ func TestMacOSPackageStageConsumesExistingBinaryWithoutCompilation(t *testing.T)
 	retryMarker := filepath.Join(t.TempDir(), "hdiutil-retried")
 	t.Setenv("SITEBRUSH_TEST_DMG_RETRY_MARKER", retryMarker)
 	writeCommandStub(t, commands, "hdiutil", `previous=""; size=""; for argument in "$@"; do if [ "$previous" = "-size" ]; then size="$argument"; fi; previous="$argument"; destination="$argument"; done; test -n "$size"; if [ ! -f "$SITEBRUSH_TEST_DMG_RETRY_MARKER" ]; then printf attempted > "$SITEBRUSH_TEST_DMG_RETRY_MARKER"; printf 'hdiutil: create failed - Resource busy\n' >&2; exit 1; fi; printf dmg > "$destination"`)
-	writeCommandStub(t, commands, "ln", "exit 0")
+	signRetryMarker := filepath.Join(t.TempDir(), "codesign-retried")
+	t.Setenv("SITEBRUSH_TEST_CODESIGN_RETRY_MARKER", signRetryMarker)
+	writeCommandStub(t, commands, "codesign", `case "$*" in
+		*--sign*--timestamp=none*)
+			if [ ! -f "$SITEBRUSH_TEST_CODESIGN_RETRY_MARKER" ]; then
+				printf attempted > "$SITEBRUSH_TEST_CODESIGN_RETRY_MARKER"
+				printf '%s\n' 'internal error in Code Signing subsystem' >&2
+				exit 1
+			fi;;
+		*--verify*--strict*) exit 0;;
+		*) exit 98;;
+	esac`)
 	t.Setenv("PATH", commands)
 	outputRoot := t.TempDir()
 	desktopDirectory := filepath.Join(outputRoot, "123", "desktop-app")
@@ -262,5 +273,16 @@ func TestMacOSPackageStageConsumesExistingBinaryWithoutCompilation(t *testing.T)
 	}
 	if _, err := os.Stat(retryMarker); err != nil {
 		t.Fatalf("hdiutil busy retry was not attempted: %v", err)
+	}
+	if _, err := os.Stat(signRetryMarker); err != nil {
+		t.Fatalf("codesign internal error retry was not attempted: %v", err)
+	}
+	writeCommandStub(t, commands, "codesign", "exit 97")
+	if _, err := packageMacOSDesktopDMG(desktopDirectory, "sitebrush", filepath.Join(desktopDirectory, "sitebrush_darwin_universal_desktop"), "123"); err == nil || !strings.Contains(err.Error(), "ad-hoc sign macOS app bundle") {
+		t.Fatalf("expected the failed signature to abort packaging: %v", err)
+	}
+	dmg, err := os.ReadFile(filepath.Join(desktopDirectory, "sitebrush_darwin_universal_desktop.dmg"))
+	if err != nil || string(dmg) != "dmg" {
+		t.Fatalf("failed signing replaced the previous DMG: %q, %v", dmg, err)
 	}
 }

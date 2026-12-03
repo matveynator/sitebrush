@@ -103,6 +103,9 @@ func AIReportView(report Report, domain, operation, page string, available bool,
 			for _, audience := range conversion.PageAudience {
 				views += audience.PageViews
 			}
+			if !report.LastSaved.IsZero() {
+				views = report.Views
+			}
 			result.Summary.PageViews = &views
 		}
 		if conversion.Audience != nil {
