@@ -5212,6 +5212,132 @@ func TestChrootLocationSettingsCreatesDirectoryAndServesIndex(t *testing.T) {
 	if !strings.Contains(response.Body.String(), "<h1>Downloads</h1>") {
 		t.Fatalf("body does not include index.html: %q", response.Body.String())
 	}
+
+	if _, err := rawDB.Exec("UPDATE domain_chroot_locations SET directory_path=? WHERE domain=? AND url_path=?", "/var/lib/sitebrush/storage/chroot/localhost/downloads", "localhost", "/downloads"); err != nil {
+		t.Fatal(err)
+	}
+	if err := application.writePublicPolicy("localhost"); err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := os.ReadFile(publicsite.PolicyPath(application.storagePath, "localhost"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var policy publicsite.Policy
+	if err := json.Unmarshal(encoded, &policy); err != nil {
+		t.Fatal(err)
+	}
+	if len(policy.Chroots) != 1 || policy.Chroots[0].Directory != "downloads" {
+		t.Fatalf("expected a portable directory in the policy: %+v", policy.Chroots)
+	}
+}
+
+func TestPublicChrootServesFilesAfterStorageMove(t *testing.T) {
+	const domain = "downloads.example"
+	const installer = "#!/bin/sh\necho SiteBrush\n"
+	const mount = "/download"
+	root := t.TempDir()
+	stop := make(chan struct{})
+	t.Cleanup(func() { close(stop) })
+	application := &App{storagePath: root, publicBoundary: true}
+	directory := application.chrootLocationDirectoryPath(domain, mount)
+	if err := os.MkdirAll(filepath.Join(directory, "release"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{
+		"install.sh":         installer,
+		"release/index.html": "<h1>Release</h1>",
+		"release/install.sh": installer,
+	} {
+		if err := os.WriteFile(filepath.Join(directory, filepath.FromSlash(name)), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pinnedBody := installer + "# frozen\n"
+	pinnedHash := fmt.Sprintf("%x", sha256.Sum256([]byte(pinnedBody)))
+	pinnedFile := filepath.Join(root, sitefreeze.ObjectPath(domain, pinnedHash))
+	if err := os.MkdirAll(filepath.Dir(pinnedFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pinnedFile, []byte(pinnedBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	application.publicCatalog = publicsite.NewCatalog(root, stop, application.publicRuntimeOptions())
+	if err := application.publicCatalog.SetMemory(true); err != nil {
+		t.Fatal(err)
+	}
+	front := newPublicHTTPFront(application, "chroot-fixture", stop)
+	if err := front.Set("127.0.0.1:1", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := front.PolicyEnabled(); err != nil {
+		t.Fatal(err)
+	}
+	writePolicy := func(t *testing.T, policy publicsite.Policy) {
+		t.Helper()
+		if err := publicsite.Write(root, policy); err != nil {
+			t.Fatal(err)
+		}
+		if err := application.publicCatalog.Reload(domain); err != nil {
+			t.Fatal(err)
+		}
+	}
+	requestFile := func(t *testing.T, method, requestPath, byteRange string, status int, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		request := httptest.NewRequest(method, "https://"+domain+requestPath, nil)
+		if byteRange != "" {
+			request.Header.Set("Range", byteRange)
+		}
+		response := httptest.NewRecorder()
+		front.ServeHTTP(response, request)
+		if response.Code != status || !strings.Contains(response.Body.String(), body) {
+			t.Fatalf("%s %s: status=%d body=%q", method, requestPath, response.Code, response.Body.String())
+		}
+		return response
+	}
+	for _, oldDirectory := range []string{
+		"/var/lib/sitebrush/storage/chroot/downloads.example/download",
+		`C:\SiteBrush\storage\chroot\downloads.example\download`,
+	} {
+		t.Run(oldDirectory, func(t *testing.T) {
+			policy := publicsite.Policy{Domain: domain, Chroots: []publicsite.Chroot{
+				{Path: mount, Directory: oldDirectory},
+				{Path: mount + "/release", Directory: oldDirectory + "/release"},
+				{Path: mount + "/missing", Directory: oldDirectory + "/missing"},
+			}}
+			writePolicy(t, policy)
+			script := mount + "/install.sh"
+			requestFile(t, http.MethodGet, script, "", http.StatusOK, installer)
+			response := requestFile(t, http.MethodHead, script, "", http.StatusOK, "")
+			if response.Body.Len() != 0 || response.Header().Get("Content-Length") != strconv.Itoa(len(installer)) {
+				t.Fatalf("wrong HEAD response: %v, %q", response.Header(), response.Body.String())
+			}
+			response = requestFile(t, http.MethodGet, script, "bytes=0-8", http.StatusPartialContent, "#!/bin/sh")
+			if response.Body.String() != "#!/bin/sh" {
+				t.Fatalf("wrong range response: %q", response.Body.String())
+			}
+			requestFile(t, http.MethodGet, mount+"/", "", http.StatusOK, "install.sh")
+			requestFile(t, http.MethodGet, mount+"/release/", "", http.StatusOK, "<h1>Release</h1>")
+			requestFile(t, http.MethodGet, mount+"/missing/new.sh", "", http.StatusNotFound, "404")
+			if _, err := os.Stat(filepath.Join(directory, "missing")); !os.IsNotExist(err) {
+				t.Fatalf("reading the missing mount changed storage: %v", err)
+			}
+
+			policy.Frozen, policy.Versioned = true, true
+			policy.ChrootVersions = map[string]string{"download/install.sh": pinnedHash}
+			writePolicy(t, policy)
+			requestFile(t, http.MethodGet, script, "", http.StatusOK, pinnedBody)
+			requestFile(t, http.MethodGet, mount+"/release/install.sh", "", http.StatusNotFound, "404")
+		})
+	}
+	t.Run("links", func(t *testing.T) {
+		createTestSymlink(t, "release", filepath.Join(directory, "latest"))
+		createTestSymlink(t, pinnedFile, filepath.Join(directory, "external.sh"))
+		writePolicy(t, publicsite.Policy{Domain: domain, Chroots: []publicsite.Chroot{{Path: mount, Directory: "/old/download"}}})
+		requestFile(t, http.MethodGet, mount+"/latest/install.sh", "", http.StatusOK, installer)
+		requestFile(t, http.MethodGet, mount+"/external.sh", "", http.StatusNotFound, "404")
+	})
 }
 
 func TestDomainSettingsRendersOverviewAndDomainSetup(t *testing.T) {
@@ -15529,13 +15655,22 @@ func TestRemoteIPFirstAdminRequiresTLSAndInstallCode(t *testing.T) {
 	if response.Code != http.StatusForbidden {
 		t.Fatalf("HTTP IP setup status=%d", response.Code)
 	}
-	form.Set("install_code", "000000000000000000000000000000000000000000000000")
+	wrongCode := "000000"
+	if wrongCode == code {
+		wrongCode = "000001"
+	}
+	form.Set("install_code", wrongCode)
 	request = httptest.NewRequest(http.MethodPost, "https://203.0.113.10/?register", strings.NewReader(form.Encode()))
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	response = httptest.NewRecorder()
 	application.setupAdmin(response, request)
 	if response.Code != http.StatusForbidden {
 		t.Fatalf("wrong install code status=%d", response.Code)
+	}
+	for _, required := range []string{`name="install_code"`, `inputmode="numeric"`, `maxlength="6"`, `sitebrush --setup-code`} {
+		if !strings.Contains(response.Body.String(), required) {
+			t.Fatalf("setup form missing %s", required)
+		}
 	}
 	form.Set("install_code", code)
 	request = httptest.NewRequest(http.MethodPost, "https://203.0.113.10/?register", strings.NewReader(form.Encode()))
@@ -15551,6 +15686,35 @@ func TestRemoteIPFirstAdminRequiresTLSAndInstallCode(t *testing.T) {
 	eligible, err = setupCodeEligible(application.storagePath, filepath.Join(application.storagePath, "sitebrush.db"))
 	if err != nil || eligible {
 		t.Fatalf("configured server install code eligibility=%v err=%v", eligible, err)
+	}
+}
+
+func TestFirstAdminSetupInstructionsUseSelectedLocaleAndPort(t *testing.T) {
+	addresses := []net.IP{net.ParseIP("192.0.2.10"), net.ParseIP("2001:db8::10")}
+	keys := []string{"open", "enter", "renew", "fingerprint", "fingerprint_missing", "label", "invalid"}
+	for language, translations := range translationCatalog {
+		for _, key := range keys {
+			if translations["setup_install_"+key] == "" {
+				t.Fatalf("%s is missing the setup translation %q", language, key)
+			}
+		}
+	}
+	translations := translationsForLanguageCode("ru")
+	for _, example := range []struct {
+		port        int
+		ipv4Address string
+		ipv6Address string
+	}{
+		{80, "http://192.0.2.10/?register", "http://[2001:db8::10]/?register"},
+		{8080, "http://192.0.2.10:8080/?register", "http://[2001:db8::10]:8080/?register"},
+	} {
+		var output strings.Builder
+		writeFirstAdminSetup(&output, example.port, addresses, translations, "012345")
+		for _, required := range []string{example.ipv4Address, example.ipv6Address, "012345", "sitebrush --setup-code", "Откройте", "Введите почту"} {
+			if !strings.Contains(output.String(), required) {
+				t.Fatalf("setup instructions missing %q in %q", required, output.String())
+			}
+		}
 	}
 }
 

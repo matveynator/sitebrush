@@ -7,8 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"net/netip"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -868,7 +870,12 @@ func decidePolicy(query Lookup, cached cachedPolicy, serverTrust serverTrustCach
 		}
 	}
 	if decision.Chroot.Path != "" {
-		relative := filepath.ToSlash(filepath.Join(strings.TrimPrefix(decision.Chroot.Directory, "/"), strings.TrimPrefix(strings.TrimPrefix(query.Path, decision.Chroot.Path), "/")))
+		// Old policies recorded an absolute host path. The route has always
+		// defined its directory inside the site's chroot in the settings UI.
+		if !fs.ValidPath(decision.Chroot.Directory) || strings.ContainsAny(decision.Chroot.Directory, "\\:") {
+			decision.Chroot.Directory = strings.TrimPrefix(decision.Chroot.Path, "/")
+		}
+		relative := path.Join(decision.Chroot.Directory, strings.TrimPrefix(strings.TrimPrefix(query.Path, decision.Chroot.Path), "/"))
 		resolved := resolveVersionPath(relative, policy.ChrootAliases)
 		decision.ChrootVersion = policy.ChrootVersions[resolved]
 		decision.ChrootName = filepath.Base(query.Path)

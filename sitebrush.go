@@ -11418,8 +11418,10 @@ func main() {
 	if *updateProbation && !*serverChild {
 		log.Fatal("startup probation requires a supervised child")
 	}
-	if *upgradeMode {
+	setupLanguage := "en"
+	if *upgradeMode || *setupCodeMode {
 		if stored, found := serviceinstall.StoredOptions(); found && ((!flagWasProvided("path") && strings.TrimSpace(*legacyStoragePath) == "") || sameCleanPath(*storagePath, stored.StoragePath) || sameCleanPath(*legacyStoragePath, stored.StoragePath)) {
+			setupLanguage = stored.Language
 			if !flagWasProvided("path") && strings.TrimSpace(*legacyStoragePath) == "" {
 				*storagePath = stored.StoragePath
 			}
@@ -11455,7 +11457,7 @@ func main() {
 			}
 			return
 		}
-		if err := printNewSetupCode(effectiveStoragePath, effectiveDBPath, true); err != nil {
+		if err := printNewSetupCode(effectiveStoragePath, effectiveDBPath, *port, setupLanguage); err != nil {
 			log.Fatal(err)
 		}
 		return
@@ -12813,7 +12815,7 @@ func runServiceInstaller(port, storagePath, dbPath, logFile string) error {
 	}
 	var installCode string
 	installStoragePath := storagePath
-	_, err = serviceinstall.Install(context.Background(), serviceinstall.Options{
+	installation, err := serviceinstall.Install(context.Background(), serviceinstall.Options{
 		Port:        port,
 		StoragePath: storagePath,
 		DBPath:      dbPath,
@@ -12824,24 +12826,22 @@ func runServiceInstaller(port, storagePath, dbPath, logFile string) error {
 		Output:      os.Stdout,
 		PrepareFirstAdminCode: func(selectedStoragePath, selectedDBPath string) error {
 			installStoragePath = selectedStoragePath
-			if _, statErr := os.Stat(selectedDBPath); statErr == nil {
-				return nil
-			} else if !errors.Is(statErr, os.ErrNotExist) {
-				return statErr
+			eligible, err := setupCodeEligible(selectedStoragePath, selectedDBPath)
+			if err != nil || !eligible {
+				return err
 			}
-			code, issueErr := bootstrapcode.Issue(selectedStoragePath, false)
+			code, issueErr := bootstrapcode.Issue(selectedStoragePath, true)
 			installCode = code
 			return issueErr
 		},
 	})
 	if err == nil && installCode != "" {
-		fmt.Fprintf(os.Stdout, "First administrator code (valid for 15 minutes): %s\n", installCode)
-		printFallbackFingerprint(installStoragePath)
+		printFirstAdminSetup(installStoragePath, installation.Port, installation.Language, installCode)
 	}
 	return err
 }
 
-func printNewSetupCode(storagePath, dbPath string, replace bool) error {
+func printNewSetupCode(storagePath, dbPath, port, language string) error {
 	eligible, err := setupCodeEligible(storagePath, dbPath)
 	if err != nil {
 		return err
@@ -12849,15 +12849,11 @@ func printNewSetupCode(storagePath, dbPath string, replace bool) error {
 	if !eligible {
 		return errors.New("first administrator code is unavailable after a site or server owner has been registered")
 	}
-	code, err := bootstrapcode.Issue(storagePath, replace)
+	code, err := bootstrapcode.Issue(storagePath, true)
 	if err != nil {
 		return err
 	}
-	if code == "" {
-		return errors.New("an install code already exists; use -setup-code to replace it")
-	}
-	fmt.Fprintf(os.Stdout, "First administrator code (valid for 15 minutes): %s\n", code)
-	printFallbackFingerprint(storagePath)
+	printFirstAdminSetup(storagePath, port, language, code)
 	return nil
 }
 
@@ -12904,16 +12900,41 @@ func setupCodeEligible(storagePath, dbPath string) (bool, error) {
 	return true, nil
 }
 
-func printFallbackFingerprint(storagePath string) {
+func printFirstAdminSetup(storagePath, rawPorts, language, code string) {
+	ports, err := parseListenPorts(rawPorts)
+	if err != nil {
+		ports.HTTPPort = 80
+	}
+	addresses := serverIPCandidatesWithExternalIP("")
+	if len(addresses) == 0 {
+		addresses = []net.IP{net.IPv4(127, 0, 0, 1)}
+	}
+	translations := translationsForLanguageCode(language)
+	writeFirstAdminSetup(os.Stdout, ports.HTTPPort, addresses, translations, code)
 	for attempt := 0; attempt < 20; attempt++ {
 		fingerprint, err := bootstrapcode.Fingerprint(storagePath)
 		if err == nil {
-			fmt.Fprintf(os.Stdout, "HTTPS fallback certificate SHA-256: %s\n", fingerprint)
+			fmt.Fprintln(os.Stdout, translations["setup_install_fingerprint"], fingerprint)
 			return
 		}
 		time.Sleep(250 * time.Millisecond)
 	}
-	fmt.Fprintln(os.Stdout, "HTTPS fallback certificate is unavailable; inspect it on the server before setup")
+	fmt.Fprintln(os.Stdout, translations["setup_install_fingerprint_missing"])
+}
+
+func writeFirstAdminSetup(output io.Writer, port int, addresses []net.IP, translations map[string]string, code string) {
+	fmt.Fprintln(output)
+	fmt.Fprintln(output, "1.", translations["setup_install_open"])
+	for _, address := range addresses {
+		host := net.JoinHostPort(address.String(), strconv.Itoa(port))
+		if port == 80 {
+			host = strings.TrimSuffix(host, ":80")
+		}
+		fmt.Fprintln(output, "   http://"+host+"/?register")
+	}
+	fmt.Fprintln(output, "2.", translations["setup_install_enter"])
+	fmt.Fprintln(output, "   "+code)
+	fmt.Fprintln(output, translations["setup_install_renew"], "sitebrush --setup-code")
 }
 
 func runServiceUninstaller(port, storagePath, dbPath string) error {
@@ -20853,10 +20874,6 @@ func (a *App) setupAdmin(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "first administrator setup is unavailable", http.StatusForbidden)
 			return
 		}
-		if !bootstrapcode.Verify(a.installCodes, strings.TrimSpace(r.FormValue("install_code")), false, r.Context().Done()) {
-			http.Error(w, "install code is invalid or expired", http.StatusForbidden)
-			return
-		}
 		if a.serverOwnerExists(r.Context()) {
 			http.Error(w, "first administrator setup is unavailable", http.StatusForbidden)
 			return
@@ -20892,6 +20909,11 @@ func (a *App) setupAdmin(w http.ResponseWriter, r *http.Request) {
 			a.renderSetupPage(w, r, domain, email, translations["auth_local_setup"])
 			return
 		}
+		if remoteIPSetup && !bootstrapcode.Verify(a.installCodes, strings.TrimSpace(r.FormValue("install_code")), true, r.Context().Done()) {
+			w.WriteHeader(http.StatusForbidden)
+			a.renderSetupPage(w, r, domain, email, translations["setup_install_invalid"])
+			return
+		}
 		registrationLimit := a.registrationCreationQuota(r.Context())
 		registrationContext := contextWithSiteDatabaseCreation(contextWithDomain(r.Context(), domain))
 		if quotaErr := a.initializeRegistrationQuota(registrationContext, domain, registrationLimit); quotaErr != nil {
@@ -20925,9 +20947,6 @@ func (a *App) setupAdmin(w http.ResponseWriter, r *http.Request) {
 		if count != 1 {
 			http.Error(w, "administrator already exists", http.StatusConflict)
 			return
-		}
-		if remoteIPSetup && !bootstrapcode.Verify(a.installCodes, strings.TrimSpace(r.FormValue("install_code")), true, r.Context().Done()) {
-			log.Print("first administrator created; install code removal failed")
 		}
 		for _, stage := range []string{"user_created", "site_created", "registration_completed"} {
 			a.recordRegistrationAnalyticsForSource(r.Context(), registrationOutcome.FlowID, stage, "")
@@ -56500,18 +56519,7 @@ func (a *App) domainChrootRealRootDir(domain string) (string, error) {
 	if err := a.rejectStorageSymlinkComponents(rootPath); err != nil {
 		return "", err
 	}
-	if err := a.mkdirAllInsideStorage(rootPath, 0o755); err != nil {
-		return "", err
-	}
-	rootAbsPath, err := filepath.Abs(rootPath)
-	if err != nil {
-		return "", err
-	}
-	rootRealPath, err := filepath.EvalSymlinks(rootAbsPath)
-	if err != nil {
-		return rootAbsPath, nil
-	}
-	return rootRealPath, nil
+	return a.existingPathInsideStorage(rootPath)
 }
 
 func (a *App) chrootLocationDirectoryPath(domain, urlPath string) string {
@@ -56571,7 +56579,7 @@ func (a *App) normalizeAndValidateChrootLocationPath(domain, rawDirectoryPath st
 }
 
 func (a *App) listDomainChrootLocations(ctx context.Context, domain string) ([]DomainChrootLocation, error) {
-	rows, err := a.db.QueryContext(ctx, `SELECT url_path,directory_path FROM domain_chroot_locations WHERE domain=? ORDER BY url_path`, domain)
+	rows, err := a.db.QueryContext(ctx, `SELECT url_path FROM domain_chroot_locations WHERE domain=? ORDER BY url_path`, domain)
 	if err != nil {
 		return nil, err
 	}
@@ -56579,24 +56587,21 @@ func (a *App) listDomainChrootLocations(ctx context.Context, domain string) ([]D
 	locationList := make([]DomainChrootLocation, 0)
 	for rows.Next() {
 		var currentLocation DomainChrootLocation
-		if scanErr := rows.Scan(&currentLocation.URLPath, &currentLocation.DirectoryPath); scanErr != nil {
+		if scanErr := rows.Scan(&currentLocation.URLPath); scanErr != nil {
 			return nil, scanErr
 		}
 		currentLocation.URLPath = normalizeChrootLocationURLPath(currentLocation.URLPath)
 		if currentLocation.URLPath == "" {
 			continue
 		}
-		expectedDirectoryPath, err := a.ensureChrootLocationDirectory(domain, currentLocation.URLPath)
-		if err == nil {
-			currentLocation.DirectoryPath = expectedDirectoryPath
-		}
+		currentLocation.DirectoryPath = a.chrootLocationDirectoryPath(domain, currentLocation.URLPath)
 		locationList = append(locationList, currentLocation)
 	}
 	return locationList, rows.Err()
 }
 
 func (a *App) matchDomainChrootLocation(ctx context.Context, domain, requestPath string) (DomainChrootLocation, string, bool) {
-	rows, err := a.db.QueryContext(ctx, `SELECT url_path,directory_path FROM domain_chroot_locations WHERE domain=?`, domain)
+	rows, err := a.db.QueryContext(ctx, `SELECT url_path FROM domain_chroot_locations WHERE domain=?`, domain)
 	if err != nil {
 		return DomainChrootLocation{}, "", false
 	}
@@ -56604,7 +56609,7 @@ func (a *App) matchDomainChrootLocation(ctx context.Context, domain, requestPath
 	locationList := make([]DomainChrootLocation, 0)
 	for rows.Next() {
 		var location DomainChrootLocation
-		if scanErr := rows.Scan(&location.URLPath, &location.DirectoryPath); scanErr != nil {
+		if scanErr := rows.Scan(&location.URLPath); scanErr != nil {
 			continue
 		}
 		location.URLPath = normalizeChrootLocationURLPath(location.URLPath)
@@ -56621,11 +56626,7 @@ func (a *App) matchDomainChrootLocation(ctx context.Context, domain, requestPath
 		if cleanRequestPath != location.URLPath && !strings.HasPrefix(cleanRequestPath, location.URLPath+"/") {
 			continue
 		}
-		expectedDirectoryPath, err := a.ensureChrootLocationDirectory(domain, location.URLPath)
-		if err != nil {
-			continue
-		}
-		location.DirectoryPath = expectedDirectoryPath
+		location.DirectoryPath = a.chrootLocationDirectoryPath(domain, location.URLPath)
 		relativeRequestPath := strings.TrimPrefix(cleanRequestPath, location.URLPath)
 		if relativeRequestPath == "" {
 			relativeRequestPath = "/"
@@ -64599,12 +64600,16 @@ func (a *App) writePublicPolicyWithNotifier(domain string, notify func(string, s
 	}); err != nil {
 		return err
 	}
-	if err = read(`SELECT url_path,directory_path FROM domain_chroot_locations WHERE domain=?`, func(rows *sql.Rows) error {
+	if err = read(`SELECT url_path FROM domain_chroot_locations WHERE domain=?`, func(rows *sql.Rows) error {
 		var location publicsite.Chroot
-		if scanErr := rows.Scan(&location.Path, &location.Directory); scanErr != nil {
+		if scanErr := rows.Scan(&location.Path); scanErr != nil {
 			return scanErr
 		}
 		location.Path = normalizeChrootLocationURLPath(location.Path)
+		if location.Path == "" {
+			return nil
+		}
+		location.Directory = strings.TrimPrefix(location.Path, "/")
 		policy.Chroots = append(policy.Chroots, location)
 		return nil
 	}); err != nil {
@@ -65205,7 +65210,12 @@ func (a *App) servePublicPublished(w http.ResponseWriter, r *http.Request, pause
 			serveContentWithDownloadObservation(w, r, decision.ChrootName, info.ModTime(), info.Size(), file)
 			return true
 		}
-		location := DomainChrootLocation{URLPath: decision.Chroot.Path, DirectoryPath: decision.Chroot.Directory}
+		directory, err := filepath.Localize(decision.Chroot.Directory)
+		if err != nil {
+			http.NotFound(w, r)
+			return true
+		}
+		location := DomainChrootLocation{URLPath: decision.Chroot.Path, DirectoryPath: directory}
 		return a.serveKnownChrootLocation(w, r, domain, pagePath, location, strings.TrimPrefix(pagePath, decision.Chroot.Path))
 	}
 	// Generated discovery documents remain with their database owner when no

@@ -44,7 +44,7 @@ func StoredOptions() (Options, bool) {
 	if !found {
 		return Options{}, false
 	}
-	return Options{Port: metadata.Port, StoragePath: metadata.StoragePath, DBPath: metadata.DBPath, LogFile: metadata.LogFile, BinaryPath: metadata.BinaryPath, WorkingDir: metadata.WorkingDir}, true
+	return Options{Port: metadata.Port, StoragePath: metadata.StoragePath, DBPath: metadata.DBPath, LogFile: metadata.LogFile, BinaryPath: metadata.BinaryPath, WorkingDir: metadata.WorkingDir, Language: metadata.Language}, true
 }
 
 // InstalledUnprivilegedStorage distinguishes a migrated service from older
@@ -68,6 +68,8 @@ type Result struct {
 	BinaryPath  string
 	ServicePath string
 	Commands    []string
+	Port        string
+	Language    string
 }
 
 type commandRunner func(context.Context, string, ...string) (string, error)
@@ -294,6 +296,8 @@ func installWithManager(
 	result.OSVersion = probe.osVersion
 	result.InitSystem = manager.Name
 	result.BinaryPath = plan.BinaryPath
+	result.Port = plan.Options.Port
+	result.Language = options.Language
 	if err := writeMetadata(manager.Name, plan, options.Language); err != nil {
 		return Result{}, err
 	}
