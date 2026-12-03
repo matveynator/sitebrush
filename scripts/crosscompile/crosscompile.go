@@ -1561,40 +1561,36 @@ func linuxDesktopVariant() (string, bool) {
 }
 
 func packageMacOSDesktopDMG(desktopDir, programName, universalBinary, version string) (string, error) {
-	appDir := filepath.Join(desktopDir, programName+".app")
-	if err := os.RemoveAll(appDir); err != nil {
-		return "", err
-	}
-	defer os.RemoveAll(appDir)
-
-	stagingDir, err := os.MkdirTemp(desktopDir, "dmg-staging-")
+	packageDir, err := os.MkdirTemp(desktopDir, "macos-package-")
 	if err != nil {
 		return "", err
 	}
-	defer os.RemoveAll(stagingDir)
+	defer os.RemoveAll(packageDir)
 
-	if err := createMacOSAppBundle(appDir, universalBinary, version); err != nil {
+	// Keep the signed app and work-in-progress image isolated from other builds.
+	stagingDir := filepath.Join(packageDir, "volume")
+	if err := createMacOSAppBundle(filepath.Join(stagingDir, programName+".app"), universalBinary, version); err != nil {
 		return "", err
 	}
-
-	// Keep one staged copy of the app so the runner has room for hdiutil's image.
-	if err := os.Rename(appDir, filepath.Join(stagingDir, filepath.Base(appDir))); err != nil {
-		return "", err
-	}
-	if err := runCommand(desktopDir, "ln", "-s", "/Applications", filepath.Join(stagingDir, "Applications")); err != nil {
+	if err := os.Symlink("/Applications", filepath.Join(stagingDir, "Applications")); err != nil {
 		return "", err
 	}
 
-	dmgPath := filepath.Join(desktopDir, fmt.Sprintf("%s_darwin_universal_desktop.dmg", programName))
-	if err := os.RemoveAll(dmgPath); err != nil {
-		return "", err
-	}
+	imageName := fmt.Sprintf("%s_darwin_universal_desktop.dmg", programName)
+	stagedImage := filepath.Join(packageDir, imageName)
 	imageSizeMiB, err := macOSDMGSizeMiB(stagingDir)
 	if err != nil {
 		return "", err
 	}
-	if err := createMacOSDiskImage(desktopDir, stagingDir, dmgPath, fmt.Sprintf("%s %s", programName, version), imageSizeMiB); err != nil {
+	if err := createMacOSDiskImage(desktopDir, stagingDir, stagedImage, fmt.Sprintf("%s %s", programName, version), imageSizeMiB); err != nil {
 		return "", fmt.Errorf("create macOS DMG: %w", err)
+	}
+	if err := verifyNonEmptyFile(stagedImage); err != nil {
+		return "", err
+	}
+	dmgPath := filepath.Join(desktopDir, imageName)
+	if err := os.Rename(stagedImage, dmgPath); err != nil {
+		return "", fmt.Errorf("publish macOS DMG: %w", err)
 	}
 	return dmgPath, nil
 }
@@ -1659,7 +1655,8 @@ func createMacOSAppBundle(appDir, universalBinary, version string) error {
 	}
 
 	appBinaryPath := filepath.Join(macOSDir, "sitebrush")
-	if err := runCommand(filepath.Dir(appDir), "cp", universalBinary, appBinaryPath); err != nil {
+	// Docker bind mounts can add host metadata to the cross-compiled binary.
+	if err := runCommand(filepath.Dir(appDir), "cp", "-X", universalBinary, appBinaryPath); err != nil {
 		return err
 	}
 	if err := os.Chmod(appBinaryPath, 0o755); err != nil {
@@ -1705,17 +1702,32 @@ func createMacOSAppBundle(appDir, universalBinary, version string) error {
 		return err
 	}
 
-	if commandExists("codesign") {
-		appRootDir := filepath.Dir(appDir)
-		if err := runCommand(appRootDir, "codesign", "--force", "--deep", "--sign", "-", appDir); err != nil {
-			return err
-		}
-		if err := runCommand(appRootDir, "codesign", "--verify", "--deep", "--strict", appDir); err != nil {
-			return err
-		}
-	}
+	return signMacOSAppBundle(appDir)
+}
 
-	return nil
+func signMacOSAppBundle(appDir string) error {
+	appRootDir := filepath.Dir(appDir)
+	for attempt := 0; attempt < 2; attempt++ {
+		command := exec.Command("codesign", "--force", "--sign", "-", "--timestamp=none", "--verbose=2", appDir)
+		command.Dir = appRootDir
+		command.Env = append(releaseCommandEnvironment(), "LC_ALL=C")
+		output, err := command.CombinedOutput()
+		if len(output) != 0 {
+			fmt.Print(string(output))
+		}
+		if err == nil {
+			if err := runCommand(appRootDir, "codesign", "--verify", "--deep", "--strict", "--verbose=2", appDir); err != nil {
+				return fmt.Errorf("verify macOS app bundle signature: %w", err)
+			}
+			return nil
+		}
+		// The same ad-hoc operation can be retried on this private staging copy.
+		if attempt > 0 || !bytes.Contains(output, []byte("internal error in Code Signing subsystem")) {
+			return fmt.Errorf("ad-hoc sign macOS app bundle: %w", err)
+		}
+		time.Sleep(time.Second)
+	}
+	return errors.New("macOS app bundle signature was not created")
 }
 
 func createMacOSIcon(resourcesDir string) (string, error) {
@@ -1731,7 +1743,7 @@ func createMacOSIcon(resourcesDir string) (string, error) {
 	iconPNG := filepath.Join(resourcesDir, "AppIcon-source.png")
 	if err := runCommand(".", "sips", "-s", "format", "png", iconSource, "--out", iconPNG); err != nil {
 		iconSource = filepath.Join("web", "static", "sitebrush-logo.png")
-		if err := runCommand(".", "cp", iconSource, iconPNG); err != nil {
+		if err := runCommand(".", "cp", "-X", iconSource, iconPNG); err != nil {
 			return "", err
 		}
 	}
