@@ -88,3 +88,27 @@ func TestAudienceStorageRollsBackBeforeAcknowledgement(t *testing.T) {
 		t.Fatalf("retry after rollback was lost: %+v", result)
 	}
 }
+
+func TestAudienceReportShowsPartialCoverageBeforeFirstSnapshot(t *testing.T) {
+	store := OpenStore(t.TempDir())
+	t.Cleanup(store.Close)
+	domain := "coverage.example"
+	at := time.Now().UTC().Truncate(time.Millisecond)
+	batch := AudienceBatch{Visitor: "visitor", View: "view", Session: "session", Path: "/", Sequence: 1, At: at, Page: true}
+	if result := store.Exchange(StorageRequest{Operation: SaveAudience, Domain: domain, Audience: []AudienceBatch{batch}}); result.Err != nil {
+		t.Fatal(result.Err)
+	}
+	result := store.Exchange(StorageRequest{Operation: ReadBrowserReport, Domain: domain, Days: 90})
+	var reports map[string]Report
+	if result.Err != nil || json.Unmarshal([]byte(result.Text), &reports) != nil {
+		t.Fatalf("read audience report: %+v", result)
+	}
+	report := reports["90"]
+	if audience := report.Conversion.Audience; audience == nil || !audience.Incomplete || !audience.Since.Equal(at) || audience.Sessions != 1 {
+		t.Fatalf("partial audience coverage missing: %+v", audience)
+	}
+	view := AIReportView(report, domain, "get_site_report", "", true, 1, 0)
+	if !view.AudienceIncomplete || !view.Incomplete {
+		t.Fatal("AI report lost the coverage warning")
+	}
+}

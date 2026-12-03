@@ -25,7 +25,7 @@ function browser(localStorage, sessionStorage, pathname, automaticAcknowledgemen
     const document={readyState:'complete',visibilityState:'visible',referrer:'https://github.com/project?token=referrer-secret',documentElement:{scrollHeight:1200},body:{scrollHeight:1200},querySelectorAll:()=>[],addEventListener:(name,callback)=>{const previousCallback=documents[name];documents[name]=previousCallback?function documentCallbacks(event){previousCallback(event);callback(event);}:callback;}};
     const location={href:'https://site.example'+pathname+'?token=url-secret&utm_source=github&utm_campaign=launch',pathname,search:'?token=url-secret&utm_source=github&utm_campaign=launch',origin:'https://site.example',host:'site.example',protocol:'https:'};
     const fetch = async function deliverHTTP(address, options) { posts.push({address, options}); return {status: httpAccepted ? 204 : 503}; };
-    vm.runInNewContext(source,{window,document,localStorage,sessionStorage,fetch,navigator:{sendBeacon:(address,blob)=>{beacons.push(blob);return beaconAccepted;}},location,URL,URLSearchParams,performance:{now:()=>clock},crypto:window.crypto,WebSocket:Socket,Uint8Array,TextEncoder,Date,console,Blob});
+    vm.runInNewContext(source,{window,document,localStorage,sessionStorage,fetch,navigator:{sendBeacon:(address,blob)=>{beacons.push(blob);return beaconAccepted;}},location,URL,URLSearchParams,performance:{now:()=>clock},crypto:window.crypto,WebSocket:Socket,Uint8Array,TextEncoder,Date,console,Blob,AbortController});
     timers.shift().callback();
     return {window,document,documents,windows,sockets,intervals,beacons,posts,timers,advance:milliseconds=>{clock+=milliseconds;},runTimers:()=>{for(const scheduledTimer of [...timers]){if(!scheduledTimer.cancelled&&!scheduledTimer.finished&&scheduledTimer.at<=clock){scheduledTimer.finished=true;scheduledTimer.callback();}}}};
 }
@@ -268,12 +268,14 @@ retryBrowser.sockets[0].open();
 assert.equal(JSON.parse(retrySession.getItem('sitebrush.analytics.pending.v2')).length,1);
 retryBrowser.window.SiteBrushAnalytics.event('purchase');
 retryBrowser.advance(10000);retryBrowser.intervals[0]();
-assert.equal(retryBrowser.sockets[0].sent.length,1,'a later batch must wait for the first acknowledgement');
+assert.equal(retryBrowser.sockets[0].sent.length,2,'a timed-out acknowledgement should retry the first batch');
+assert.deepEqual(retryBrowser.sockets[0].sent[1],retryBrowser.sockets[0].sent[0],'a later batch must wait for the first acknowledgement');
 assert.equal(JSON.parse(retrySession.getItem('sitebrush.analytics.pending.v2')).length,2);
 retryBrowser.sockets[0].acknowledge(retryBrowser.sockets[0].sent[0]);
 retryBrowser.advance(1000);retryBrowser.runTimers();
-assert.equal(retryBrowser.sockets[0].sent.length,2);
-retryBrowser.sockets[0].acknowledge(retryBrowser.sockets[0].sent[1]);
+assert.equal(retryBrowser.sockets[0].sent.length,3);
+assert.equal(retryBrowser.sockets[0].sent[2].sequence,2);
+retryBrowser.sockets[0].acknowledge(retryBrowser.sockets[0].sent[2]);
 assert.equal(retrySession.getItem('sitebrush.analytics.pending.v2'),null);
 const shortStorage=storage(),shortSession=storage();
 const shortVisit=browser(shortStorage,shortSession,'/',false,false);

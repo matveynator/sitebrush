@@ -67,6 +67,11 @@ func initAudience(ctx context.Context, tx *sql.Tx) error {
 		if err := importAudience(ctx, tx, old.Conversion, time.Now().UTC()); err != nil {
 			return err
 		}
+		if since := old.Conversion.AudienceSince; !since.IsZero() {
+			if err := writeCheckpoint(ctx, tx, "browser-audience-since", since.Format(time.RFC3339Nano)); err != nil {
+				return err
+			}
+		}
 	}
 	return writeCheckpoint(ctx, tx, "browser-audience", "1")
 }
@@ -245,8 +250,17 @@ func saveAudience(ctx context.Context, database *sql.DB, batches []AudienceBatch
 		}
 	}
 	if !lastEvent.IsZero() {
+		since, hasCoverage, err := audienceSince(ctx, tx)
+		if err != nil {
+			return StorageResult{Err: err}
+		}
+		if !hasCoverage && !since.IsZero() {
+			if err := writeCheckpoint(ctx, tx, "browser-audience-since", since.Format(time.RFC3339Nano)); err != nil {
+				return StorageResult{Err: err}
+			}
+		}
 		var prior string
-		err := tx.QueryRowContext(ctx, `SELECT body FROM checkpoints WHERE kind=?`, "browser-audience-event").Scan(&prior)
+		err = tx.QueryRowContext(ctx, `SELECT body FROM checkpoints WHERE kind=?`, "browser-audience-event").Scan(&prior)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return StorageResult{Err: err}
 		}
@@ -316,6 +330,25 @@ func archiveWithAudience(ctx context.Context, database *sql.DB, archive string) 
 	return string(encoded), err
 }
 
+func audienceSince(ctx context.Context, database checkpointWriter) (time.Time, bool, error) {
+	var stored string
+	err := database.QueryRowContext(ctx, `SELECT body FROM checkpoints WHERE kind=?`, "browser-audience-since").Scan(&stored)
+	if err == nil {
+		since, parseErr := time.Parse(time.RFC3339Nano, stored)
+		return since, true, parseErr
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, false, err
+	}
+	// Databases first written by an older collector may have observations
+	// but no coverage marker. The first session is the earliest known start.
+	var first sql.NullInt64
+	if err := database.QueryRowContext(ctx, `SELECT MIN(first_at) FROM audience_visits`).Scan(&first); err != nil || !first.Valid {
+		return time.Time{}, false, err
+	}
+	return time.UnixMilli(first.Int64).UTC(), false, nil
+}
+
 func applyAudienceReport(ctx context.Context, database *sql.DB, report *Report, now time.Time, days int) error {
 	start := dayStart(now).AddDate(0, 0, 1-days)
 	from, through := dayKey(start), dayKey(now)
@@ -337,17 +370,23 @@ func applyAudienceReport(ctx context.Context, database *sql.DB, report *Report, 
 		}
 	}
 	report.Generated, report.Days, report.PeriodStart, report.PeriodEnd = now, days, start, now
-	audienceSince := time.Time{}
-	if conversion.Audience != nil {
-		audienceSince = conversion.Audience.Since
-	}
-	conversion.Audience = &AudienceMetrics{Since: audienceSince, Incomplete: conversion.Incomplete}
-	var since sql.NullString
-	if err := database.QueryRowContext(ctx, `SELECT COUNT(DISTINCT visitor), COUNT(DISTINCT CASE WHEN persistent=0 THEN visitor END), MIN(day) FROM audience_days WHERE day BETWEEN ? AND ?`, from, through).Scan(&conversion.Visitors, &conversion.Temporary, &since); err != nil {
+	since, _, err := audienceSince(ctx, database)
+	if err != nil {
 		return err
 	}
-	if audienceSince.IsZero() {
-		conversion.Audience.Since, _ = time.Parse(time.DateOnly, since.String)
+	incomplete := conversion.Incomplete
+	if conversion.Audience != nil {
+		incomplete = incomplete || conversion.Audience.Incomplete
+		if since.IsZero() {
+			since = conversion.Audience.Since
+		}
+	}
+	conversion.Audience = &AudienceMetrics{
+		Since:      since,
+		Incomplete: incomplete || since.IsZero() || since.After(start),
+	}
+	if err := database.QueryRowContext(ctx, `SELECT COUNT(DISTINCT visitor), COUNT(DISTINCT CASE WHEN persistent=0 THEN visitor END) FROM audience_days WHERE day BETWEEN ? AND ?`, from, through).Scan(&conversion.Visitors, &conversion.Temporary); err != nil {
+		return err
 	}
 	if err := database.QueryRowContext(ctx, `SELECT COUNT(*), COUNT(DISTINCT CASE WHEN returned=1 THEN visitor END) FROM audience_visits WHERE last_at>=? AND first_at<=?`, start.UnixMilli(), now.UnixMilli()).Scan(&conversion.Audience.Sessions, &conversion.Audience.ReturningUsers); err != nil {
 		return err
