@@ -27174,11 +27174,20 @@ func TestConversionBeaconAdmissionPrivacyAndCancellation(t *testing.T) {
 	request.Header.Set("Origin", "http://localhost")
 	request.Header.Set("User-Agent", "Mozilla/5.0")
 	response := httptest.NewRecorder()
-	application.browserAnalyticsBeacon(response, request)
+	completed := make(chan struct{})
+	go func() { defer close(completed); application.browserAnalyticsBeacon(response, request) }()
+	envelope := <-application.browserAnalytics
+	select {
+	case <-completed:
+		t.Fatal("HTTP acknowledged queue submission")
+	default:
+	}
+	acknowledgeBrowserAnalytics(envelope, "")
+	<-completed
 	if response.Code != 204 {
 		t.Fatal(response.Code, response.Body.String())
 	}
-	event := (<-application.browserAnalytics).event
+	event := envelope.event
 	encoded, _ := json.Marshal(event)
 	if strings.Contains(string(encoded), "private") {
 		t.Fatalf("metadata persisted: %s", encoded)
@@ -27214,10 +27223,13 @@ func TestConversionAdministratorRoleFromBothTransports(t *testing.T) {
 	}
 	cookie := newAdminSessionCookie(t, application, "admin@example.org")
 	batch := `{"version":2,"visitor":"1111111111111111","view":"2222222222222222","sequence":1,"path":"/","Administrator":true,"signals":[{"kind":"page"}]}`
-	assertObservation := func(wantAdministrator bool) {
+	assertObservation := func(wantAdministrator, acknowledge bool) {
 		t.Helper()
 		select {
 		case observation := <-application.browserAnalytics:
+			if acknowledge {
+				acknowledgeBrowserAnalytics(observation, "")
+			}
 			if observation.event.Administrator != wantAdministrator {
 				t.Fatalf("administrator = %t, want %t", observation.event.Administrator, wantAdministrator)
 			}
@@ -27234,11 +27246,13 @@ func TestConversionAdministratorRoleFromBothTransports(t *testing.T) {
 			request.AddCookie(session)
 		}
 		response := httptest.NewRecorder()
-		application.browserAnalyticsBeacon(response, request)
+		completed := make(chan struct{})
+		go func() { defer close(completed); application.browserAnalyticsBeacon(response, request) }()
+		assertObservation(wantAdministrator, true)
+		<-completed
 		if response.Code != http.StatusNoContent {
 			t.Fatalf("status = %d, body = %s", response.Code, response.Body.String())
 		}
-		assertObservation(wantAdministrator)
 	}
 	post("http://localhost", nil, false)
 	post("http://localhost", cookie, true)
@@ -27277,7 +27291,7 @@ func TestConversionAdministratorRoleFromBothTransports(t *testing.T) {
 	if err := websocket.Message.Send(connection, batch); err != nil {
 		t.Fatal(err)
 	}
-	assertObservation(true)
+	assertObservation(true, false)
 
 	// A connection can outlive the session cookie used for its handshake.
 	if _, err := database.Exec(`UPDATE sessions SET last_used_at=? WHERE token=?`, time.Now().Add(-accountauth.SessionTTL-time.Minute).Unix(), cookie.Value); err != nil {
@@ -27286,7 +27300,7 @@ func TestConversionAdministratorRoleFromBothTransports(t *testing.T) {
 	if err := websocket.Message.Send(connection, batch); err != nil {
 		t.Fatal(err)
 	}
-	assertObservation(false)
+	assertObservation(false, false)
 	post("http://localhost", cookie, false)
 }
 
@@ -35741,7 +35755,7 @@ func BenchmarkPublicHTTP(b *testing.B) {
 func BenchmarkPublicFastPath(b *testing.B) {
 	for _, mode := range []string{"http-keep", "http-new", "https-keep", "https-new"} {
 		for _, concurrency := range []int{1, 10, 50, 100, 300} {
-			for _, scenario := range []string{"normal", "trusted", "analytics-full"} {
+			for _, scenario := range []string{"normal", "trusted", "analytics-full", "visits", "visit-overload"} {
 				b.Run(fmt.Sprintf("%s/clients=%d/%s", mode, concurrency, scenario), func(b *testing.B) {
 					benchmarkPublicConnections(b, mode, concurrency, scenario)
 				})
@@ -35760,6 +35774,39 @@ func BenchmarkPublicConnections(b *testing.B) {
 			}
 		}
 	}
+}
+
+// The sender models independent browser traffic while the public handler
+// serves published bytes. Its shutdown joins both participants before SQL closes.
+func benchmarkPublicVisitTraffic(application *App, domain string, interval time.Duration) func() {
+	store := browserstats.OpenStore(filepath.Join(application.storagePath, "analytics"))
+	application.analyticsStorage = store
+	application.browserAnalytics = make(chan browserAnalyticsEnvelope, 64)
+	stop, producerDone, workerDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(workerDone)
+		application.runBrowserAnalytics(stop)
+	}()
+	go func() {
+		defer close(producerDone)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		var index int
+		for {
+			select {
+			case <-stop:
+				return
+			case at := <-ticker.C:
+				index++
+				event := browserstats.Event{Version: 2, Sequence: 1, Visitor: "1111111111111111", View: fmt.Sprintf("%016x", index), Path: "/", Signals: []browserstats.Signal{{Kind: "page"}}}
+				select {
+				case application.browserAnalytics <- browserAnalyticsEnvelope{domain: domain, event: event, received: at.UTC()}:
+				default:
+				}
+			}
+		}
+	}()
+	return func() { close(stop); <-producerDone; <-workerDone; store.Close() }
 }
 
 func benchmarkPublicConnections(b *testing.B, mode string, concurrency int, scenario string) {
@@ -35818,11 +35865,20 @@ func benchmarkPublicConnections(b *testing.B, mode string, concurrency int, scen
 		b.Fatal(err)
 	}
 	defer application.throttleGuard.Close()
+	if scenario == "visits" || scenario == "visit-overload" {
+		interval := 50 * time.Millisecond
+		if scenario == "visit-overload" {
+			interval = time.Millisecond
+		}
+		stopVisits := benchmarkPublicVisitTraffic(application, policy.Domain, interval)
+		defer stopVisits()
+	}
 	application.startPublicSecurityObservations(stop)
 	if scenario == "analytics-full" {
 		application.securityAnalytics = make(chan siteAnalyticsEvent, 1)
 		application.securityAnalytics <- siteAnalyticsEvent{}
 	}
+
 	if scenario == "blocked" {
 		for _, address := range addresses {
 			if _, err = application.attackGuard.Add(address, "manual", "load fixture", "manual", time.Now().Add(time.Hour), time.Now()); err != nil {
@@ -39846,5 +39902,37 @@ func TestRecommendedMailSPFPreservesOtherSendersAndRepairsAddressMechanism(t *te
 	record, needsMerge, invalid := recommendedMailSPF(current, addresses)
 	if record != want || needsMerge || !invalid {
 		t.Fatalf("SPF=%q needsMerge=%v invalid=%v", record, needsMerge, invalid)
+	}
+}
+
+func TestBrowserAudienceReportsVisitsBeyondDetailBudget(t *testing.T) {
+	application, _ := newTestApplication(t)
+	application.browserAnalytics = make(chan browserAnalyticsEnvelope, 32)
+	application.analyticsMemoryLimit = 1024
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() { defer close(done); application.runBrowserAnalytics(stop) }()
+	t.Cleanup(func() { close(stop); <-done })
+	for index := 0; index < 12; index++ {
+		domain := fmt.Sprintf("audience-%02d.example", index)
+		for visitor := 0; visitor < 2; visitor++ {
+			payload := fmt.Sprintf(`{"version":2,"visitor":"%016x","view":"2222222222222222","sequence":1,"path":"/","session":"session","signals":[{"kind":"page"}]}`, visitor+1)
+			request := httptest.NewRequest(http.MethodPost, "http://"+domain+"/?request=analytics", strings.NewReader(payload))
+			request.Header.Set("Origin", "http://"+domain)
+			request.Header.Set("User-Agent", "Mozilla/5.0")
+			response := httptest.NewRecorder()
+			application.browserAnalyticsBeacon(response, request)
+			if response.Code != http.StatusNoContent {
+				t.Fatalf("%s: %d %s", domain, response.Code, response.Body.String())
+			}
+		}
+		result := application.analyticsStorage.Exchange(browserstats.StorageRequest{Operation: browserstats.ReadBrowserReport, Domain: domain, Days: 7})
+		var reports map[string]browserstats.Report
+		if result.Err != nil || json.Unmarshal([]byte(result.Text), &reports) != nil {
+			t.Fatalf("report for %s: %s %v", domain, result.Text, result.Err)
+		}
+		conversion := reports["7"].Conversion
+		if conversion.Visitors != 2 || conversion.Audience == nil || conversion.Audience.Sessions != 2 || len(conversion.PageAudience) != 1 || conversion.PageAudience[0].PageViews != 2 {
+			t.Fatalf("%s lost visits: %+v", domain, conversion)
+		}
 	}
 }

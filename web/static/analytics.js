@@ -11,10 +11,10 @@
     const model = {
         visitor: '', persistent: false, tab: '', session: '', view: '', sequence: 0, path: '', evidence: null,
         signals: [], limited: false, connection: null, lastSent: -10000, started: 0,
-        batches: [], batchesRestored: false, deliveryTimer: null, lastDelivery: -10000, httpInFlight: false, socketAttemptAt: 0,
+        batches: [], batchesRestored: false, deliveryTimer: null, httpInFlight: false, socketAttemptAt: 0,
         lastInteraction: 0, maximumScroll: 0, layout: '', device: '', retryCount: 0, nextConnect: 0,
         forms: new WeakMap(), sections: new WeakSet(), recentClicks: [], timers: [], uriRules: [], matchedRules: new Set(),
-        replay: [], replayAllowed: false, replayPreferences: null, replayPolicySession: '', replayScroll: -1, replayScrollAt: 0, replayFields: new Map(), stopped: false
+        replay: [], replayAllowed: false, replayPreferences: null, pendingReplayPreferences: null, replayPolicySession: '', viewDetailsReady: false, replayScroll: -1, replayScrollAt: 0, replayFields: new Map(), stopped: false
     };
 
     function randomIdentity() {
@@ -262,7 +262,7 @@
     function persistBatches() {
         try {
             if (!model.batches.length) sessionStorage.removeItem(pendingKey);
-            else sessionStorage.setItem(pendingKey,JSON.stringify(model.batches.map(function retainedBatch(batch) { return {expires:batch.expires,envelope:batch.envelope}; })));
+            else sessionStorage.setItem(pendingKey,JSON.stringify(model.batches.map(function retainedBatch(batch) { return {expires:batch.expires,envelope:batch.envelope,attempts:batch.attempts}; })));
         } catch (storageError) { console.debug('SiteBrush analytics: retry storage unavailable',storageError.name); }
     }
     function restoreBatches() {
@@ -275,7 +275,7 @@
             const candidates = Array.isArray(retainedBatches) ? retainedBatches : retainedBatches ? [retainedBatches] : [];
             for (const candidate of candidates.slice(0,4)) {
                 if (!candidate.envelope || candidate.expires <= Date.now() || candidate.expires > Date.now()+1800000 || candidate.envelope.visitor !== model.visitor) continue;
-                model.batches.push({expires:candidate.expires,envelope:candidate.envelope,sentAt:null});
+                model.batches.push({expires:candidate.expires,envelope:candidate.envelope,sentAt:null,attempts:Math.min(5,Math.max(0,Number(candidate.attempts)||0))});
             }
         } catch (storageError) { console.debug('SiteBrush analytics: retry storage invalid',storageError.name); }
         persistBatches();
@@ -284,68 +284,74 @@
         if (model.stopped || model.deliveryTimer !== null) return;
         model.deliveryTimer = window.setTimeout(function deliverScheduledBatch() { model.deliveryTimer = null; deliverPendingBatch(); },delay);
     }
-    // A rejected WebSocket handshake must not disable conversion analytics.
-    // POST is already an authenticated-origin-checked ingestion path on Go.
-    // Retain each batch until HTTP 204 confirms admission, just like WS ack.
-    function deliverViaHTTP() {
-        if (model.httpInFlight || model.stopped || !model.batches.length || typeof fetch !== 'function') return;
-        if (model.connection && model.connection.readyState === WebSocket.OPEN) return;
-        const batch = model.batches[0];
-        if (performance.now() - model.lastDelivery < 15000) {
-            scheduleDelivery(15000 - (performance.now() - model.lastDelivery));
-            return;
-        }
+    function removeBatch(batch, lost) {
+        model.batches = model.batches.filter(function retainBatch(candidate) { return candidate !== batch; });
+        model.limited = model.limited || lost;
+        persistBatches();
+    }
+    function retryDelay(batch) {
+        return batch.sentAt === null ? 0 : Math.max(0, Math.min(16000, 2000 * 2 ** (batch.attempts - 1)) - (performance.now() - batch.sentAt));
+    }
+    function markAttempt(batch) {
+        batch.sentAt = performance.now();
+        batch.attempts++;
+        persistBatches();
+    }
+    function deliverViaHTTP(batch) {
+        if (typeof fetch !== 'function') return;
         model.httpInFlight = true;
-        model.lastDelivery = performance.now();
+        markAttempt(batch);
+        const deadline = new AbortController();
+        const timeout = window.setTimeout(function abortDelivery() { deadline.abort(); }, 4000);
         fetch('/?request=analytics', {
             method: 'POST',
             credentials: 'same-origin',
             headers: {'Content-Type': 'application/json'},
             body: JSON.stringify(batch.envelope),
-            keepalive: false
+            signal: deadline.signal
         }).then(response => {
-            if (response.status !== 204) throw new Error('analytics HTTP admission declined');
-            model.batches = model.batches.filter(function pendingAfterHTTP(candidate) {
-                return candidate.envelope.view !== batch.envelope.view || candidate.envelope.sequence !== batch.envelope.sequence;
-            });
-            persistBatches();
+            if (response.status === 204) removeBatch(batch, false);
+            else if (response.status >= 400 && response.status < 500 && response.status !== 429) removeBatch(batch, true);
         }).catch(error => {
-            // Fail open for page delivery but retain the unsaved analytics batch.
             console.debug('SiteBrush analytics: HTTP delivery unavailable', error.name);
         }).finally(() => {
+            window.clearTimeout(timeout);
             model.httpInFlight = false;
-            if (model.batches.length && !model.stopped) scheduleDelivery(15000);
+            if (model.batches.length) scheduleDelivery(retryDelay(model.batches[0]));
         });
     }
     function deliverPendingBatch() {
-        while (model.batches.length && model.batches[0].expires <= Date.now()) { model.batches.shift(); model.limited = true; persistBatches(); }
-        if (!model.batches.length || model.stopped || model.httpInFlight) return;
-        if (!model.connection || model.connection.readyState >= WebSocket.CLOSING) {
-            connect();
-            if (model.retryCount > 0 || !window.WebSocket) deliverViaHTTP();
+        if (model.stopped || model.httpInFlight) return;
+        let batch = model.batches[0];
+        while (batch && (batch.expires <= Date.now() || batch.attempts >= 5 && retryDelay(batch) === 0)) {
+            removeBatch(batch, true);
+            batch = model.batches[0];
+        }
+        if (!batch) return;
+        const delay = retryDelay(batch);
+        if (delay > 0) { scheduleDelivery(delay); return; }
+        connect();
+        if (!window.WebSocket || model.retryCount > 0 && (!model.connection || model.connection.readyState !== WebSocket.OPEN)) {
+            deliverViaHTTP(batch);
             return;
         }
-        if (model.connection.readyState !== WebSocket.OPEN) {
-            if (performance.now() - model.socketAttemptAt >= 10000) deliverViaHTTP();
-            else scheduleDelivery(10000 - (performance.now() - model.socketAttemptAt));
+        if (!model.connection || model.connection.readyState !== WebSocket.OPEN) {
+            if (performance.now() - model.socketAttemptAt >= 4000) deliverViaHTTP(batch);
+            else scheduleDelivery(4000 - (performance.now() - model.socketAttemptAt));
             return;
         }
-        const batch = model.batches[0];
-        const elapsed = performance.now()-model.lastDelivery;
-        const retryDelay = batch.sentAt === null ? 1000-elapsed : 15000-(performance.now()-batch.sentAt);
-        if (retryDelay > 0) { scheduleDelivery(retryDelay); return; }
         if (model.connection.bufferedAmount >= 16384) { scheduleDelivery(1000); return; }
-        batch.sentAt = performance.now(); model.lastDelivery = batch.sentAt;
+        markAttempt(batch);
         model.connection.send(JSON.stringify(batch.envelope));
-        scheduleDelivery(15000);
+        scheduleDelivery(retryDelay(batch));
     }
     function flush(finalDelivery) {
-        if (!finalDelivery && performance.now()-model.lastSent < 1000) return;
+        if (!finalDelivery && model.sequence > 0 && performance.now()-model.lastSent < 1000) return;
         const envelope = encodeBatch();
         if (envelope) {
             if (model.batches.length >= 4) { model.limited = true; deliverPendingBatch(); return; }
             if (finalDelivery && (model.signals.length > envelope.signals.length || model.replay.length > envelope.replay.length)) envelope.limited = true;
-            const retainedBatch = {expires:Date.now()+1800000,envelope:envelope,sentAt:null};
+            const retainedBatch = {expires:Date.now()+1800000,envelope:envelope,sentAt:null,attempts:0};
             if (new TextEncoder().encode(JSON.stringify([...model.batches,retainedBatch])).length > 65536) { model.limited = true; deliverPendingBatch(); return; }
             model.batches.push(retainedBatch);
             model.sequence = envelope.sequence; model.signals.splice(0,envelope.signals.length); model.replay.splice(0,envelope.replay.length); model.lastSent = performance.now();
@@ -365,23 +371,27 @@
         model.connection = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://')+location.host+'/?request=analytics');
         model.connection.addEventListener('open',function connected() {
             model.retryCount = 0;
-            for (const batch of model.batches) batch.sentAt = null;
             flush(false); deliverPendingBatch();
         });
         model.connection.addEventListener('message',function receivedMessage(messageEvent) {
             try {
                 const response = JSON.parse(messageEvent.data);
                 if (response.operation === 'ack') {
-                    if (response.accepted) {
-                        model.batches = model.batches.filter(function unacknowledged(batch) { return batch.envelope.view !== response.view || batch.envelope.sequence !== response.sequence; });
-                        persistBatches();
+                    const batch = model.batches.find(function acknowledged(candidate) {
+                        return candidate.envelope.view === response.view && candidate.envelope.sequence === response.sequence;
+                    });
+                    if (batch && (response.accepted || response.reason === 'view_sequence' || response.reason === 'filtered_client')) {
+                        removeBatch(batch, !response.accepted);
                         if (model.deliveryTimer !== null) { window.clearTimeout(model.deliveryTimer); model.deliveryTimer = null; }
-                        scheduleDelivery(Math.max(0,1000-(performance.now()-model.lastDelivery)));
-                    } else model.limited = true;
+                        scheduleDelivery(0);
+                    }
                 } else if (response.operation === 'rules') {
                     model.uriRules = Array.isArray(response.rules) ? response.rules.filter(function uriRule(rule) { return rule && validName(rule.name) && typeof rule.match === 'string' && rule.match.startsWith('/'); }) : [];
                     observeConfiguredURI();
-                    if (response.replay) configureReplay(response.replay);
+                    if (response.replay) {
+                        if (model.viewDetailsReady) configureReplay(response.replay);
+                        else model.pendingReplayPreferences = response.replay;
+                    }
                 }
             } catch (messageError) { console.debug('SiteBrush analytics: invalid server reply',messageError.name); }
         });
@@ -396,10 +406,23 @@
         model.nextConnect = 0; model.retryCount = 0;
         model.path = location.pathname.slice(0,256); model.evidence = sourceEvidence();
         model.started = performance.now(); model.lastInteraction = model.started;
+        model.viewDetailsReady = false;
         model.maximumScroll = 0; model.signals = []; model.replay=[]; model.replayScroll=-1; model.replayScrollAt=0; model.replayFields=new Map(); model.limited = false; model.matchedRules = new Set();
         model.forms = new WeakMap(); model.sections = new WeakSet(); model.recentClicks = [];
         model.layout = layoutSignature(); model.device = deviceClass();
-        enqueue({kind:'page'}); recordScroll(); observeSections(); observeConfiguredURI(); connect(); if (model.replayPreferences) configureReplay(model.replayPreferences);
+        enqueue({kind:'page'});
+        flush(false);
+        const activeView = model.view;
+        function collectDetails() {
+            if (model.stopped || model.view !== activeView) return;
+            model.viewDetailsReady = true;
+            recordScroll(); observeSections(); observeConfiguredURI();
+            const preferences = model.pendingReplayPreferences || model.replayPreferences;
+            model.pendingReplayPreferences = null;
+            if (preferences) configureReplay(preferences);
+        }
+        if ('requestIdleCallback' in window) window.requestIdleCallback(collectDetails, {timeout: 2000});
+        else window.setTimeout(collectDetails, 200);
     }
     function start() {
         if (!window.crypto || (!window.WebSocket && typeof fetch !== 'function')) return;
@@ -421,6 +444,6 @@
         window.addEventListener('pageshow',function pageRestored(pageEvent) { if (pageEvent.persisted) { model.stopped = false; startView(); } });
         window.setInterval(function sendBatch() { if (document.visibilityState === 'visible') flush(false); },10000);
     }
-    if (document.readyState === 'complete') window.setTimeout(start,0);
-    else window.addEventListener('load',start,{once:true});
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded',start,{once:true});
+    else window.setTimeout(start,0);
 })();

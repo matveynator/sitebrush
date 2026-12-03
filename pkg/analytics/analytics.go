@@ -116,6 +116,7 @@ type Site struct {
 	Days            map[string]*Day
 	Incomplete      bool
 	HistoryLimited  bool
+	LastLossReason  string `json:",omitempty"`
 	LastEvent       time.Time
 	Used            int64
 }
@@ -140,6 +141,8 @@ type Report struct {
 	PeriodEnd           time.Time
 	Generated           time.Time
 	LastEvent           time.Time
+	LastSaved           time.Time
+	LastLossReason      string `json:",omitempty"`
 	Started             time.Time
 	Days                int
 	Views               int
@@ -554,7 +557,7 @@ func merge(target, source map[string]int) {
 
 func (site *Site) Report(now time.Time, days int) Report {
 	if site.Conversion != nil {
-		return Report{Conversion: site.conversionReport(now, days), Generated: now, LastEvent: site.LastEvent, Days: days, PeriodStart: dayStart(now.UTC()).AddDate(0, 0, -days+1), PeriodEnd: now, Incomplete: site.Conversion.Incomplete}
+		return Report{ProcessingLagMS: site.ProcessingLagMS, QueuePercent: site.QueuePercent, EstimatedBytes: site.Used, LastLossReason: site.LastLossReason, Conversion: site.conversionReport(now, days), Generated: now, LastEvent: site.LastEvent, Days: days, PeriodStart: dayStart(now.UTC()).AddDate(0, 0, -days+1), PeriodEnd: now, Incomplete: site.Conversion.Incomplete}
 	}
 	start := dayStart(now.UTC()).AddDate(0, 0, -days+1)
 	report := Report{ProcessingLagMS: site.ProcessingLagMS, QueuePercent: site.QueuePercent, EstimatedBytes: site.Used, ComparisonAvailable: days*2 <= RetentionDays && !site.Started.After(start.AddDate(0, 0, -days)), PeriodStart: start, PeriodEnd: now, Generated: now, LastEvent: site.LastEvent, Started: site.Started, Days: days, Incomplete: site.Incomplete, HistoryLimited: site.HistoryLimited}

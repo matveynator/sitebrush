@@ -850,6 +850,15 @@
     {{else}}
     <p class="small text-muted" data-analytics-last-event>{{if eq .LanguageCode "ru"}}Последнее принятое событие{{else}}Last accepted event{{end}}: {{.BrowserAnalytics.Report.LastEvent.UTC.Format "2006-01-02 15:04:05"}} UTC</p>
     {{end}}
+    {{if not .BrowserAnalytics.Report.LastSaved.IsZero}}
+    <p class="small text-muted" data-analytics-last-saved>{{if eq .LanguageCode "ru"}}Последняя успешная запись посещений{{else}}Last successful visit write{{end}}: {{.BrowserAnalytics.Report.LastSaved.UTC.Format "2006-01-02 15:04:05"}} UTC</p>
+    {{end}}
+    {{if .BrowserAnalytics.Report.EstimatedBytes}}
+    <p class="small text-muted" data-analytics-workload>{{if eq .LanguageCode "ru"}}Очередь{{else}}Queue{{end}} {{.BrowserAnalytics.Report.QueuePercent}}% · {{if eq .LanguageCode "ru"}}Подробности в памяти{{else}}Details in memory{{end}} {{.BrowserAnalytics.Report.EstimatedBytes}} B · {{if eq .LanguageCode "ru"}}Задержка{{else}}Lag{{end}} {{.BrowserAnalytics.Report.ProcessingLagMS}} ms</p>
+    {{end}}
+    {{if .BrowserAnalytics.Report.LastLossReason}}
+    <p class="small text-muted" data-analytics-loss>{{if eq .LanguageCode "ru"}}Последняя причина потери{{else}}Latest loss reason{{end}} <code>{{.BrowserAnalytics.Report.LastLossReason}}</code></p>
+    {{end}}
     {{if .BrowserAnalytics.Stale}}<p class="alert alert-warning" role="status" data-analytics-stale>{{if eq .LanguageCode "ru"}}Последнее принятое событие было более 10 минут назад. Возможно, сейчас нет посетителей либо остановились доставка или сохранение аналитики; проверьте журнал сервера.{{else}}The last accepted event is over 10 minutes old. Traffic may be quiet, or delivery or persistence may be stalled; check the server log.{{end}}</p>{{end}}
     {{else if not .BrowserAnalytics.Error}}<p class="alert alert-secondary" data-analytics-no-report>{{if eq .LanguageCode "ru"}}Сохранённых отчётов пока нет. Это не подтверждает исправность сбора событий.{{else}}No saved analytics report yet. This does not confirm that event collection is working.{{end}}</p>{{end}}
     {{if .AnalyticsQuotaBlocked}}<p class="alert alert-warning">{{index .T "cx_storage_paused"}}</p>{{end}}

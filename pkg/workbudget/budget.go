@@ -18,6 +18,19 @@ func (budget *Budget) Record(started time.Time) {
 	budget.next = maxTime(budget.next, finished).Add(finished.Sub(started) * 99)
 }
 
+// RecordBounded limits the delay imposed on the next batch after a CPU burst.
+func (budget *Budget) RecordBounded(started time.Time, maximumDelay time.Duration) {
+	finished := time.Now()
+	budget.next = minTime(maxTime(budget.next, finished).Add(finished.Sub(started)*99), finished.Add(maximumDelay))
+}
+
+func minTime(first, second time.Time) time.Time {
+	if first.Before(second) {
+		return first
+	}
+	return second
+}
+
 func maxTime(first, second time.Time) time.Time {
 	if first.After(second) {
 		return first
