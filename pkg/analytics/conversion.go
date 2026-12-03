@@ -52,6 +52,7 @@ type ConversionVisitor struct {
 	Acquisition                 Attribution
 	Landing, Referrer, Campaign string
 	Days                        map[string]bool
+	AdministratorDays           map[string]bool `json:",omitempty"`
 	Funnels                     map[string]*FunnelProgress
 	Tabs                        map[string]*PathContact
 	Paths                       map[string]*ObservedPath
@@ -96,7 +97,10 @@ type ConversionState struct {
 	Used              int64
 	Incomplete        bool
 }
-type ConversionDaily struct{ Visitors, Conversions int }
+type ConversionDaily struct {
+	Visitors, Conversions int
+	AdministratorVisitors int `json:",omitempty"`
+}
 type CohortAggregate struct {
 	Visitors int
 	Returned [12]int
@@ -183,10 +187,12 @@ type VisitorLocation struct {
 	Known                                           bool
 	CheckedAt, Last                                 time.Time
 	Days                                            []string
+	AdministratorDays                               []string `json:",omitempty"`
 }
 type ConversionDay struct {
-	Date     string
-	Visitors int
+	Date                  string
+	Visitors              int
+	AdministratorVisitors int `json:",omitempty"`
 }
 type ConversionReport struct {
 	Audience            *AudienceMetrics
@@ -314,7 +320,16 @@ func stepMatches(step Goal, event Event, signal Signal) bool {
 		return signal.Kind == step.Kind && (step.Match == "" || step.Match == signal.Name)
 	}
 }
-func (site *Site) recordConversion(event Event, now time.Time, limit int64) bool {
+
+type ConversionRejection string
+
+const (
+	ConversionMemoryLimit      ConversionRejection = "memory_limit"
+	ConversionSequenceRejected ConversionRejection = "view_sequence"
+)
+
+// RecordConversion returns the reason a conversion batch could not be recorded.
+func (site *Site) RecordConversion(event Event, now time.Time, limit int64) ConversionRejection {
 	if site.Conversion == nil {
 		site.Experience = Experience{}
 		site.Visitors = map[string]*Visitor{}
@@ -343,7 +358,7 @@ func (site *Site) recordConversion(event Event, now time.Time, limit int64) bool
 	if state.Used+reserve > limit {
 		state.Incomplete = true
 		site.Incomplete = true
-		return false
+		return ConversionMemoryLimit
 	}
 	if state.Elements == nil {
 		state.Elements = map[string]map[string]bool{}
@@ -368,7 +383,7 @@ func (site *Site) recordConversion(event Event, now time.Time, limit int64) bool
 	}
 	// Batch sequences are checked before any aggregates change, including beacon retries.
 	if visitorSequences(site, event, now) == false {
-		return false
+		return ConversionSequenceRejected
 	}
 	site.recordAudience(visitor, event, now)
 	if event.Address != "" {
@@ -397,6 +412,16 @@ func (site *Site) recordConversion(event Event, now time.Time, limit int64) bool
 		visitor.Days[date] = true
 		daily := state.Daily[date]
 		daily.Visitors++
+		state.Daily[date] = daily
+		state.Used += 64
+	}
+	if event.Administrator && !visitor.AdministratorDays[date] {
+		if visitor.AdministratorDays == nil {
+			visitor.AdministratorDays = make(map[string]bool)
+		}
+		visitor.AdministratorDays[date] = true
+		daily := state.Daily[date]
+		daily.AdministratorVisitors++
 		state.Daily[date] = daily
 		state.Used += 64
 	}
@@ -621,7 +646,7 @@ func (site *Site) recordConversion(event Event, now time.Time, limit int64) bool
 	site.recordReplay(event, now, limit)
 	site.Used = state.Used
 	site.LastEvent = now
-	return true
+	return ""
 }
 
 // Reuse the bounded view sequence gate without retaining a second raw stream.
@@ -698,8 +723,12 @@ func (site *Site) pruneConversion(now time.Time) {
 		for date := range visitor.Days {
 			if date < dayKey(now.AddDate(0, 0, -89)) {
 				delete(visitor.Days, date)
+				delete(visitor.AdministratorDays, date)
 			} else {
 				state.Used += 64
+				if visitor.AdministratorDays[date] {
+					state.Used += 64
+				}
 			}
 		}
 		for key, contact := range visitor.Tabs {
@@ -996,9 +1025,13 @@ func (site *Site) conversionReport(now time.Time, days int) ConversionReport {
 			for date := range visitor.Days {
 				if date >= dayKey(start) && date <= dayKey(now) {
 					location.Days = append(location.Days, date)
+					if visitor.AdministratorDays[date] {
+						location.AdministratorDays = append(location.AdministratorDays, date)
+					}
 				}
 			}
 			sort.Strings(location.Days)
+			sort.Strings(location.AdministratorDays)
 			if !location.Known {
 				result.UnknownLocations++
 			}
@@ -1248,7 +1281,7 @@ func (site *Site) conversionReport(now time.Time, days int) ConversionReport {
 
 	for date, aggregate := range state.Daily {
 		if date <= dayKey(now) {
-			result.Daily = append(result.Daily, ConversionDay{Date: date, Visitors: aggregate.Visitors})
+			result.Daily = append(result.Daily, ConversionDay{Date: date, Visitors: aggregate.Visitors, AdministratorVisitors: aggregate.AdministratorVisitors})
 		}
 	}
 	sort.Slice(result.Daily, func(left, right int) bool { return result.Daily[left].Date < result.Daily[right].Date })

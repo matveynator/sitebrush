@@ -68,9 +68,16 @@
         if (branch.Exits) branchElement.append(node('small','↳ ' + label('cx_exit') + ' · ' + branch.Exits));
         return branchElement;
     }
+    function inSelectedCalendarPeriod(day) {
+        return model.selectedDay ? day === model.selectedDay : day.startsWith(String(model.calendarYear) + '-');
+    }
     function visitorCard(visitor) {
-        const card = node('div'); card.append(node('strong',visitor.Address || label('cx_unknown_location')),
-            node('div',[visitor.Country,visitor.City].filter(Boolean).join(' · ')),node('div',label('ax_source') + ': ' + (visitor.Source || 'direct')),
+        const card = node('div');
+        card.append(node('strong',visitor.Address || label('cx_unknown_location')));
+        if ((visitor.AdministratorDays || []).some(inSelectedCalendarPeriod)) {
+            card.append(node('span',label('cx_administrator'),'badge text-bg-secondary ms-2'));
+        }
+        card.append(node('div',[visitor.Country,visitor.City].filter(Boolean).join(' · ')),node('div',label('ax_source') + ': ' + (visitor.Source || 'direct')),
             node('div',label('cx_landing') + ': ' + visitor.Landing),node('small',visitor.Last ? new Date(visitor.Last).toLocaleString() : ''));
         card.style.overflowWrap = 'anywhere';
         return card;
@@ -94,7 +101,7 @@
     function renderVisitorMap() {
         const container = document.getElementById('conversion-visitor-map');
         const status = document.getElementById('conversion-map-status');
-        const visitors = (model.report.Locations || []).filter(function inSelectedPeriod(visitor) { return (visitor.Days || []).some(function inSelectedYear(day) { return day.startsWith(String(model.calendarYear) + '-') && (!model.selectedDay || day === model.selectedDay); }); });
+        const visitors = (model.report.Locations || []).filter(function inSelectedPeriod(visitor) { return (visitor.Days || []).some(inSelectedCalendarPeriod); });
         const list = document.getElementById('conversion-map-visitors'); list.replaceChildren();
         renderVisitorCards(visitors,list);
         if (!window.L) { status.textContent = label('cx_map_unavailable'); return; }
@@ -140,17 +147,22 @@
         }
         return ranges;
     }
+    function calendarDayLabel(date, attendance) {
+        const total = date + ' · ' + (attendance?.Visitors || 0) + ' ' + label('cx_visitors');
+        if (!attendance?.AdministratorVisitors) return total;
+        return total + ' · ' + label('cx_including_administrators') + ' ' + attendance.AdministratorVisitors;
+    }
     function renderVisitCalendar() {
         const container = document.getElementById('conversion-visit-calendar'); container.replaceChildren();
-        const counts = new Map(); const years = new Set([new Date().getUTCFullYear()]);
-        for (const day of model.report.Daily || []) { counts.set(day.Date,day.Visitors); years.add(Number(day.Date.slice(0,4))); }
+        const attendanceByDay = new Map(); const years = new Set([new Date().getUTCFullYear()]);
+        for (const day of model.report.Daily || []) { attendanceByDay.set(day.Date,day); years.add(Number(day.Date.slice(0,4))); }
         const yearButtons = node('div',undefined,'d-flex gap-2 mb-2');
         for (const year of Array.from(years).sort().reverse()) {
             const yearButton = node('button',year,'btn btn-outline-secondary btn-sm'); yearButton.type = 'button'; yearButton.setAttribute('aria-pressed',String(year === model.calendarYear));
             yearButton.addEventListener('click',function selectYear() { model.calendarYear = year; model.selectedDay = null; renderVisitCalendar(); renderVisitorMap(); }); yearButtons.append(yearButton);
         }
         document.getElementById('conversion-calendar-years').replaceChildren(yearButtons);
-        const selection = node('p',model.selectedDay ? model.selectedDay + ' · ' + (counts.get(model.selectedDay) || 0) + ' ' + label('cx_visitors') : label('cx_visitors'),'small'); container.append(selection);
+        const selection = node('p',model.selectedDay ? calendarDayLabel(model.selectedDay,attendanceByDay.get(model.selectedDay)) : label('cx_visitors'),'small'); container.append(selection);
         const grid = node('div',undefined,'activity-calendar-grid');
         const firstDay = new Date(Date.UTC(model.calendarYear,0,1)); const nextYear = new Date(Date.UTC(model.calendarYear+1,0,1));
         const firstWeekday = (firstDay.getUTCDay()+6)%7;
@@ -164,11 +176,12 @@
         let maximum = 0;
         for (const day of model.report.Daily || []) { if (day.Date.startsWith(String(model.calendarYear))) maximum = Math.max(maximum,day.Visitors); }
         for (let date = firstDay; date < nextYear; date = new Date(date.getTime()+86400000)) {
-            const dayKey = date.toISOString().slice(0,10); const visitors = counts.get(dayKey) || 0;
+            const dayKey = date.toISOString().slice(0,10);
+            const attendance = attendanceByDay.get(dayKey);
             const dayIndex = Math.round((date-firstDay)/86400000); const dayButton = node('button',undefined,'activity-calendar-day');
-            dayButton.type = 'button'; dayButton.dataset.level = String(calendarActivityLevel(visitors,maximum));
+            dayButton.type = 'button'; dayButton.dataset.level = String(calendarActivityLevel(attendance?.Visitors || 0,maximum));
             dayButton.style.gridColumn = String(Math.floor((dayIndex+firstWeekday)/7)+1); dayButton.style.gridRow = String((date.getUTCDay()+6)%7+1);
-            dayButton.title = dayKey + ' · ' + visitors + ' ' + label('cx_visitors'); dayButton.setAttribute('aria-label',dayButton.title); dayButton.setAttribute('aria-pressed',String(model.selectedDay === dayKey));
+            dayButton.title = calendarDayLabel(dayKey,attendance); dayButton.setAttribute('aria-label',dayButton.title); dayButton.setAttribute('aria-pressed',String(model.selectedDay === dayKey));
             dayButton.disabled = date > new Date();
             dayButton.addEventListener('click',function selectDay() { model.selectedDay = model.selectedDay === dayKey ? null : dayKey; renderVisitCalendar(); renderVisitorMap(); }); grid.append(dayButton);
         }

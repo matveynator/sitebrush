@@ -27204,6 +27204,116 @@ func TestConversionBeaconAdmissionPrivacyAndCancellation(t *testing.T) {
 	}
 }
 
+func TestConversionAdministratorRoleFromBothTransports(t *testing.T) {
+	application, database := newTestApplication(t)
+	application.browserAnalytics = make(chan browserAnalyticsEnvelope, 1)
+	application.analyticsConnections = make(chan struct{}, 1)
+	application.analyticsLosses = make(chan string, 1)
+	if _, err := database.Exec(`INSERT INTO users(domain,email,password,is_admin) VALUES('localhost','admin@example.org','old',1)`); err != nil {
+		t.Fatal(err)
+	}
+	cookie := newAdminSessionCookie(t, application, "admin@example.org")
+	batch := `{"version":2,"visitor":"1111111111111111","view":"2222222222222222","sequence":1,"path":"/","Administrator":true,"signals":[{"kind":"page"}]}`
+	assertObservation := func(wantAdministrator bool) {
+		t.Helper()
+		select {
+		case observation := <-application.browserAnalytics:
+			if observation.event.Administrator != wantAdministrator {
+				t.Fatalf("administrator = %t, want %t", observation.event.Administrator, wantAdministrator)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("visit was not admitted")
+		}
+	}
+	post := func(host string, session *http.Cookie, wantAdministrator bool) {
+		t.Helper()
+		request := httptest.NewRequest(http.MethodPost, host+"/?request=analytics", strings.NewReader(batch))
+		request.Header.Set("Origin", host)
+		request.Header.Set("User-Agent", "Mozilla/5.0")
+		if session != nil {
+			request.AddCookie(session)
+		}
+		response := httptest.NewRecorder()
+		application.browserAnalyticsBeacon(response, request)
+		if response.Code != http.StatusNoContent {
+			t.Fatalf("status = %d, body = %s", response.Code, response.Body.String())
+		}
+		assertObservation(wantAdministrator)
+	}
+	post("http://localhost", nil, false)
+	post("http://localhost", cookie, true)
+	post("http://other.example", cookie, false)
+
+	serverConnection, clientConnection := net.Pipe()
+	finished := make(chan struct{})
+	defer func() {
+		_ = clientConnection.Close()
+		_ = serverConnection.Close()
+		<-finished
+	}()
+	go func() {
+		defer close(finished)
+		buffered := bufio.NewReadWriter(bufio.NewReader(serverConnection), bufio.NewWriter(serverConnection))
+		request, err := http.ReadRequest(buffered.Reader)
+		if err != nil {
+			return
+		}
+		request.RemoteAddr = "127.0.0.1:1234"
+		application.browserAnalyticsSocket(&analyticsPipeWriter{serverConnection, buffered, make(http.Header)}, request)
+	}()
+	if err := clientConnection.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	configuration, err := websocket.NewConfig("ws://localhost/?request=analytics", "http://localhost")
+	if err != nil {
+		t.Fatal(err)
+	}
+	configuration.Header.Set("User-Agent", "Mozilla/5.0")
+	configuration.Header.Set("Cookie", cookie.Name+"="+cookie.Value)
+	connection, err := websocket.NewClient(configuration, clientConnection)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := websocket.Message.Send(connection, batch); err != nil {
+		t.Fatal(err)
+	}
+	assertObservation(true)
+
+	// A connection can outlive the session cookie used for its handshake.
+	if _, err := database.Exec(`UPDATE sessions SET last_used_at=? WHERE token=?`, time.Now().Add(-accountauth.SessionTTL-time.Minute).Unix(), cookie.Value); err != nil {
+		t.Fatal(err)
+	}
+	if err := websocket.Message.Send(connection, batch); err != nil {
+		t.Fatal(err)
+	}
+	assertObservation(false)
+	post("http://localhost", cookie, false)
+}
+
+func TestConversionCollectorOnProtectedManagedPage(t *testing.T) {
+	application, database := newTestApplication(t)
+	const page = "<html><body><h1>Protected page</h1></body></html>"
+	for _, statement := range []string{
+		`INSERT INTO users(domain,email,password,is_admin) VALUES('localhost','admin@example.org','old',1)`,
+		`INSERT INTO page_password_rules(domain,path,password_hash) VALUES('localhost','/private','fixture-hash')`,
+	} {
+		if _, err := database.Exec(statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := database.Exec(`INSERT INTO pages(domain,path,title,html,published) VALUES('localhost','/private','Private',?,1)`, page); err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodGet, "http://localhost/private/", nil)
+	request.AddCookie(newAdminSessionCookie(t, application, "admin@example.org"))
+	request.AddCookie(newPagePasswordTestCookie(PagePasswordRule{Domain: "localhost", Path: "/private", PasswordHash: "fixture-hash"}, request, time.Now()))
+	response := httptest.NewRecorder()
+	application.route(response, request)
+	if response.Code != http.StatusOK || strings.Count(response.Body.String(), analyticsScriptTag(page)) != 1 {
+		t.Fatalf("protected managed page did not include one collector for the page layout: status=%d", response.Code)
+	}
+}
+
 func TestConversionStealthCollectsPublicVisitsAndProtectsConfiguration(t *testing.T) {
 	application, database := newTestApplication(t)
 	for _, statement := range []string{
