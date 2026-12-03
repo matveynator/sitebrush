@@ -43093,7 +43093,7 @@ func (a *App) handleServiceMailRelayRequest(ctx context.Context, r *http.Request
 	}
 	if request.MailMetadata != nil {
 		request.MailMetadata.RelayTransport = strings.ReplaceAll(request.MailMetadata.RelayTransport, "netchan_receiver=unknown", "netchan_receiver="+netChanVersionLabel(netchantransport.LibraryVersion()))
-		request.MailMetadata.RelayTransport = mailmonitor.SafeError(errors.New(request.MailMetadata.RelayTransport))
+		request.MailMetadata.RelayTransport = mailmonitor.SafeTransport(request.MailMetadata.RelayTransport)
 	}
 	if !serviceMailKindIsInstallationRegistration(request.CodeKind) {
 		if _, err := stdmail.ParseAddress(strings.TrimSpace(request.Recipient)); err != nil {

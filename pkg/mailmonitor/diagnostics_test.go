@@ -2,6 +2,7 @@ package mailmonitor
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 )
@@ -71,5 +72,18 @@ func TestDeliveryViewKeepsEnvelopeAndRedactsPeerText(t *testing.T) {
 		diagnostic.SMTPStage != "acceptance" || diagnostic.Failure != "Message rejected" || diagnostic.SMTPServer != "mx.example.com:25" ||
 		!strings.Contains(step.Transport, "source=192.0.2.1:41200") || strings.Contains(step.Transport+step.Detail, "123456") {
 		t.Fatalf("unexpected delivery view: %+v %+v", operation, diagnostic)
+	}
+}
+
+func TestTransportKeepsNetChanPseudoVersionAndRedactsSecrets(t *testing.T) {
+	version := "v2.1.1-0.20261202221316-f61c85fc5805"
+	transport := "transport=netchan netchan_sender=" + version + " netchan_receiver=" + version
+	withSecrets := transport + " token = netchan_sender=" + version + " code=123456 netchan_sender=private-token-placeholder-012345"
+	want := transport + " [redacted] [redacted] netchan_sender=[redacted]"
+	if got := SafeTransport(withSecrets); got != want {
+		t.Fatalf("transport = %q, want %q", got, want)
+	}
+	if strings.Contains(SafeError(errors.New(transport)), version) {
+		t.Fatal("free-form errors retained the pseudo-version")
 	}
 }

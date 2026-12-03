@@ -13,7 +13,7 @@ import (
 	"github.com/matveynator/netchan/v2"
 )
 
-// These are the application's existing hosting/mail wire types. Both fixture
+// These are the application's existing hosting/mail wire types. All fixture
 // modules keep the same package and type names while changing the library.
 type sitebrushNetChanRequest struct {
 	Payload  []byte
