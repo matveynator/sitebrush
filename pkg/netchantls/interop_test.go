@@ -14,16 +14,25 @@ import (
 
 func TestLegacyNetChanWireCompatibility(t *testing.T) {
 	if os.Getenv("SITEBRUSH_NETCHAN_INTEROP_TEST") != "1" {
-		t.Skip("enable SITEBRUSH_NETCHAN_INTEROP_TEST=1 to build both released wire peers")
+		t.Skip("enable SITEBRUSH_NETCHAN_INTEROP_TEST=1 to build current and historical wire peers")
 	}
 	fixtureSource, err := os.ReadFile(filepath.Join("testdata", "interop.go"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	var executables []string
-	for _, fixture := range []struct{ module, version, compiler string }{
-		{"github.com/matveynator/netchan", "v0.0.0-20260802175005-7848addf9431", "1.26.9"},
-		{"github.com/matveynator/netchan/v2", "v2.1.0", "1.27.2"},
+	// Build the current peer with SiteBrush's module graph so the test follows
+	// the NetChan and transport versions that go into the application.
+	current := filepath.Join(t.TempDir(), "peer.exe")
+	buildCurrent := exec.Command("go", "build", "-mod=readonly", "-o", current, "./testdata")
+	buildCurrent.Env = append(os.Environ(), "CGO_ENABLED=0", "GOWORK=off")
+	if output, err := buildCurrent.CombinedOutput(); err != nil {
+		t.Fatalf("build current SiteBrush NetChan peer: %v\n%s", err, output)
+	}
+
+	executables := map[string]string{"current": current}
+	for _, fixture := range []struct{ name, module, version, compiler string }{
+		{"legacy", "github.com/matveynator/netchan", "v0.0.0-20260802175005-7848addf9431", "1.26.9"},
+		{"v2.1.0", "github.com/matveynator/netchan/v2", "v2.1.0", "1.27.2"},
 	} {
 		directory := t.TempDir()
 		source := strings.ReplaceAll(string(fixtureSource), "github.com/matveynator/netchan/v2", fixture.module)
@@ -40,15 +49,13 @@ func TestLegacyNetChanWireCompatibility(t *testing.T) {
 		if output, err := build.CombinedOutput(); err != nil {
 			t.Fatalf("build %s: %v\n%s", fixture.module, err, output)
 		}
-		executables = append(executables, executable)
+		executables[fixture.name] = executable
 	}
-	for _, fixture := range []struct {
-		name           string
-		server, client int
-	}{
-		{"new-client-old-server", 0, 1}, {"old-client-new-server", 1, 0},
+	for _, fixture := range []struct{ server, client string }{
+		{"legacy", "current"}, {"current", "legacy"},
+		{"v2.1.0", "current"}, {"current", "v2.1.0"},
 	} {
-		t.Run(fixture.name, func(t *testing.T) {
+		t.Run(fixture.client+"-client/"+fixture.server+"-server", func(t *testing.T) {
 			server := exec.Command(executables[fixture.server], "listen")
 			output, err := server.StdoutPipe()
 			if err != nil {

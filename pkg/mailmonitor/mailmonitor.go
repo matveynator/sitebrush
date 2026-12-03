@@ -148,11 +148,11 @@ func (store Store) Append(ctx context.Context, event Event) error {
 			address, _ := netip.ParseAddr(metadata.InitiatorIP)
 			metadata.InitiatorIP = address.Unmap().String()
 		}
-		metadata.RelayTransport = SafeError(errors.New(metadata.RelayTransport))
+		metadata.RelayTransport = SafeTransport(metadata.RelayTransport)
 		event.Metadata = &metadata
 	}
 	if event.Transport != "" {
-		event.Transport = SafeError(errors.New(event.Transport))
+		event.Transport = SafeTransport(event.Transport)
 	}
 
 	if event.ClientIP != "" {
@@ -513,18 +513,38 @@ func boundedField(field string, limit int) string {
 
 var sensitiveErrorPart = regexp.MustCompile(`(?i)(https?://\S+|(?:token|code|password|secret|key)\s*[=:]\s*[^\s&]+|\b[0-9]{6,8}\b|\b[0-9a-f]{32,}\b|\b[A-Za-z0-9_-]{24,}\b)`)
 
+// A Go pseudo-version ends in a public commit hash. Keep it only in the
+// named NetChan transport fields; error text still uses the secret filter.
+var transportDiagnosticPart = regexp.MustCompile(`\bnetchan_(?:sender|receiver)=v[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}-(?:0\.)?[0-9]{14}-[a-f0-9]{12}\b|` + sensitiveErrorPart.String())
+
+// SafeTransport preserves public NetChan versions in persisted diagnostics.
+func SafeTransport(message string) string {
+	return safeDiagnostic(message, func(transport string) string {
+		return transportDiagnosticPart.ReplaceAllStringFunc(transport, func(part string) string {
+			if strings.HasPrefix(part, "netchan_sender=") || strings.HasPrefix(part, "netchan_receiver=") {
+				return part
+			}
+			return "[redacted]"
+		})
+	})
+}
+
 // SMTP errors can contain reflected request data, so monitoring stores only bounded diagnostics.
 func SafeError(err error) string {
 	if err == nil {
 		return ""
 	}
-	message := strings.Map(func(character rune) rune {
+	return safeDiagnostic(err.Error(), func(message string) string {
+		return sensitiveErrorPart.ReplaceAllString(message, "[redacted]")
+	})
+}
+
+func safeDiagnostic(message string, redact func(string) string) string {
+	message = strings.Map(func(character rune) rune {
 		if character < 32 || character == 127 {
 			return ' '
 		}
 		return character
-	}, err.Error())
-	message = sensitiveErrorPart.ReplaceAllString(message, "[redacted]")
-	message = strings.Join(strings.Fields(message), " ")
-	return boundedField(message, 500)
+	}, message)
+	return boundedField(strings.Join(strings.Fields(redact(message)), " "), 500)
 }
