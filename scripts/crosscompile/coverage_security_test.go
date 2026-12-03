@@ -216,9 +216,7 @@ func TestCrossCompilePackagesAndCleansDesktopArtifactsWithoutLeakingPaths(t *tes
 	if err := os.WriteFile(filepath.Join(binDirectory, "cp"), []byte("#!/bin/sh\nlast=\"\"\nfor argument do last=\"$argument\"; done\ncase \"$1\" in\n-R) /bin/mkdir -p \"$last\";;\n*) printf binary > \"$last\";;\nesac\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(binDirectory, "ln"), []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	writeCommandStub(t, binDirectory, "codesign", `case "$1" in --force|--verify) exit 0;; *) exit 98;; esac`)
 	if err := os.WriteFile(filepath.Join(binDirectory, "hdiutil"), []byte("#!/bin/sh\nlast=\"\"\nfor argument do last=\"$argument\"; done\nprintf dmg > \"$last\"\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
