@@ -186,6 +186,9 @@ func legacySMTPConfig(targetHost string) *tls.Config {
 
 func (sender DirectSender) sendSMTP(ctx context.Context, targetHost, endpoint, fromAddress, toAddress string, payload []byte, mode string) (deliveryErr error) {
 	report := SMTPReport{Stage: "connect", Server: endpoint, MX: targetHost, Failure: "SMTP connection failed"}
+	if sender.SourceIP != nil {
+		report.Source = sender.SourceIP.String()
+	}
 	defer func() {
 		if deliveryErr != nil {
 			report = smtpFailure(report, deliveryErr)
