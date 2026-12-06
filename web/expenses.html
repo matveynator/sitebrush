@@ -54,7 +54,7 @@
     <div data-control-activity></div>
     <p data-control-status role="status"></p>
     <details data-control-history hidden>
-      <summary>{{if eq .LanguageCode "ru"}}Просмотренные ошибки{{else}}Reviewed errors{{end}}</summary>
+      <summary>{{if eq .LanguageCode "ru"}}История ошибок{{else}}Error history{{end}}</summary>
       <ul></ul>
     </details>
   </section>
@@ -531,21 +531,7 @@
         <h3>{{index .T "billing_temporary_sites_active"}}</h3>
         <div class="server-temporary-list">
           {{range .ActivePublicTrialSites}}
-          <article class="server-temporary-row">
-            <div class="server-temporary-identity">
-              <a href="https://{{.Domain}}/" target="_blank" rel="noopener noreferrer">{{.Domain}}</a>
-              <small>{{index $.T "billing_temporary_sites_created"}}: {{.CreatedAt}}</small>
-              {{if .SourceURL}}<small>{{index $.T "billing_temporary_sites_source"}}: <a href="{{.SourceURL}}" target="_blank" rel="noopener noreferrer">{{.SourceURL}}</a></small>{{end}}
-            </div>
-            <div class="server-temporary-status">
-              <strong>{{with index $.T (printf "test_drive_status_%s" .Status)}}{{.}}{{else}}{{.Status}}{{end}}</strong>
-              <small>{{index $.T "billing_temporary_sites_delete_after"}}: {{.DeleteAfter}}</small>
-            </div>
-            <details class="server-temporary-detail">
-              <summary>{{index $.T "server_installations_details"}}</summary>
-              <div>{{if .VerifiedEmail}}{{index $.T "billing_temporary_sites_verified_email"}}: {{.VerifiedEmail}}{{end}}{{if .ClientIP}} · {{index $.T "billing_temporary_sites_ip"}}: {{.ClientIP}}{{end}}{{if .LastActiveAt}} · {{index $.T "test_drive_admin_last_activity"}}: {{.LastActiveAt}}{{end}}{{if .LastError}} · {{.LastError}}{{end}}</div>
-            </details>
-          </article>
+          {{template "temporary-site-row" (trialRow $.T . true)}}
           {{else}}<p class="server-workspace-empty">{{index .T "billing_temporary_sites_active_empty"}}</p>{{end}}
         </div>
       </div>
@@ -554,17 +540,7 @@
         <h3>{{index .T "billing_temporary_sites_cleanup_pending"}} · {{len .CleanupPendingTrialSites}}</h3>
         <div class="server-temporary-list">
           {{range .CleanupPendingTrialSites}}
-          <article class="server-temporary-row">
-            <div class="server-temporary-identity">
-              <strong>{{.Domain}}</strong>
-              <small>{{index $.T "billing_temporary_sites_created"}}: {{.CreatedAt}}</small>
-              {{if .LastError}}<small role="alert">{{.LastError}}</small>{{end}}
-            </div>
-            <div class="server-temporary-status">
-              <strong>{{with index $.T (printf "test_drive_status_%s" .Status)}}{{.}}{{else}}{{.Status}}{{end}}</strong>
-              <small>{{index $.T "billing_temporary_sites_delete_after"}}: {{.DeleteAfter}}</small>
-            </div>
-          </article>
+          {{template "temporary-site-row" (trialRow $.T . false)}}
           {{end}}
         </div>
       </div>
@@ -574,13 +550,7 @@
         <summary>{{index .T "billing_temporary_sites_history"}} · {{len .ArchivedPublicTrialSites}}</summary>
         <div class="server-temporary-list">
           {{range .ArchivedPublicTrialSites}}
-          <article class="server-temporary-row">
-            <div class="server-temporary-identity"><strong>{{.Domain}}</strong><small>{{index $.T "billing_temporary_sites_created"}}: {{.CreatedAt}}</small></div>
-            <div class="server-temporary-status">
-              <strong>{{with index $.T (printf "test_drive_status_%s" .Status)}}{{.}}{{else}}{{.Status}}{{end}}</strong>
-              {{if .DeletedAt}}<small>{{index $.T "billing_temporary_sites_deleted"}}: {{.DeletedAt}}</small>{{end}}
-            </div>
-          </article>
+          {{template "temporary-site-row" (trialRow $.T . false)}}
           {{end}}
         </div>
       </details>
@@ -1559,6 +1529,57 @@
     <button type="button" data-server-client-filter="over-limit" aria-pressed="false">{{index .T "server_clients_over_limit"}} <span data-client-filter-count="over-limit">0</span></button>
   </div>
 </div>
+{{end}}
+
+{{define "temporary-site-row"}}
+  {{$site := .Site}}
+  {{$creator := $site.CreatorEmail}}
+  {{$copiedFrom := $site.CopiedFrom}}
+  <article class="server-temporary-row">
+    <div class="server-temporary-identity">
+      {{if .Active}}<a href="https://{{$site.Domain}}/" target="_blank" rel="noopener noreferrer">{{$site.Domain}}</a>{{else}}<strong>{{$site.Domain}}</strong>{{end}}
+      {{with trialTime $site.CreatedAt}}<small>{{index $.T "billing_temporary_sites_created"}} · {{.}}</small>{{end}}
+      {{if $copiedFrom}}<small>{{index .T "billing_temporary_sites_source"}} · <a href="{{$copiedFrom}}" target="_blank" rel="noopener noreferrer">{{$copiedFrom}}</a></small>{{end}}
+      {{if and $site.SourceURL (ne $site.SourceURL $copiedFrom)}}<small>{{index .T "billing_trial_source_requested"}} · <a href="{{$site.SourceURL}}" target="_blank" rel="noopener noreferrer">{{$site.SourceURL}}</a></small>{{end}}
+      {{if $creator}}<small>{{index .T "billing_trial_creator_email"}} · {{$creator}}</small>{{end}}
+      {{if $site.VerifiedEmail}}<small>{{index .T "billing_temporary_sites_verified_email"}} · {{$site.VerifiedEmail}}</small>{{end}}
+      {{if $site.ClientIP}}<small>{{index .T "billing_temporary_sites_ip"}} · {{$site.ClientIP}} · {{or $site.City (index .T "billing_trial_city_unknown")}}</small>{{end}}
+    </div>
+    <div class="server-temporary-status">
+      <strong>{{with index .T (printf "test_drive_status_%s" $site.Status)}}{{.}}{{else}}{{$site.Status}}{{end}}</strong>
+      <small>{{index .T "billing_trial_registration"}} · {{index .T (printf "billing_trial_registration_%s" $site.RegistrationStage)}}</small>
+      {{with trialTime $site.FirstOpenedAt}}<small>{{index $.T "billing_trial_editor_session"}} · {{.}}</small>{{end}}
+      {{with $site.CopyStatus}}<small>{{index $.T "billing_trial_copy"}} · {{index $.T (printf "billing_trial_copy_%s" .)}}</small>{{end}}
+      {{if $site.DeletedAt}}
+      {{with trialTime $site.DeletedAt}}<small>{{index $.T "billing_temporary_sites_deleted"}} · {{.}}</small>{{end}}
+      {{else if not $site.ActivatedAt}}
+      {{with trialTime $site.DeleteAfter}}<small>{{index $.T "billing_temporary_sites_delete_after"}} · {{.}}</small>{{end}}
+      {{end}}
+    </div>
+    {{if or $site.LastError $site.CopyError $site.CopyStartedAt $site.LastMailAt $site.ActivatedAt $site.LastActiveAt $site.LastIP $site.PendingEmail $site.IPChanges $site.MailCount $site.CodeAttempts $site.City}}
+    <details class="server-temporary-detail">
+      <summary>{{index .T "server_installations_details"}}</summary>
+      <div>
+        {{with trialTime $site.CopyStartedAt}}<div>{{index $.T "billing_trial_copy_started_at"}} · {{.}}</div>{{end}}
+        {{with $site.CopyError}}<div>{{.}}</div>{{end}}
+        {{if $site.PendingEmail}}<div>{{index .T "test_drive_admin_pending_email"}} · {{$site.PendingEmail}}</div>{{end}}
+        {{if gt (len $site.EmailHistory) 1}}<div>{{index .T "billing_trial_email_history"}}{{range $site.EmailHistory}} · {{.}}{{end}}</div>{{end}}
+        {{with trialTime $site.LastMailAt}}<div>{{index $.T "billing_trial_last_mail"}} · {{.}}</div>{{end}}
+        {{if $site.MailCount}}<div>{{index .T "test_drive_admin_mail_count"}} · {{$site.MailCount}}</div>{{end}}
+        {{if $site.CodeAttempts}}<div>{{index .T "billing_trial_code_attempts"}} · {{$site.CodeAttempts}}</div>{{end}}
+        {{with trialTime $site.ActivatedAt}}<div>{{index $.T "test_drive_status_activated"}} · {{.}}</div>{{end}}
+        {{with trialTime $site.LastActiveAt}}<div>{{index $.T "test_drive_admin_last_activity"}} · {{.}}</div>{{end}}
+        {{if $site.LastIP}}<div>{{index .T "test_drive_admin_last_ip"}} · {{$site.LastIP}} · {{or $site.LastCity (index .T "billing_trial_city_unknown")}}</div>{{end}}
+        {{if $site.IPChanges}}
+        <div>{{index .T "test_drive_admin_ip_history"}}</div>
+        <ul>{{range $site.IPChanges}}<li>{{.IP}} · {{or .City (index $.T "billing_trial_city_unknown")}}{{with trialTime .At}} · {{.}}{{end}}</li>{{end}}</ul>
+        {{end}}
+        {{if or $site.City $site.LastCity}}{{trialGeoAttribution}}{{end}}
+        {{with $site.LastError}}<div role="alert">{{.}}</div>{{end}}
+      </div>
+    </details>
+    {{end}}
+  </article>
 {{end}}
 
 {{define "invoice-ledger"}}

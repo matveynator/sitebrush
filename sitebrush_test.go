@@ -3270,7 +3270,7 @@ func TestRegistrationSettingsScopeTrialAndDemoNavigation(t *testing.T) {
 		`{{if and $.AutoRegistrationEnabled (eq $.SelectedServerSection "demo")}}<section class="server-config-view" data-server-config-view="demo"`,
 		`{{if .CleanupPendingTrialSites}}`,
 		`{{range .CleanupPendingTrialSites}}`,
-		`{{if .DeletedAt}}`,
+		`{{if $site.DeletedAt}}`,
 	} {
 		if !strings.Contains(page, fragment) {
 			t.Errorf("registration-dependent interface is missing guard %q", fragment)
@@ -3967,7 +3967,7 @@ func TestMobileServicePageDesignCoversEverySharedTemplate(t *testing.T) {
 		if !strings.Contains(templateText, "technical_pages.css") {
 			continue
 		}
-		if _, parseErr := template.New(filepath.Base(templatePath)).Parse(templateText); parseErr != nil {
+		if _, parseErr := parseEmbeddedPageTemplate(filepath.Base(templatePath), templateBytes); parseErr != nil {
 			t.Errorf("parse %s: %v", templatePath, parseErr)
 		}
 		coveredTemplates = append(coveredTemplates, filepath.Base(templatePath))
@@ -16984,6 +16984,61 @@ func TestExpiredPublicTrialCleanupKeepsRegisteredSiteAndDeletesAnonymousSite(t *
 	}
 }
 
+func TestTemporarySiteDiagnosticsPreserveProgressAfterExpiry(t *testing.T) {
+	application, _ := newTestApplication(t)
+	const domain = "trial.example.org"
+	const requestedSource = "https://source.example.org/"
+	const copiedSource = "https://redirected.example.org/"
+	const secret = "editor-session"
+	now := time.Now().UTC()
+	if err := application.withServerControlDatabaseWrite(context.Background(), "fixture-trial-diagnostics", func(database *sql.DB) error {
+		_, err := database.Exec(`INSERT INTO public_trial_sites(domain,source_url,status,created_at,delete_after,session_hash,client_ip,last_ip,ip_history,email_history,pending_email,mail_count) VALUES(?,?,'email_pending',?,?,?,'192.0.2.10','192.0.2.11',?,'["first@example.org","second@example.org"]','second@example.org',1)`, domain, requestedSource, now.Format(time.RFC3339), now.Add(time.Hour).Format(time.RFC3339), testDriveHash(secret), `[{"ip":"192.0.2.11","at":"2026-12-03T00:00:00Z"}]`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodPost, "https://"+domain+"/?grab", nil)
+	if id, _ := application.beginTestDriveCopy(request, domain, "started"); id != 0 {
+		t.Fatal("an unrelated browser started a copy journal entry")
+	}
+	request.AddCookie(&http.Cookie{Name: "sitebrush_test_drive", Value: secret})
+	id, analysis := application.beginTestDriveCopy(request, domain, "analyzing")
+	if id == 0 || analysis == "" {
+		t.Fatal("copy analysis was not recorded")
+	}
+	application.recordTestDriveCopyResult(id, analysis, "analyzed", "", nil)
+	_, importAttempt := application.beginTestDriveCopy(request, domain, "started")
+	if importAttempt == "" || importAttempt == analysis {
+		t.Fatal("import did not get a new start marker")
+	}
+	application.finishTestDriveCopy(id, importAttempt, copiedSource, true, nil)
+	application.recordTestDriveCopyResult(id, analysis, "analysis_failed", "", errors.New("stale analysis"))
+	if err := application.withServerControlDatabaseWrite(context.Background(), "fixture-archive-trial", func(database *sql.DB) error {
+		return (hostingandsupport.Store{DB: database}).ArchivePublicTrialSite(context.Background(), id, now.Add(2*time.Hour))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := application.withServerControlDatabaseRead(context.Background(), "fixture-read-trial-history", func(database *sql.DB) error {
+		sites, err := (hostingandsupport.Store{DB: database}).PublicTrialSitesWithError(context.Background())
+		if err != nil {
+			return err
+		}
+		if len(sites) != 1 {
+			return fmt.Errorf("trial history contains %d rows", len(sites))
+		}
+		site := sites[0]
+		if site.Status != "expired" || site.RegistrationStage() != "email_pending" || site.SourceURL != requestedSource || site.CopiedFrom() != copiedSource || site.CopyStatus != "partial" || site.CopyStartedAt == "" || site.CopyError != "" {
+			return fmt.Errorf("trial progress after expiry: %+v", site)
+		}
+		if site.CreatorEmail() != "first@example.org" || site.PendingEmail != "second@example.org" || site.ClientIP != "192.0.2.10" || site.LastIP != "192.0.2.11" || len(site.IPChanges) != 1 || site.IPChanges[0].IP != site.LastIP {
+			return fmt.Errorf("trial origin after expiry: %+v", site)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestSimplifiedExpensesShowsTestDriveUnderRegistrationAfterExplicitPermission(t *testing.T) {
 	templateBytes, err := fs.ReadFile(embeddedWebFiles, "web/expenses.html")
 	if err != nil {
@@ -16993,6 +17048,7 @@ func TestSimplifiedExpensesShowsTestDriveUnderRegistrationAfterExplicitPermissio
 	if err != nil {
 		t.Fatal(err)
 	}
+	createdAt := time.Date(2026, 12, 3, 1, 55, 21, 0, time.Local).Format(time.RFC3339)
 	view := map[string]any{
 		"Domain":                     "sitebrush.example",
 		"Title":                      "Server expenses",
@@ -17021,7 +17077,11 @@ func TestSimplifiedExpensesShowsTestDriveUnderRegistrationAfterExplicitPermissio
 		}},
 		"CleanupPendingTrialSites": []hostingandsupport.PublicTrialSite{{Domain: "cleanup.sitebrush.example", Status: "cleanup_pending"}},
 		"ArchivedPublicTrialSites": []hostingandsupport.PublicTrialSite{{
-			Domain: "deleted.sitebrush.example", SourceURL: "https://old.example/", CreatedAt: "old-created", DeletedAt: "deleted-at",
+			Domain: "deleted.sitebrush.example", SourceURL: "https://old.example/", Status: "expired", CreatedAt: createdAt, DeletedAt: createdAt,
+			CopiedURL: "https://resolved.example/", CopyStatus: "partial", FirstOpenedAt: createdAt, MailCount: 1,
+			ClientIP: "192.0.2.10", City: "Initial City", LastIP: "192.0.2.11", LastCity: "Last City",
+			EmailHistory: []string{"creator@example.org", "other@example.org"}, PendingEmail: "other@example.org",
+			IPChanges: []hostingandsupport.PublicTrialIPChange{{IP: "192.0.2.11", At: createdAt, City: "Last City"}},
 		}},
 	}
 	var rendered bytes.Buffer
@@ -17042,6 +17102,14 @@ func TestSimplifiedExpensesShowsTestDriveUnderRegistrationAfterExplicitPermissio
 		if !strings.Contains(body, expectedRecord) {
 			t.Fatalf("disabled Test Drive hid history or cleanup: %s", expectedRecord)
 		}
+	}
+	for _, expected := range []string{"https://resolved.example/", "creator@example.org", "other@example.org", "192.0.2.10 · Initial City", "192.0.2.11 · Last City", "Editor session opened", "Awaiting email confirmation", "Partially copied", "03.12.2026, 01:55:21"} {
+		if !strings.Contains(body, expected) {
+			t.Fatalf("temporary site history missing %q", expected)
+		}
+	}
+	if strings.Contains(body, createdAt) {
+		t.Fatal("temporary site history rendered a raw timestamp")
 	}
 	for _, hiddenFragment := range []string{
 		`name="demo_site_enabled"`,
@@ -27333,7 +27401,7 @@ func TestAccountSessionPersistentCookieAndRollingIdleExpiry(t *testing.T) {
 
 func TestConversionBeaconAdmissionPrivacyAndCancellation(t *testing.T) {
 	application := &App{browserAnalytics: make(chan browserAnalyticsEnvelope, 1)}
-	payload := `{"version":2,"visitor":"1111111111111111","view":"2222222222222222","sequence":1,"path":"/","referrer":"https://github.com/project?token=private","signals":[{"kind":"page","at":0}],"address":"private","language":"private","timezone":"private","client":{"user_agent":"private"},"fingerprint":"private"}`
+	payload := `{"version":2,"visitor":"1111111111111111","view":"2222222222222222","sequence":1,"path":"/","campaign":{"Source":"chatgpt.com","Name":"launch"},"referrer":"https://github.com/project?token=private","signals":[{"kind":"page","at":0}],"address":"private","language":"private","timezone":"private","client":{"user_agent":"private"},"fingerprint":"private"}`
 	request := httptest.NewRequest("POST", "http://localhost/?request=analytics", strings.NewReader(payload))
 	request.Header.Set("Origin", "http://localhost")
 	request.Header.Set("User-Agent", "Mozilla/5.0")
@@ -27356,8 +27424,8 @@ func TestConversionBeaconAdmissionPrivacyAndCancellation(t *testing.T) {
 	if strings.Contains(string(encoded), "private") {
 		t.Fatalf("metadata persisted: %s", encoded)
 	}
-	if event.Source != "GitHub" && event.Source != "github.com" {
-		t.Fatalf("source %q", event.Source)
+	if event.Source != "ChatGPT" || event.Attribution.Kind != "ai" || event.Attribution.Evidence != "utm" || event.Referrer != "https://github.com/project" {
+		t.Fatalf("campaign attribution = %+v, referrer = %q", event.Attribution, event.Referrer)
 	}
 	request = httptest.NewRequest("POST", "http://localhost/?request=analytics", strings.NewReader(payload))
 	request.Header.Set("Origin", "https://external.example")
@@ -33270,6 +33338,16 @@ func TestMailQueueDistinguishesPermanentAndTemporaryRecipientDNS(t *testing.T) {
 		return errors.New("unexpected SMTP attempt")
 	}
 	stop, done := make(chan struct{}), make(chan struct{})
+	if err := os.MkdirAll(application.storageRootDir(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	incidents, journalDone := make(chan controlIncidentRequest), make(chan struct{})
+	application.controlIncidents = incidents
+	go func() {
+		defer close(journalDone)
+		application.runControlIncidentJournal(stop, incidents)
+	}()
+	defer func() { close(stop); <-journalDone }()
 	tasks := make(chan mailout.Task, 2)
 	application.durableMailTasks = tasks
 	newTask := func(recipient string) mailout.Task {
@@ -33279,6 +33357,12 @@ func TestMailQueueDistinguishesPermanentAndTemporaryRecipientDNS(t *testing.T) {
 	if err := application.submitDurableMailTask(stop, rejected); !mailout.IsPermanentFailure(err) || mailDeliveryFailure(err) != mailout.RecipientDomainInvalid {
 		t.Fatalf("reserved domain admission: %v", err)
 	}
+	if snapshot := application.exchangeControlIncident(controlIncidentRequest{}, stop); snapshot.Error != "" || len(snapshot.Incidents) != 0 {
+		t.Fatalf("reserved domain raised a server incident: %+v", snapshot)
+	}
+	if events := mailMonitorEventsForTest(t, application, "local"); len(events) != 1 || events[0].Stage != "failed" || !strings.Contains(events[0].Detail, mailout.RecipientDomainInvalid) {
+		t.Fatalf("recipient validation missing from message history: %+v", events)
+	}
 	ctx := context.Background()
 	queued := newTask("admin@nonexistent.example.org")
 	if err := application.withMailOutboxTransaction(ctx, "test-queued-mail", func(db *sql.Tx) error {
@@ -33287,8 +33371,9 @@ func TestMailQueueDistinguishesPermanentAndTemporaryRecipientDNS(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	go func() { defer close(done); application.runDurableMailProcess(stop, tasks) }()
-	defer func() { close(stop); <-done }()
+	workerStop := make(chan struct{})
+	go func() { defer close(done); application.runDurableMailProcess(workerStop, tasks) }()
+	defer func() { close(workerStop); <-done }()
 	temporary := newTask("admin@temporary.example.org")
 	if err := application.submitDurableMailTask(stop, temporary); err != nil {
 		t.Fatalf("temporary DNS failure rejected at submission: %v", err)
@@ -33321,6 +33406,12 @@ func TestMailQueueDistinguishesPermanentAndTemporaryRecipientDNS(t *testing.T) {
 			t.Fatal("recipient checks did not settle")
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+	snapshot := application.exchangeControlIncident(controlIncidentRequest{}, stop)
+	if snapshot.Error != "" || !slices.ContainsFunc(snapshot.Incidents, func(incident controlIncident) bool {
+		return incident.ID == "mail-recipient-temporary.example.org" && incident.Active
+	}) {
+		t.Fatalf("DNS outage missing from server diagnostics: %+v", snapshot)
 	}
 }
 
@@ -39703,7 +39794,7 @@ func TestControlDatabaseReadersCannotWrite(t *testing.T) {
 	}
 }
 
-func TestControlIncidentReviewSurvivesRestart(t *testing.T) {
+func TestControlIncidentReviewAndClosureSurviveRestart(t *testing.T) {
 	root := t.TempDir()
 	application := &App{storagePath: root, storageRealRoot: root}
 	if err := os.MkdirAll(application.storageRootDir(), 0700); err != nil {
@@ -39721,17 +39812,31 @@ func TestControlIncidentReviewSurvivesRestart(t *testing.T) {
 	stop, done := launch()
 	application.recordControlIncident("test-incident", "save-registration-settings", "test queue failure")
 	review := application.exchangeControlIncident(controlIncidentRequest{reviewID: "test-incident", reviewer: "admin@example.com"}, nil)
-	close(stop)
-	<-done
 	if review.Error != "" || len(review.Incidents) != 1 || review.Incidents[0].ReviewedBy != "admin@example.com" {
 		t.Fatalf("review result: %+v", review)
 	}
-	stop, done = launch()
-	restored := application.exchangeControlIncident(controlIncidentRequest{}, nil)
+	const mailID = "mail-recipient-demo.example"
+	application.recordMailHealth(mailID, "mail-recipient", "invalid recipient domain", true)
+	current := application.exchangeControlIncident(controlIncidentRequest{}, nil)
+	closure := controlIncidentClosure{ID: mailID, Updated: current.Incidents[0].Updated}
+	closeMail := controlIncidentRequest{closure: closure, reviewer: "admin@example.com"}
+	closed := application.exchangeControlIncident(closeMail, nil)
 	close(stop)
 	<-done
-	if restored.Error != "" || len(restored.Incidents) != 1 || restored.Incidents[0].ReviewedAt.IsZero() {
-		t.Fatalf("review did not survive restart: %+v", restored)
+	if closed.Error != "" || closed.Incidents[0].ClosedBy != "admin@example.com" || closed.Incidents[0].ReviewedBy != "admin@example.com" {
+		t.Fatalf("closure result: %+v", closed)
+	}
+	stop, done = launch()
+	defer func() { close(stop); <-done }()
+	application.recordMailHealth(mailID, "mail-recipient", "successful route check", false)
+	restored := application.exchangeControlIncident(controlIncidentRequest{}, nil)
+	if restored.Error != "" || len(restored.Incidents) != 2 || restored.Incidents[1].ReviewedAt.IsZero() || !restored.Incidents[0].ClosedAt.Equal(closed.Incidents[0].ClosedAt) {
+		t.Fatalf("review or closure did not survive restart: %+v", restored)
+	}
+	application.recordMailHealth(mailID, "mail-recipient", "another message failed", true)
+	repeatedClose := application.exchangeControlIncident(closeMail, nil)
+	if repeatedClose.Error != "" || len(repeatedClose.Incidents) != 3 || !repeatedClose.Incidents[0].ClosedAt.IsZero() || repeatedClose.Incidents[0].Count != 1 || repeatedClose.Incidents[1].ClosedAt.IsZero() {
+		t.Fatalf("new failure or closed history was lost: %+v", repeatedClose)
 	}
 }
 

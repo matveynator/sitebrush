@@ -23,7 +23,7 @@ function browser(localStorage, sessionStorage, pathname, automaticAcknowledgemen
     }
     const window={WebSocket:Socket,crypto:{getRandomValues:bytes=>bytes.fill(++identity)},setTimeout:(callback,delay)=>{timers.push({callback,delay,at:clock+delay,identifier:++timerIdentity});return timerIdentity;},setInterval:callback=>{intervals.push(callback);return intervals.length;},clearTimeout:identifier=>{const scheduledTimer=timers.find(timer=>timer.identifier===identifier);if(scheduledTimer)scheduledTimer.cancelled=true;},addEventListener:(name,callback)=>{windows[name]=callback;},innerHeight:600,innerWidth:1200,scrollY:0};
     const document={readyState:'complete',visibilityState:'visible',referrer:'https://github.com/project?token=referrer-secret',documentElement:{scrollHeight:1200},body:{scrollHeight:1200},querySelectorAll:()=>[],addEventListener:(name,callback)=>{const previousCallback=documents[name];documents[name]=previousCallback?function documentCallbacks(event){previousCallback(event);callback(event);}:callback;}};
-    const location={href:'https://site.example'+pathname+'?token=url-secret&utm_source=github&utm_campaign=launch',pathname,search:'?token=url-secret&utm_source=github&utm_campaign=launch',origin:'https://site.example',host:'site.example',protocol:'https:'};
+    const location={href:'https://site.example'+pathname+'?token=url-secret&utm_source=chatgpt.com&utm_campaign=launch',pathname,search:'?token=url-secret&utm_source=chatgpt.com&utm_campaign=launch',origin:'https://site.example',host:'site.example',protocol:'https:'};
     const fetch = async function deliverHTTP(address, options) { posts.push({address, options}); return {status: httpAccepted ? 204 : 503}; };
     vm.runInNewContext(source,{window,document,localStorage,sessionStorage,fetch,navigator:{sendBeacon:(address,blob)=>{beacons.push(blob);return beaconAccepted;}},location,URL,URLSearchParams,performance:{now:()=>clock},crypto:window.crypto,WebSocket:Socket,Uint8Array,TextEncoder,Date,console,Blob,AbortController});
     timers.shift().callback();
@@ -33,7 +33,7 @@ function browser(localStorage, sessionStorage, pathname, automaticAcknowledgemen
  const local=storage(),session=storage();const first=browser(local,session,'/');first.sockets[0].open();
  assert.equal(first.sockets[0].sent.length,1);
  assert.equal(first.sockets[0].sent[0].version,2);
- assert.equal(first.sockets[0].sent[0].campaign.Source,'github');
+ assert.equal(first.sockets[0].sent[0].campaign.Source,'chatgpt.com');
  assert.equal(first.sockets[0].sent[0].referrer,'https://github.com/project');
  assert.equal(first.sockets[0].sent[0].signals[0].kind,'page');
  for(let index=0;index<10;index++)first.window.SiteBrushAnalytics.event('purchase');
@@ -67,6 +67,7 @@ function browser(localStorage, sessionStorage, pathname, automaticAcknowledgemen
  assert.equal(fallback.posts[0].options.method, 'POST');
  assert.equal(fallback.posts[0].options.credentials, 'same-origin');
  assert.equal(JSON.parse(fallback.posts[0].options.body).signals[0].kind, 'page');
+ assert.equal(JSON.parse(fallback.posts[0].options.body).campaign.Source, 'chatgpt.com');
  assert.equal(fallbackSession.getItem('sitebrush.analytics.pending.v2'), null, 'HTTP 204 must acknowledge the batch');
  const refusedSession = storage();
  const refused = browser(storage(), refusedSession, '/storage-rejected', false, false, false);

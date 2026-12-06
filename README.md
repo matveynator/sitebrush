@@ -241,7 +241,6 @@ The **server version is recommended** for a public website. Desktop builds are u
 | <img src="https://img.shields.io/badge/Windows-0078D4?logo=windows11&logoColor=white" alt="Windows"> | [amd64 ZIP](https://sitebrush.com/download/latest/desktop-app/sitebrush_windows_amd64_desktop.exe.zip) · [arm64 ZIP](https://sitebrush.com/download/latest/desktop-app/sitebrush_windows_arm64_desktop.exe.zip)                                                                                                                                                                                                                        | [amd64 EXE](https://sitebrush.com/download/latest/server-app/sitebrush_windows_amd64.exe) · [arm64 EXE](https://sitebrush.com/download/latest/server-app/sitebrush_windows_arm64.exe)   |
 | <img src="https://img.shields.io/badge/FreeBSD-AB2B28?logo=freebsd&logoColor=white" alt="FreeBSD">   | —                                                                                                                                                                                                                                                                                                                                                                                                                                      | [amd64](https://sitebrush.com/download/latest/server-app/sitebrush_freebsd_amd64) · [arm64](https://sitebrush.com/download/latest/server-app/sitebrush_freebsd_arm64)                   |
 | <img src="https://img.shields.io/badge/OpenBSD-F2CA30?logo=openbsd&logoColor=black" alt="OpenBSD">   | —                                                                                                                                                                                                                                                                                                                                                                                                                                      | [amd64](https://sitebrush.com/download/latest/server-app/sitebrush_openbsd_amd64) · [arm64](https://sitebrush.com/download/latest/server-app/sitebrush_openbsd_arm64)                   |
-| <img src="https://img.shields.io/badge/NetBSD-F0544C?logo=netbsd&logoColor=white" alt="NetBSD">      | —                                                                                                                                                                                                                                                                                                                                                                                                                                      | [amd64](https://sitebrush.com/download/latest/server-app/sitebrush_netbsd_amd64) · [arm64](https://sitebrush.com/download/latest/server-app/sitebrush_netbsd_arm64)                     |
 
 Linux desktop builds use **GTK 4.1** for newer distributions and **GTK 4.0** for older LTS distributions.
 
@@ -249,159 +248,136 @@ Linux desktop builds use **GTK 4.1** for newer distributions and **GTK 4.0** for
 
 # Install the server version
 
-Each block below is ready to copy and paste. It automatically selects `amd64` or `arm64`, downloads SiteBrush, makes it executable, and installs the system service.
+| Platform | Architectures |
+| --- | --- |
+| Linux | amd64, arm64 |
+| macOS | Intel amd64, Apple Silicon arm64 |
+| FreeBSD | amd64, arm64 |
+| OpenBSD | amd64, arm64 |
+| Windows | amd64 (x64), arm64 |
 
-On Unix systems the service starts with root privileges to apply system tuning and open ports 80/443, then runs SiteBrush under a dedicated service account. The data directory selected in the installer becomes its working directory and database root. Windows uses a dedicated virtual service account.
+## Unix
 
-<details open>
-<summary><img src="https://sitebrush.com/p/04b158d78c93b65c714bb6256da221a490a73a31d1159732fe66604b68a64799.png" alt="Linux" width="28" align="middle"> <strong>Linux — copy and paste into the terminal</strong></summary>
-
-```sh
-(
-  set -eu
-
-  case "$(uname -m)" in
-    x86_64|amd64) ARCH="amd64" ;;
-    aarch64|arm64) ARCH="arm64" ;;
-    *) echo "Unsupported CPU architecture: $(uname -m)" >&2; exit 1 ;;
-  esac
-
-  sudo mkdir -p /usr/local/bin
-  sudo curl -fL \
-    "https://sitebrush.com/download/latest/server-app/sitebrush_linux_${ARCH}" \
-    -o /usr/local/bin/sitebrush
-  sudo chmod +x /usr/local/bin/sitebrush
-  sudo /usr/local/bin/sitebrush -install
-)
-```
-
-The installer detects the available Linux service manager and configures automatic startup.
-
-</details>
-
-<details>
-<summary><img src="https://sitebrush.com/p/fbad588e1b8c94b6b80708bc9917706efe4e7b5757c09e0946831b90e3e75722.png" alt="macOS" width="28" align="middle"> <strong>macOS — Intel and Apple Silicon</strong></summary>
+Open a root shell, run `sh`, and paste this block. It selects and verifies the server binary for your system, then starts the service setup.
 
 ```sh
 (
   set -eu
+  if [ "$(id -u)" != 0 ]; then
+    echo "Run this installer as root." >&2
+    exit 1
+  fi
 
-  case "$(uname -m)" in
-    x86_64|amd64) ARCH="amd64" ;;
-    arm64|aarch64) ARCH="arm64" ;;
-    *) echo "Unsupported CPU architecture: $(uname -m)" >&2; exit 1 ;;
+  case "$(uname -s)" in
+    Linux) platform=linux ;;
+    Darwin) platform=darwin ;;
+    FreeBSD) platform=freebsd ;;
+    OpenBSD) platform=openbsd ;;
+    *) echo "Unsupported operating system $(uname -s)" >&2; exit 1 ;;
   esac
 
-  sudo mkdir -p /usr/local/bin
-  sudo curl -fL \
-    "https://sitebrush.com/download/latest/server-app/sitebrush_darwin_${ARCH}" \
-    -o /usr/local/bin/sitebrush
-  sudo chmod +x /usr/local/bin/sitebrush
-  sudo /usr/local/bin/sitebrush -install
+  machine=$(uname -m)
+  if [ "$platform" = darwin ] && [ "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" = 1 ]; then
+    machine=arm64
+  fi
+  case "$machine" in
+    x86_64|amd64) architecture=amd64 ;;
+    aarch64|arm64) architecture=arm64 ;;
+    *) echo "Unsupported CPU architecture $machine" >&2; exit 1 ;;
+  esac
+
+  download() {
+    case "$platform" in
+      freebsd) fetch -o "$2" "$1" ;;
+      openbsd) ftp -o "$2" "$1" ;;
+      *) curl -fsSL -o "$2" "$1" ;;
+    esac
+  }
+
+  download_root=https://sitebrush.com/download/latest/server-app
+  binary_name=sitebrush_${platform}_${architecture}
+  temporary_directory=$(mktemp -d "${TMPDIR:-/tmp}/sitebrush.XXXXXXXX")
+  staged_binary=
+  trap 'rm -rf "$temporary_directory"; if [ -n "$staged_binary" ]; then rm -f "$staged_binary"; fi' EXIT
+  trap 'exit 1' HUP INT TERM
+
+  binary="$temporary_directory/$binary_name"
+  download "$download_root/$binary_name" "$binary"
+  download "$download_root/SHA256SUMS" "$temporary_directory/SHA256SUMS"
+  expected=$(awk -v binary="$binary_name" '$2 == binary { print $1 }' "$temporary_directory/SHA256SUMS")
+  case "$platform" in
+    linux) actual=$(sha256sum "$binary") ;;
+    darwin) actual=$(shasum -a 256 "$binary") ;;
+    *) actual=$(sha256 -q "$binary") ;;
+  esac
+  if [ -z "$expected" ] || [ "${actual%% *}" != "$expected" ]; then
+    echo "SHA-256 verification failed for $binary_name" >&2
+    exit 1
+  fi
+
+  mkdir -p /usr/local/bin
+  staged_binary=$(mktemp /usr/local/bin/.sitebrush.XXXXXXXX)
+  install -m 0755 "$binary" "$staged_binary"
+  mv -f "$staged_binary" /usr/local/bin/sitebrush
+  staged_binary=
+  /usr/local/bin/sitebrush -install
 )
 ```
 
-The installer configures SiteBrush as a `launchd` service.
+## Windows
 
-</details>
-
-<details>
-<summary><img src="https://sitebrush.com/p/66aab89d1af641ee0ae190f6b3ea4e09ba8adae71f979ad315609cd825209c45.png" alt="Windows" width="28" align="middle"> <strong>Windows — PowerShell as Administrator</strong></summary>
-
-Open **PowerShell as Administrator**, then paste:
+Open **PowerShell as Administrator** and paste this block. It selects and verifies the server binary for your system, then installs the Windows service.
 
 ```powershell
-$ErrorActionPreference = "Stop"
-
-$Arch = if ($env:PROCESSOR_ARCHITECTURE -eq "AMD64") {
-    "amd64"
-} elseif ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") {
-    "arm64"
+$ErrorActionPreference = 'Stop'
+$NativeArchitecture = if ('System.Runtime.InteropServices.RuntimeInformation' -as [type]) {
+    [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+} elseif ($env:PROCESSOR_ARCHITEW6432) {
+    $env:PROCESSOR_ARCHITEW6432
 } else {
-    throw "Unsupported CPU architecture: $env:PROCESSOR_ARCHITECTURE"
+    $env:PROCESSOR_ARCHITECTURE
+}
+$Architecture = switch ($NativeArchitecture) {
+    'X64' { 'amd64' }
+    'AMD64' { 'amd64' }
+    'Arm64' { 'arm64' }
+    default { throw "Unsupported CPU architecture $NativeArchitecture" }
 }
 
-$Dir = Join-Path $env:ProgramFiles "sitebrush"
-$Exe = Join-Path $Dir "sitebrush.exe"
+$DownloadRoot = 'https://sitebrush.com/download/latest/server-app'
+$BinaryName = "sitebrush_windows_${Architecture}.exe"
+$TemporaryDirectory = Join-Path ([System.IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
+New-Item -ItemType Directory -Path $TemporaryDirectory | Out-Null
+try {
+    $Binary = Join-Path $TemporaryDirectory $BinaryName
+    $Checksums = Join-Path $TemporaryDirectory 'SHA256SUMS'
+    Invoke-WebRequest -UseBasicParsing -Uri "$DownloadRoot/$BinaryName" -OutFile $Binary
+    Invoke-WebRequest -UseBasicParsing -Uri "$DownloadRoot/SHA256SUMS" -OutFile $Checksums
 
-New-Item -ItemType Directory -Force -Path $Dir | Out-Null
+    $ChecksumLine = Get-Content -LiteralPath $Checksums | Where-Object { ($_ -split '\s+', 2)[1] -eq $BinaryName }
+    $Expected = ($ChecksumLine -split '\s+', 2)[0]
+    if ($Expected -notmatch '^[0-9a-f]{64}$' -or (Get-FileHash -LiteralPath $Binary -Algorithm SHA256).Hash -ne $Expected) {
+        throw "SHA-256 verification failed for $BinaryName"
+    }
 
-Invoke-WebRequest `
-    -Uri "https://sitebrush.com/download/latest/server-app/sitebrush_windows_${Arch}.exe" `
-    -OutFile $Exe
-
-& $Exe -install
+    $ProgramFiles = if ($env:ProgramW6432) { $env:ProgramW6432 } else { $env:ProgramFiles }
+    $Directory = Join-Path $ProgramFiles 'sitebrush'
+    $Executable = Join-Path $Directory 'sitebrush.exe'
+    New-Item -ItemType Directory -Force -Path $Directory | Out-Null
+    Move-Item -LiteralPath $Binary -Destination $Executable -Force
+    & $Executable -install
+    if ($LASTEXITCODE -ne 0) { throw "SiteBrush installation failed with exit code $LASTEXITCODE" }
+} finally {
+    Remove-Item -LiteralPath $TemporaryDirectory -Recurse -Force
+}
 ```
-
-The installer creates and verifies the Windows service and enables automatic startup.
-
-</details>
-
-<details>
-<summary><img src="https://sitebrush.com/p/c1ce8baa90a2ffd348069e69fa4fda93baa5c431020737bc1f5efd176d5e77e6.png" alt="FreeBSD" width="28" align="middle"> <strong>FreeBSD — amd64 and arm64</strong></summary>
-
-```sh
-(
-  set -eu
-
-  case "$(uname -m)" in
-    x86_64|amd64) ARCH="amd64" ;;
-    aarch64|arm64) ARCH="arm64" ;;
-    *) echo "Unsupported CPU architecture: $(uname -m)" >&2; exit 1 ;;
-  esac
-
-  sudo mkdir -p /usr/local/bin
-  sudo fetch \
-    -o /usr/local/bin/sitebrush \
-    "https://sitebrush.com/download/latest/server-app/sitebrush_freebsd_${ARCH}"
-  sudo chmod +x /usr/local/bin/sitebrush
-  sudo /usr/local/bin/sitebrush -install
-)
-```
-
-</details>
-
-<details>
-<summary><img src="https://sitebrush.com/p/e3124d65b5feeb6af8ec8f882b167a35ab8e4cc791701789479d0523394267ba.png" alt="OpenBSD" width="28" align="middle"> <strong>OpenBSD — amd64 and arm64</strong></summary>
-
-```sh
-ftp -o /root/sitebrush-install.sh https://sitebrush.com/download/install.sh && sh /root/sitebrush-install.sh
-```
-
-Run this command as `root`. The installer uses OpenBSD's built-in `ftp`, verifies the downloaded binary, then asks where to store site data. For example, choose `/data1/sitebrush`. The service creates a dedicated unprivileged account and prepares the selected directory before startup.
-
-</details>
-
-<details>
-<summary><img src="https://sitebrush.com/p/c1ce8baa90a2ffd348069e69fa4fda93baa5c431020737bc1f5efd176d5e77e6.png" alt="NetBSD" width="28" align="middle"> <strong>NetBSD — amd64 and arm64</strong></summary>
-
-```sh
-(
-  set -eu
-
-  case "$(uname -m)" in
-    x86_64|amd64) ARCH="amd64" ;;
-    aarch64|arm64) ARCH="arm64" ;;
-    *) echo "Unsupported CPU architecture: $(uname -m)" >&2; exit 1 ;;
-  esac
-
-  sudo mkdir -p /usr/local/bin
-  sudo ftp \
-    -o /usr/local/bin/sitebrush \
-    "https://sitebrush.com/download/latest/server-app/sitebrush_netbsd_${ARCH}"
-  sudo chmod +x /usr/local/bin/sitebrush
-  sudo /usr/local/bin/sitebrush -install
-)
-```
-
-</details>
 
 # Uninstall
 
 The `-uninstall` command removes the configured system service.
 
 <details open>
-<summary><strong>Linux, macOS, FreeBSD, and NetBSD</strong></summary>
+<summary><strong>Linux, macOS, and FreeBSD</strong></summary>
 
 ```sh
 sudo /usr/local/bin/sitebrush -uninstall
@@ -441,29 +417,3 @@ After installation:
 ```text
 http://your-domain.example
 ```
-
-
-
-
-
-## Load-test profiler
-
-Start SiteBrush with `--profiler`, sign in as the local server owner and open `/?server-settings`. The profiler button on the right of the server logo and name opens the load-test dialog. The former `/?expenses` address remains available for existing links. A single recording automatically covers the available serving processes; standalone mode does not offer a nonexistent public process. The first screen shows per-process statistics and the full Webgrind-style function tables. Choose **Record 30 seconds**, then generate the load externally, for example:
-
-```sh
-ab -k -c 500 -n 10000 https://sitebrush.com/
-```
-
-The **Copy report for AI** button copies the entire selected measurement, independent of table filters. Text contains platform/process identity, actual capture intervals, CPU functions and source lines, heap/GC, stage timings, HTTP body counters and grouped waiting stacks. A readonly text field supports manual copying if clipboard access is denied. Text is bounded to 256 KiB for the complete measurement and is not sent to an AI service. External traffic is counted once; CPU/heap summaries deduplicate process IDs. Root service launchers do not handle the HTTP test load and are not recording targets.\n\nThe modal uses a Webgrind-style function table: sortable self/inclusive CPU costs, percent/millisecond/microsecond units, category and function/file filters, a colored CPU breakdown and expandable caller/callee tables. Relationships and sample counts come from sampled Go stacks, not exact function invocation counts. Sorting and filtering apply to the complete report before pagination.
-
-SiteBrush records the public process and the application separately within one measurement. The modal shows self/cumulative CPU function costs, sampled source-file/line CPU costs, a call graph, sampled live heap costs, total allocations and GC counts during the recording, goroutine waiting states, and HTTP timing/traffic counters. HTTP traffic counts response/request bodies, excludes headers/TLS/retransmissions, and must not be summed across public/application processes because proxied requests appear at both boundaries. The profiler does not generate traffic and does not expose separate profiling ports or require Go, Graphviz or manual files.
-
-Closing the dialog closes its viewing contacts: server-side cleanup cancels that viewer's pending recordings and releases its raw/derived temporary files. Other viewing sessions are isolated. Navigating away ends the viewing session; returning starts a fresh session. If a connection silently disappears, the read deadline ends its session. A ten-minute retention ceiling and a 32 MiB budget per process (64 MiB for the usual pair) provide additional bounds.
-
-Temporary files are private, unlinked on Unix and marked delete-on-close on Windows. Their descriptors are closed after viewing/expiration, releasing disk space; empty temporary directories are removed as well. No profile content enters SQL or backups. The option and the modal are available only on the local installation to its authorized server owner. Without `--profiler` no capture participant or diagnostic listener is started. Ordinary sites publish `Server: SiteBrush` without a version; stealth sites and requests without a known policy omit the software header.
-
-CPU profiles measure sampled processor work, not waiting time. Source line costs identify sampled locations and do not include full source-code text. Heap costs represent sampled retained memory; total allocations are measured process-wide. Timing and traffic counters may be partial under pressure; the interface marks partial reports. Profiled throughput includes profiler overhead.
-
-## Public file delivery
-
-Published files stream from the site's confined filesystem root using the Go standard library. The public process retains authorization rules and root handles. HTML service elements such as the visitor menu are inserted while streaming. See the [load measurement guide](scripts/publicload/readme.md).

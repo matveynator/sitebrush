@@ -9,20 +9,23 @@
   const incidents = panel.querySelector('[data-control-incidents]');
   const mailPanels = document.querySelectorAll('[data-mail-incidents]');
   const russian = document.documentElement.lang === 'ru';
-  const model = { snapshot: null, socket: null, timer: null, stopped: false, pending: false, review: "", incidentKey: "" };
+  const model = { snapshot: null, socket: null, timer: null, stopped: false, pending: false, commands: [], incidentKey: "" };
 
-  function send(review) {
+  function send() {
     if (model.pending || !model.socket || model.socket.readyState !== WebSocket.OPEN) return;
-    model.pending = true;
-    model.socket.send(JSON.stringify({ csrf: panel.dataset.csrf, review: review || '' }));
+    const command = model.commands[0];
+    try {
+      model.socket.send(JSON.stringify({ csrf: panel.dataset.csrf, ...command }));
+      model.pending = true;
+      if (command) model.commands.shift();
+    } catch {
+      status.textContent = russian ? 'Команду диагностики не удалось отправить' : 'Diagnostics command could not be sent';
+    }
   }
 
-  function sendReview() {
-    if (!model.review || model.pending) return;
-    if (!model.socket || model.socket.readyState !== WebSocket.OPEN) return;
-    const review = model.review;
-    model.review = '';
-    send(review);
+  function submit(command) {
+    model.commands.push(command);
+    send();
   }
 
   function renderProgress(progress) {
@@ -82,22 +85,39 @@
       days.append(byDay);
       row.append(days);
     }
-    if (incident.active) renderIncidentHelp(row, incident);
+    if (incident.active && !incident.closedAt) renderIncidentHelp(row, incident);
     if (incident.reviewedBy) {
       const review = document.createElement('small');
       review.textContent = (russian ? 'Просмотрено ' : 'Reviewed ') + incident.reviewedBy + ' · ' + new Date(incident.reviewedAt).toLocaleString();
       row.append(review);
-    } else {
+    }
+    if (incident.closedAt) {
+      const closure = document.createElement('p');
+      closure.textContent = (russian ? 'Закрыто ' : 'Closed by ') + incident.closedBy + ' · ' + new Date(incident.closedAt).toLocaleString();
+      row.append(closure);
+      return row;
+    }
+    const actions = document.createElement('div');
+    actions.className = 'd-flex flex-wrap gap-2';
+    if (!incident.reviewedBy) {
       const button = document.createElement('button');
       button.type = 'button';
       button.className = 'btn btn-outline-secondary btn-sm';
       button.textContent = russian ? 'Отметить просмотренной' : 'Mark reviewed';
       button.addEventListener('click', function reviewIncident() {
-        model.review = incident.id;
-        sendReview();
+        submit({ review: incident.id });
       });
-      row.append(button);
+      actions.append(button);
     }
+    const closeButton = document.createElement('button');
+    closeButton.type = 'button';
+    closeButton.className = 'btn btn-outline-secondary btn-sm';
+    closeButton.textContent = russian ? 'Закрыть инцидент' : 'Close incident';
+    closeButton.addEventListener('click', function closeIncident() {
+      submit({ close: { id: incident.id, updated: incident.updated } });
+    });
+    actions.append(closeButton);
+    row.append(actions);
     return row;
   }
 
@@ -106,7 +126,9 @@
     if (incident.event === 'smtp-source') {
       hint.textContent = russian ? 'SiteBrush остановил отправку до подключения. Проверьте SPF для исходящего IP.' : 'SiteBrush stopped before connecting. Check SPF for the outbound IP.';
     } else if (incident.event === 'mail-recipient') {
-      hint.textContent = russian ? 'Проверьте адрес получателя и MX или A/AAAA его домена. Для предупреждений о диске проверьте email владельца установки.' : 'Check the recipient address and its MX or A/AAAA records. For disk alerts, check the installation owner’s email.';
+      hint.textContent = incident.detail.endsWith(' · Recipient domain is invalid or reserved')
+        ? (russian ? 'Адрес получателя отклонён до подключения к почтовому серверу. Проверьте email в почтовом журнале.' : 'The recipient address was rejected before connecting to a mail server. Check the email in the mail journal.')
+        : (russian ? 'Проверьте адрес получателя и MX или A/AAAA его домена. Для предупреждений о диске проверьте email владельца установки.' : 'Check the recipient address and its MX or A/AAAA records. For disk alerts, check the installation owner’s email.');
     } else if (incident.event === 'smtp-spf') {
       hint.textContent = incident.spfNeedsMerge
         ? (russian ? 'Объедините запись ниже с правилами других отправителей. В DNS должна остаться одна запись SPF.' : 'Merge this record with rules for other senders. Publish one SPF record.')
@@ -181,14 +203,14 @@
     function mailDNSConfiguration(incident) {
       return incident.event === 'smtp-spf' || (incident.event === 'smtp-source' && incident.code === 'rdns');
     }
-    const critical = entries.filter(function needsAttention(incident) { return !mailDNSConfiguration(incident) && (incident.active || !incident.reviewedBy); });
-    const reviewed = entries.filter(function wasReviewed(incident) { return !mailDNSConfiguration(incident) && !incident.active && incident.reviewedBy; });
+    const critical = entries.filter(function needsAttention(incident) { return !incident.closedAt && !mailDNSConfiguration(incident) && (incident.active || !incident.reviewedBy); });
+    const reviewed = entries.filter(function isHistory(incident) { return incident.closedAt || (!mailDNSConfiguration(incident) && !incident.active && incident.reviewedBy); });
     banner.hidden = critical.length === 0;
     incidents.replaceChildren(...critical.map(incidentRow));
     history.hidden = reviewed.length === 0;
     history.querySelector('ul').replaceChildren(...reviewed.map(incidentRow));
     const mailEntries = [
-      ...entries.filter(function incompleteMailDNS(incident) { return incident.event === 'smtp-spf' && incident.active; }),
+      ...entries.filter(function incompleteMailDNS(incident) { return incident.event === 'smtp-spf' && incident.active && !incident.closedAt; }),
       ...critical.filter(function isMailIncident(incident) { return incident.event === 'smtp-source' || incident.event === 'gmail-delivery' || incident.event === 'mail-recipient'; })
     ];
     mailPanels.forEach(function renderMailIncidents(mailPanel) {
@@ -204,7 +226,7 @@
   function connectOrRead() {
     if (model.stopped) return;
     if (model.socket) {
-      send('');
+      send();
       schedule();
       return;
     }
@@ -212,13 +234,13 @@
     endpoint.protocol = endpoint.protocol === 'https:' ? 'wss:' : 'ws:';
     const socket = new WebSocket(endpoint);
     model.socket = socket;
-    socket.onopen = function connected() { send(''); schedule(); };
+    socket.onopen = function connected() { send(); schedule(); };
     socket.onmessage = function received(message) {
       model.pending = false;
       try {
         model.snapshot = JSON.parse(message.data);
         render();
-        sendReview();
+        if (model.commands.length) send();
       } catch {
         status.textContent = russian ? 'Ошибка чтения диагностики' : 'Diagnostics response could not be read';
       }

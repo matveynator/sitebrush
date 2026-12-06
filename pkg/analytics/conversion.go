@@ -903,10 +903,11 @@ func (site *Site) conversionReport(now time.Time, days int) ConversionReport {
 				if completed {
 					devices[progress.Device].Completed++
 				}
-				sourceKey := strings.Join([]string{progress.Source.Name, progress.Source.Kind, progress.Referrer, progress.Campaign.Source, progress.Campaign.Name, progress.Landing}, "\x1f")
+				attribution := canonicalUTMAttribution(progress.Source)
+				sourceKey := strings.Join([]string{attribution.Name, attribution.Kind, progress.Referrer, progress.Campaign.Name, progress.Landing}, "\x1f")
 				source := sources[sourceKey]
 				if source == nil {
-					source = &ConversionSource{Name: progress.Source.Name, Kind: progress.Source.Kind, Referrer: progress.Referrer, Campaign: progress.Campaign.Name, Landing: progress.Landing}
+					source = &ConversionSource{Name: attribution.Name, Kind: attribution.Kind, Referrer: progress.Referrer, Campaign: progress.Campaign.Name, Landing: progress.Landing}
 					sources[sourceKey] = source
 				}
 				if source.Name == "" {
@@ -961,10 +962,11 @@ func (site *Site) conversionReport(now time.Time, days int) ConversionReport {
 			if !active {
 				continue
 			}
-			key := visitor.Acquisition.Name + "\x1f" + visitor.Acquisition.Kind + "\x1f" + visitor.Referrer + "\x1f" + visitor.Campaign + "\x1f" + visitor.Landing
+			attribution := canonicalUTMAttribution(visitor.Acquisition)
+			key := attribution.Name + "\x1f" + attribution.Kind + "\x1f" + visitor.Referrer + "\x1f" + visitor.Campaign + "\x1f" + visitor.Landing
 			source := sources[key]
 			if source == nil {
-				source = &ConversionSource{Name: visitor.Acquisition.Name, Kind: visitor.Acquisition.Kind, Campaign: visitor.Campaign, Referrer: visitor.Referrer, Landing: visitor.Landing}
+				source = &ConversionSource{Name: attribution.Name, Kind: attribution.Kind, Campaign: visitor.Campaign, Referrer: visitor.Referrer, Landing: visitor.Landing}
 				sources[key] = source
 			}
 			source.Visitors++
@@ -1021,7 +1023,7 @@ func (site *Site) conversionReport(now time.Time, days int) ConversionReport {
 		}
 		if active {
 			location := visitor.Location
-			location.Source = visitor.Acquisition.Name
+			location.Source = canonicalUTMAttribution(visitor.Acquisition).Name
 			location.Landing = visitor.Landing
 			location.Device = visitor.Device
 			for date := range visitor.Days {
