@@ -7,15 +7,15 @@
 <h1 align="center">SiteBrush</h1>
 
 <p align="center">
-  <strong>Keep the website. Retire WordPress.</strong><br>
-  Turn an existing website into editable static HTML without rebuilding its design.
+  <strong>Keep your website. Retire WordPress.</strong><br>
+  Turn any existing website into fast, editable static HTML—without touching its design.
 </p>
 
 <p align="center">
-  <a href="https://sitebrush.com/#trial-form"><strong>Try your website</strong></a> ·
+  <a href="#install-in-30-seconds"><strong>Install on your server</strong></a> ·
+  <a href="https://sitebrush.com/#trial-form">Test on your site</a> ·
   <a href="https://demo.sitebrush.com/">Live demo</a> ·
-  <a href="#installation">Install</a> ·
-  <a href="https://sitebrush.com">Download</a>
+  <a href="https://sitebrush.com">Desktop apps</a>
 </p>
 
 <p align="center">
@@ -37,179 +37,56 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/output-static_HTML-22c55e" alt="Static HTML">
-  <img src="https://img.shields.io/badge/deployment-one_binary-22c55e" alt="One binary">
-  <img src="https://img.shields.io/badge/editing-right--click_or_long--press-22c55e" alt="Browser editing">
+  <img src="https://shields.io" alt="Single Go Binary">
+  <img src="https://shields.io" alt="Automatic HTTPS">
+  <img src="https://shields.io" alt="MCP Ready">
 </p>
-
----
-
-## What is SiteBrush?
-
-A lot of websites still run WordPress simply because somebody occasionally needs to change a phone number, image, paragraph, menu item, or address.
-
-SiteBrush takes a different approach. It imports the website you already have—preserving its pages, design, CSS, JavaScript, images, and other referenced assets—and serves visitors ordinary static files while letting you edit content directly in the browser.
-
-**SiteBrush is not a WordPress clone. It is a WordPress backup and retirement tool.**
-
----
-
-## Before and after
-
-<table>
-<tr>
-<th width="50%">Before (Traditional CMS)</th>
-<th width="50%">After SiteBrush</th>
-</tr>
-<tr>
-<td>
-
-```text
-WordPress
-├── PHP
-├── database
-├── plugins
-├── themes
-├── public login
-└── admin backend
-```
-
-</td>
-<td>
-
-```text
-Website
-├── HTML
-├── CSS
-├── JavaScript
-└── images
-```
-
-</td>
-</tr>
-</table>
-
-**Same website. Same design. Still editable.**  
-Nothing connected to the Internet is completely invulnerable, but a static public website exposes far fewer moving parts than a traditional dynamic CMS.
-
----
-
-## Try it on your own website
-
-You do not need to rebuild your site to see whether SiteBrush works for it:
-
-* **[Try SiteBrush with your own website](https://sitebrush.com/#trial-form)** — creates a separate copy for testing without touching your live site.
-* **[Open the Live demo](https://demo.sitebrush.com/)** — test inline browser editing right away.
-
----
-
-## How it works
-
-### 1. Import
-Give SiteBrush an existing URL. It crawls the pages and automatically downloads all referenced CSS, JavaScript, images, and assets—turning your existing site into clean, editable static HTML without rebuilding it from scratch.
-
-### 2. Edit
-Open the website normally in any browser:
-* **Desktop:** right-click an element
-* **Phone or tablet:** long-press an element
-
-Edit text, pictures, buttons, menus, page blocks, or raw HTML directly on the page.
 
 ---
 
 ## Why SiteBrush?
 
-SiteBrush is built for websites that still need occasional updates without the overhead of a dynamic CMS behind every page request:
+Most websites stay on WordPress only because someone occasionally needs to update a phone number, photo, or paragraph. SiteBrush replaces PHP, databases, and plugins with a single Go binary that serves fast static files—while letting you edit content directly in the browser.
 
-* **Keep your design** instead of rebuilding the website
-* **Eliminate the attack surface** by removing public PHP, databases, plugins, and login forms
-* **Edit directly on the page** with built-in revision history and rollback
-* **Stage changes safely** before publishing them to visitors
-* **Deploy effortlessly** as a single standalone binary with zero external dependencies
-* **Migrate from anywhere** — WordPress, Joomla, Wix, Readymag, custom sites, or plain static HTML
-
----
-
-## SiteBrush Templates
-
-Static sites are fast and simple, but updating repeated elements across dozens of pages can be tedious.
-
-Imagine a **200-page website** with the same footer address on every page. Mark that element once as a SiteBrush template:
-
-```html
-<div class="SiteBrush-Template FooterAddress">
-    123 Main Street, New York, NY 10001
-</div>
-```
-
-SiteBrush automatically detects matching elements across all other pages and links them together. From then on:
-
-> **Edit once → update everywhere**
-
-Templates work great for headers, footers, navigation menus, sidebars, contact details, tables, and shared `<style>` blocks. Every change is saved in **revisions**, so you can restore previous versions anytime.
+| WordPress / Dynamic CMS | SiteBrush |
+| :--- | :--- |
+| PHP, database, and 20+ plugins | Single Go binary, static HTML/CSS/JS |
+| Public `/wp-admin` attack surface | Automatic HTTPS (ACME) & `chroot`/`pledge` isolation |
+| Heavy admin dashboard | Right-click any element to edit live |
 
 ---
 
-## Best suited for
+## Install in 30 seconds
 
-* Old WordPress websites that no longer need a heavy backend
-* Business websites and landing pages
-* Portfolios and agency client sites
-* Documentation and knowledge bases
-* Mostly static websites that still need simple browser editing
-
-*SiteBrush is not trying to replace every CMS—it is for websites that no longer need one.*
-
----
-
-## Installation
-
-### Linux, macOS, FreeBSD, and OpenBSD
-Open a root shell (`sudo -i` or `su`) and run:
-
+**Linux, macOS, FreeBSD, OpenBSD** (as root):
 ```sh
-curl -fsSL https://sitebrush.com/download/install.sh | sh
+curl -fsSL https://sitebrush.com | sh
 ```
 
-### Windows
-Open **PowerShell as Administrator** and run:
-
+**Windows** (PowerShell as Administrator):
 ```powershell
-irm https://sitebrush.com/download/windows.ps1 | iex
+irm https://sitebrush.com | iex
 ```
 
-> Looking for desktop GUI builds or manual binary downloads? Visit **[sitebrush.com](https://sitebrush.com)**.
+### Quick start
+1. Point your domain (`DOMAIN.NAME`) to your server IP.
+2. Open `http://DOMAIN.NAME` in your browser to create your admin account.
+3. **Right-click** (desktop) or **long-press** (mobile) any element to edit and save.
 
 ---
 
-## Start editing
+## Features
 
-After installation:
+* **One-URL import:** Crawls WordPress, Wix, Joomla, or custom sites and saves HTML, CSS, JS, and assets locally.
+* **Shared templates:** Add `class="SiteBrush-Template"` to sync headers, footers, or menus across all pages automatically.
+* **Safe staging & backups:** Freeze the live site while editing drafts, roll back revisions, or download a static ZIP anytime.
+* **AI integration (MCP):** Connect Claude, ChatGPT, or Cursor to edit content. Add MCP plugin with address  https://YOUR-WEBSITE.DOMAIN/?mcp 
 
-1. Point your domain (`DOMAIN.NAME`) to your server's IP address.
-2. Open `http://DOMAIN.NAME` in your browser and create your administrator account.
-3. Use **right-click** (desktop) or **long-press** (mobile) on any element to edit and save.
+> Best for company sites, portfolios, docs, and legacy WordPress blogs. 
 
 ---
 
 ## Uninstall
 
-The `-uninstall` flag cleanly removes the configured system service.
-
-<details>
-<summary><strong>Linux, macOS, FreeBSD, and OpenBSD</strong></summary>
-
-```sh
-sitebrush -uninstall
-```
-
-</details>
-
-<details>
-<summary><strong>Windows (PowerShell as Administrator)</strong></summary>
-
-```powershell
-& "\$env:ProgramFiles\sitebrush\sitebrush.exe" -uninstall
-```
-
-</details>
+* **Linux / macOS / BSD:** `sitebrush -uninstall`
+* **Windows (Admin PowerShell):** `& "$env:ProgramFiles\sitebrush\sitebrush.exe" -uninstall`
