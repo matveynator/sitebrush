@@ -4,10 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"path/filepath"
+	"slices"
 	"strings"
+	"testing"
 
 	"github.com/matveynator/sitebrush/v2/pkg/migrations"
-	"testing"
 
 	_ "modernc.org/sqlite"
 )
@@ -241,6 +242,12 @@ func TestStandaloneMailHistoryUpgradesWithoutReorderingRecordedSteps(t *testing.
 func TestTrialOnboardingPreservesPublishedMailHistory(t *testing.T) {
 	boundary := context.Background()
 	current := hostingSchemaSteps(boundary, false)
+	// This fixture represents the published mail ledger before Ignite and later additions.
+	historicalEnd := slices.IndexFunc(current, func(step migrations.Step) bool { return step.ID == "ignite-registration-001" })
+	if historicalEnd < 0 {
+		t.Fatal("historical migration boundary missing")
+	}
+	current = current[:historicalEnd]
 	onboardingIDs := map[string]bool{
 		"column-registration_confirmations-workflow":      true,
 		"column-public_trial_sites-pending_assets_json":   true,
@@ -260,9 +267,6 @@ func TestTrialOnboardingPreservesPublishedMailHistory(t *testing.T) {
 		t.Run(history.name, func(t *testing.T) {
 			var previous []migrations.Step
 			for _, step := range current {
-				if (step.ID == "column-server_expense_policies-billing_capacity_percent" || step.ID == "column-server_expense_policies-monetization_mode") || step.ID == "ignite-registration-001" || step.ID == "column-ignite_registrations-confirmation_form_hash" || strings.HasPrefix(step.ID, "registration-analytics-") || strings.HasPrefix(step.ID, "column-public_trial_sites-analytics_") || strings.HasPrefix(step.ID, "column-ignite_registrations-analytics_") || step.ID == "site-deletion-queue-001" || step.ID == "site-account-deletion-queue-001" || step.ID == "site-recovery-tokens-001" || step.ID == "site-debt-contacts-001" {
-					continue
-				}
 				if step.ID == "mail-monitor-001" && history.onboardingBeforeMail {
 					for _, onboarding := range current {
 						if onboardingIDs[onboarding.ID] {
@@ -321,9 +325,9 @@ func TestTrialOnboardingPreservesPublishedMailHistory(t *testing.T) {
 					t.Fatalf("recorded migration changed: %s ordinal=%d revision=%q", step.ID, ordinal, revision)
 				}
 			}
-			var domain, sourceURL, pendingAssets string
-			if err := database.QueryRow(`SELECT domain,source_url,pending_assets_json FROM public_trial_sites WHERE domain='trial.example'`).Scan(&domain, &sourceURL, &pendingAssets); err != nil || sourceURL != "https://source.example" || pendingAssets != "" {
-				t.Fatalf("trial record changed: domain=%q source=%q pending=%q error=%v", domain, sourceURL, pendingAssets, err)
+			var sourceURL, pendingAssets, copiedURL, copyStatus string
+			if err := database.QueryRow(`SELECT source_url,pending_assets_json,copied_url,copy_status FROM public_trial_sites WHERE domain='trial.example'`).Scan(&sourceURL, &pendingAssets, &copiedURL, &copyStatus); err != nil || sourceURL != "https://source.example" || pendingAssets != "" || copiedURL != "" || copyStatus != "" {
+				t.Fatalf("trial record changed: source=%q pending=%q copied=%q copy_status=%q error=%v", sourceURL, pendingAssets, copiedURL, copyStatus, err)
 			}
 			if _, err := database.Exec(`UPDATE application_migration_steps SET revision='unsupported' WHERE component='billing-schema-v27' AND step_id=?`, history.stepAt129); err != nil {
 				t.Fatal(err)

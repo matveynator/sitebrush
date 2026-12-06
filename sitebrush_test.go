@@ -3270,7 +3270,7 @@ func TestRegistrationSettingsScopeTrialAndDemoNavigation(t *testing.T) {
 		`{{if and $.AutoRegistrationEnabled (eq $.SelectedServerSection "demo")}}<section class="server-config-view" data-server-config-view="demo"`,
 		`{{if .CleanupPendingTrialSites}}`,
 		`{{range .CleanupPendingTrialSites}}`,
-		`{{if .DeletedAt}}`,
+		`{{if $site.DeletedAt}}`,
 	} {
 		if !strings.Contains(page, fragment) {
 			t.Errorf("registration-dependent interface is missing guard %q", fragment)
@@ -3967,7 +3967,7 @@ func TestMobileServicePageDesignCoversEverySharedTemplate(t *testing.T) {
 		if !strings.Contains(templateText, "technical_pages.css") {
 			continue
 		}
-		if _, parseErr := template.New(filepath.Base(templatePath)).Parse(templateText); parseErr != nil {
+		if _, parseErr := parseEmbeddedPageTemplate(filepath.Base(templatePath), templateBytes); parseErr != nil {
 			t.Errorf("parse %s: %v", templatePath, parseErr)
 		}
 		coveredTemplates = append(coveredTemplates, filepath.Base(templatePath))
