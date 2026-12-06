@@ -128,4 +128,44 @@ assert.match(text(mailDNS), /@ IN SPF "v=spf1/);
 assert.match(text(mailDNS), /46\.4\.4\.46 → sitebrush\.com\./);
 assert.match(text(mailDNS), /@ IN AAAA 2a01:4f8:13b:4224::2/);
 assert.match(text(mailDNS), /sitebrush\.com\. → 127\.0\.0\.1/);
-console.log('mail journal rendering, transport, counters and cancellation passed');
+
+const diagnosticsPanel = new Element('section');
+diagnosticsPanel.dataset.csrf = 'session-csrf';
+const incidentBanner = new Element('div');
+const incidentList = new Element('ul');
+const incidentHistory = new Element('details');
+const incidentHistoryList = new Element('ul');
+const diagnosticsStatus = new Element('p');
+const diagnosticElements = new Map([
+  ['[data-control-banner]', incidentBanner], ['[data-control-history]', incidentHistory],
+  ['[data-control-activity]', new Element('div')], ['[data-control-status]', diagnosticsStatus],
+  ['[data-control-incidents]', incidentList]
+]);
+diagnosticsPanel.querySelector = selector => diagnosticElements.get(selector);
+incidentHistory.querySelector = () => incidentHistoryList;
+const mailIncidentsPanel = new Element('div');
+const mailIncidentList = new Element('ul');
+mailIncidentsPanel.querySelector = () => mailIncidentList;
+const diagnosticsDocument = {
+  ...document, documentElement: {lang: 'ru'}, querySelector: () => diagnosticsPanel,
+  querySelectorAll: () => [mailIncidentsPanel]
+};
+vm.runInNewContext(diagnosticsSource, {
+  document: diagnosticsDocument, WebSocket, URL, Date, location: {href: 'https://sitebrush.com/?expenses'},
+  window: {setTimeout: () => 1, addEventListener: () => {}}
+});
+connection.onopen();
+const recipientIncident = {id: 'mail-recipient-demo.example', event: 'mail-recipient', active: true, detail: 'demo.example · Recipient domain is invalid or reserved', updated: '2026-12-03T00:00:00.123456789Z', reviewedBy: 'owner@example.org', reviewedAt: '2026-12-03T01:00:00Z'};
+connection.onmessage({data: JSON.stringify({incidents: [recipientIncident]})});
+assert.match(text(incidentList), /Адрес получателя отклонён до подключения/);
+const closeIncident = descendants(incidentList).find(element => element.tagName === 'button' && element.textContent === 'Закрыть инцидент');
+assert.ok(closeIncident, 'reviewed active incidents can be closed');
+closeIncident.click();
+assert.deepEqual(connection.sent.at(-1), {csrf: 'session-csrf', close: {id: recipientIncident.id, updated: recipientIncident.updated}});
+const archivedIncident = {...recipientIncident, closedBy: 'owner@example.org', closedAt: '2026-12-03T01:01:00Z'};
+connection.onmessage({data: JSON.stringify({incidents: [archivedIncident]})});
+assert.ok(incidentBanner.hidden && mailIncidentsPanel.hidden);
+assert.ok(!incidentHistory.hidden);
+assert.match(text(incidentHistoryList), /Закрыто owner@example.org/);
+assert.ok(!descendants(incidentHistoryList).some(element => element.tagName === 'button'));
+console.log('mail journal rendering, transport, cancellation and incident closure passed');

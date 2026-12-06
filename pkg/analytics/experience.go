@@ -236,8 +236,8 @@ func SafeReferrer(raw string) string {
 	return CleanText(result, 1024)
 }
 func SourceAttribution(campaign Campaign, referrer, siteHost string) Attribution {
-	if campaign.Source != "" {
-		return Attribution{CleanText(campaign.Source, 64), "campaign", "utm", CleanText(campaign.Name, 64)}
+	if source := CleanText(campaign.Source, 64); source != "" {
+		return canonicalUTMAttribution(Attribution{source, "campaign", "utm", CleanText(campaign.Name, 64)})
 	}
 	if campaign.Google {
 		return Attribution{"Google Ads", "campaign", "click-parameter", ""}
@@ -264,15 +264,69 @@ func SourceAttribution(campaign Campaign, referrer, siteHost string) Attribution
 	if strings.EqualFold(host, strings.Split(siteHost, ":")[0]) {
 		return Attribution{host, "internal", "referrer", safeReferrer}
 	}
-	for _, rule := range []struct{ host, name, kind string }{
-		{"gemini.google.com", "Gemini", "ai"}, {"google.com", "Google", "search"}, {"google.ru", "Google", "search"}, {"yandex.ru", "Yandex", "search"}, {"yandex.com", "Yandex", "search"}, {"bing.com", "Bing", "search"}, {"duckduckgo.com", "DuckDuckGo", "search"},
-		{"chatgpt.com", "ChatGPT", "ai"}, {"chat.openai.com", "ChatGPT", "ai"}, {"claude.ai", "Claude", "ai"}, {"grok.com", "Grok", "ai"}, {"cursor.com", "Cursor", "ai"}, {"deepseek.com", "DeepSeek", "ai"}, {"chat.qwen.ai", "Qwen", "ai"}, {"kimi.com", "Kimi", "ai"}, {"perplexity.ai", "Perplexity", "ai"}, {"t.me", "Telegram", "messenger"}, {"telegram.org", "Telegram", "messenger"}, {"habr.com", "Habr", "referral"}, {"github.com", "GitHub", "referral"}, {"reddit.com", "Reddit", "social"},
-	} {
-		if host == rule.host || strings.HasSuffix(host, "."+rule.host) {
-			return Attribution{rule.name, rule.kind, "referrer", safeReferrer}
-		}
+	if name, kind := knownTrafficSource(host, false); name != "" {
+		return Attribution{name, kind, "referrer", safeReferrer}
 	}
 	return Attribution{CleanText(host, 128), "referral", "referrer", safeReferrer}
+}
+
+// Reuse the same platform labels for campaign tags, referrers and stored UTM evidence.
+func canonicalUTMAttribution(source Attribution) Attribution {
+	if source.Evidence == "utm" && source.Kind == "campaign" {
+		if name, kind := knownTrafficSource(source.Name, true); name != "" {
+			source.Name, source.Kind = name, kind
+		}
+	}
+	return source
+}
+
+func knownTrafficSource(source string, campaign bool) (name, kind string) {
+	source = strings.TrimSuffix(strings.ToLower(source), ".")
+	// Match specific products before the parent company domain.
+	for _, platform := range [...]struct {
+		name, kind, alias string
+		domains           []string
+	}{
+		{"ChatGPT", "ai", "", []string{"chatgpt.com", "chat.openai.com"}},
+		{"Gemini", "ai", "", []string{"gemini.google.com"}},
+		{"Claude", "ai", "", []string{"claude.ai"}},
+		{"Perplexity", "ai", "", []string{"perplexity.ai"}},
+		{"Copilot", "ai", "", []string{"copilot.microsoft.com"}},
+		{"Grok", "ai", "", []string{"grok.com"}},
+		{"DeepSeek", "ai", "", []string{"deepseek.com"}},
+		{"Qwen", "ai", "", []string{"chat.qwen.ai", "qwen.ai"}},
+		{"Kimi", "ai", "", []string{"kimi.com"}},
+		{"Cursor", "ai", "", []string{"cursor.com"}},
+		{"Google", "search", "", []string{"google.com", "google.ru"}},
+		{"Yandex", "search", "", []string{"yandex.ru", "yandex.com", "ya.ru"}},
+		{"Bing", "search", "", []string{"bing.com"}},
+		{"DuckDuckGo", "search", "", []string{"duckduckgo.com"}},
+		{"Yahoo", "search", "", []string{"yahoo.com"}},
+		{"Baidu", "search", "", []string{"baidu.com"}},
+		{"Telegram", "messenger", "tg", []string{"t.me", "telegram.org"}},
+		{"WhatsApp", "messenger", "", []string{"whatsapp.com", "wa.me"}},
+		{"Facebook", "social", "fb", []string{"facebook.com", "fb.com", "fb.me"}},
+		{"Instagram", "social", "ig", []string{"instagram.com"}},
+		{"X", "social", "twitter", []string{"x.com", "twitter.com", "t.co"}},
+		{"VK", "social", "vkontakte", []string{"vk.com"}},
+		{"YouTube", "social", "yt", []string{"youtube.com", "youtu.be"}},
+		{"TikTok", "social", "", []string{"tiktok.com"}},
+		{"LinkedIn", "social", "", []string{"linkedin.com", "lnkd.in"}},
+		{"Reddit", "social", "", []string{"reddit.com"}},
+		{"Pinterest", "social", "", []string{"pinterest.com", "pin.it"}},
+		{"GitHub", "referral", "", []string{"github.com"}},
+		{"Habr", "referral", "", []string{"habr.com"}},
+	} {
+		if campaign && (strings.EqualFold(source, platform.name) || platform.alias != "" && source == platform.alias) {
+			return platform.name, platform.kind
+		}
+		for _, domain := range platform.domains {
+			if source == domain || strings.HasSuffix(source, "."+domain) {
+				return platform.name, platform.kind
+			}
+		}
+	}
+	return "", ""
 }
 
 // Application signatures are evidence only when no referrer was supplied.

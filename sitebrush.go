@@ -215,7 +215,7 @@ const backupImportFileEntryLimitBytes int64 = 128 * 1024 * 1024
 const backupImportUncompressedLimitBytes int64 = 1024 * 1024 * 1024
 const hostingSnapshotNetChanPort = "9876"
 const hostingSnapshotNetChanDeliveryTimeout = 5 * time.Second
-const hostingAndSupportPanelSnapshotVersion = 9
+const hostingAndSupportPanelSnapshotVersion = 10
 const hostingAndSupportMetricsRefreshInterval = 30 * time.Second
 const hostingAndSupportFullRefreshInterval = 5 * time.Minute
 
@@ -4906,7 +4906,14 @@ type controlIncident struct {
 	Updated       time.Time            `json:"updated"`
 	ReviewedBy    string               `json:"reviewedBy,omitempty"`
 	ReviewedAt    time.Time            `json:"reviewedAt,omitzero"`
+	ClosedBy      string               `json:"closedBy,omitempty"`
+	ClosedAt      time.Time            `json:"closedAt,omitzero"`
 	Active        bool                 `json:"active"`
+}
+
+type controlIncidentClosure struct {
+	ID      string    `json:"id"`
+	Updated time.Time `json:"updated"`
 }
 
 type controlIncidentRequest struct {
@@ -4914,6 +4921,7 @@ type controlIncidentRequest struct {
 	event       controlIncident
 	transition  bool
 	reviewID    string
+	closure     controlIncidentClosure
 	reviewer    string
 	reply       chan controlIncidentResponse
 }
@@ -5024,7 +5032,7 @@ func (a *App) runControlIncidentJournal(stop <-chan struct{}, requests <-chan co
 				next := slices.Clone(records)
 				changed := false
 				for index := range next {
-					if next[index].Active && strings.HasPrefix(next[index].ID, "writer-") {
+					if next[index].ClosedAt.IsZero() && next[index].Active && strings.HasPrefix(next[index].ID, "writer-") {
 						next[index].Active = false
 						next[index].Updated = time.Now().UTC()
 						next[index].Detail += " · writer available after application startup"
@@ -5040,10 +5048,15 @@ func (a *App) runControlIncidentJournal(stop <-chan struct{}, requests <-chan co
 					}
 				}
 			}
-			if request.event.ID != "" || request.reviewID != "" {
+			if request.event.ID != "" || request.reviewID != "" || request.closure.ID != "" {
 				next := slices.Clone(records)
-				if request.event.ID != "" {
-					index := slices.IndexFunc(next, func(event controlIncident) bool { return event.ID == request.event.ID })
+				changed := true
+				switch {
+				case request.event.ID != "":
+					// Closed records keep the occurrence history. Only an open record can absorb new observations.
+					index := slices.IndexFunc(next, func(event controlIncident) bool {
+						return event.ID == request.event.ID && event.ClosedAt.IsZero()
+					})
 					event := request.event
 					var previous controlIncident
 					if index >= 0 {
@@ -5065,15 +5078,32 @@ func (a *App) runControlIncidentJournal(stop <-chan struct{}, requests <-chan co
 						next = slices.Delete(next, index, index+1)
 					}
 					next = append([]controlIncident{event}, next...)
-				} else {
-					index := slices.IndexFunc(next, func(event controlIncident) bool { return event.ID == request.reviewID })
+				case request.closure.ID != "":
+					index := slices.IndexFunc(next, func(event controlIncident) bool {
+						return event.ID == request.closure.ID && event.Updated.Equal(request.closure.Updated)
+					})
+					if index < 0 {
+						response.Error = "Incident changed or is no longer available"
+					} else if !next[index].ClosedAt.IsZero() {
+						changed = false
+					} else {
+						closedAt := time.Now().UTC()
+						if next[index].ReviewedBy == "" {
+							next[index].ReviewedBy, next[index].ReviewedAt = request.reviewer, closedAt
+						}
+						next[index].ClosedBy, next[index].ClosedAt = request.reviewer, closedAt
+					}
+				case request.reviewID != "":
+					index := slices.IndexFunc(next, func(event controlIncident) bool {
+						return event.ID == request.reviewID && event.ClosedAt.IsZero()
+					})
 					if index < 0 {
 						response.Error = "Incident not found"
 					} else if next[index].ReviewedBy == "" {
 						next[index].ReviewedBy, next[index].ReviewedAt = request.reviewer, time.Now().UTC()
 					}
 				}
-				if response.Error == "" {
+				if changed && response.Error == "" {
 					next = next[:min(100, len(next))]
 					if err := a.saveControlIncidentJournal(filename, next); err != nil {
 						log.Printf("CONTROL DB incident journal write failed: %v", err)
@@ -5192,8 +5222,9 @@ func (a *App) serverControlDiagnosticsSocket(w http.ResponseWriter, r *http.Requ
 		for {
 			_ = connection.SetDeadline(time.Now().Add(20 * time.Second))
 			var command struct {
-				Review string `json:"review"`
-				CSRF   string `json:"csrf"`
+				Review string                 `json:"review"`
+				Close  controlIncidentClosure `json:"close"`
+				CSRF   string                 `json:"csrf"`
 			}
 			if err := websocket.JSON.Receive(connection, &command); err != nil {
 				return
@@ -5205,7 +5236,7 @@ func (a *App) serverControlDiagnosticsSocket(w http.ResponseWriter, r *http.Requ
 				controlIncidentResponse
 				Progress controlWriteProgress `json:"progress"`
 			}{
-				a.exchangeControlIncident(controlIncidentRequest{reviewID: command.Review, reviewer: admin}, r.Context().Done()),
+				a.exchangeControlIncident(controlIncidentRequest{reviewID: command.Review, closure: command.Close, reviewer: admin}, r.Context().Done()),
 				a.controlDatabase.writerProgress(r.Context().Done()),
 			}
 			if err := websocket.JSON.Send(connection, reply); err != nil {
@@ -24677,8 +24708,10 @@ func (a *App) grabPage(w http.ResponseWriter, r *http.Request) {
 	}
 	sourceURL = remoteSourceURL.String()
 
+	trialID, copyAttemptID := a.beginTestDriveCopy(r, domain, "started")
 	htmlBytes, resolvedSourceURL, err := downloadGrabSourceHTMLWithResolvedURLContext(downloadContext, sourceURL, sourceOptions)
 	if err != nil {
+		a.finishTestDriveCopy(trialID, copyAttemptID, "", false, err)
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
@@ -24702,6 +24735,7 @@ func (a *App) grabPage(w http.ResponseWriter, r *http.Request) {
 	importRequest.ResourceBudgetBytes, importRequest.ResourceBudgetKnown = a.remainingImportResourceQuota(importContext, domain)
 	if grabCopyWholeSite(r) {
 		importResult, importErr := a.importWholeRemoteSite(importContext, importRequest)
+		a.finishTestDriveCopy(trialID, copyAttemptID, sourceURL, importResult.FailedTotal > 0 || importResult.RemainingPages > 0, importErr)
 		if importErr != nil {
 			statusCode := http.StatusBadGateway
 			if strings.Contains(importErr.Error(), "storage limit reached:") {
@@ -24726,6 +24760,7 @@ func (a *App) grabPage(w http.ResponseWriter, r *http.Request) {
 		importedPages[0].HTML = rewriteImportedServiceLinks(importedPages[0].HTML, spider.publicResourcePaths["/favicon.ico"] != "", spider.serviceManifestPath)
 	}
 	if err := a.persistWholeSiteImportBatch(importContext, importRequest, importedPages, spider); err != nil {
+		a.finishTestDriveCopy(trialID, copyAttemptID, "", false, err)
 		status := http.StatusBadGateway
 		if strings.Contains(err.Error(), "storage limit") {
 			status = http.StatusInsufficientStorage
@@ -24733,6 +24768,7 @@ func (a *App) grabPage(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), status)
 		return
 	}
+	a.finishTestDriveCopy(trialID, copyAttemptID, sourceURL, spider.unresolvedFailedTotal() > 0, nil)
 	indexingReviewID, reviewErr := a.beginIndexingReview(importContext, domain)
 	if reviewErr != nil {
 		http.Error(w, reviewErr.Error(), http.StatusInternalServerError)
@@ -24843,6 +24879,7 @@ func (a *App) resumeWholeSiteImport(w http.ResponseWriter, r *http.Request) {
 	progressToken := strings.TrimSpace(r.FormValue("progress_token"))
 	downloadContext, finishDownloadContext := a.grabImportDownloadContext(r.Context(), progressToken)
 	defer finishDownloadContext()
+	trialID, copyAttemptID := a.beginTestDriveCopy(r, domain, "started")
 	importResult, err := a.importWholeRemoteSite(downloadContext, grabImportRequest{
 		Domain:              domain,
 		PagePath:            pagePath,
@@ -24856,6 +24893,7 @@ func (a *App) resumeWholeSiteImport(w http.ResponseWriter, r *http.Request) {
 		AutoDetectTemplates: run.AutoDetectTemplates,
 		ImportID:            importID,
 	})
+	a.finishTestDriveCopy(trialID, copyAttemptID, run.SourceURL, importResult.FailedTotal > 0 || importResult.RemainingPages > 0, err)
 	if err != nil {
 		statusCode := http.StatusBadGateway
 		if strings.Contains(err.Error(), "storage limit reached:") {
@@ -27376,15 +27414,17 @@ func (a *App) grabPreview(w http.ResponseWriter, r *http.Request) {
 	}
 	sourceURL = remoteSourceURL.String()
 	progressToken := strings.TrimSpace(r.FormValue("progress_token"))
+	domain := a.siteDomain(r.Context(), r)
+	trialID, analysisAttemptID := a.beginTestDriveCopy(r, domain, "analyzing")
 	htmlBytes, resolvedSourceURL, err := downloadGrabSourceHTMLWithResolvedURLContextAndProgress(r.Context(), sourceURL, sourceOptions, a.grabTracker, progressToken)
 	if err != nil {
+		a.recordTestDriveCopyResult(trialID, analysisAttemptID, "analysis_failed", "", err)
 		a.logProblemEvent("grab preview failed source=%s error=%v duration=%s", sourceURL, err, time.Since(startedAt).String())
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
 	remoteSourceURL = resolvedSourceURL
 	sourceURL = remoteSourceURL.String()
-	domain := a.siteDomain(r.Context(), r)
 	pagePath := grabRequestTargetPath(r)
 	var resources []grabResourcePreview
 	pageCount := 1
@@ -27427,7 +27467,10 @@ func (a *App) grabPreview(w http.ResponseWriter, r *http.Request) {
 		EstimateComplete:      quotaEstimate.EstimateComplete,
 	})
 	if encodeErr != nil {
+		a.recordTestDriveCopyResult(trialID, analysisAttemptID, "analysis_failed", "", encodeErr)
 		a.logProblemEvent("grab preview response failed source=%s error=%v duration=%s", sourceURL, encodeErr, time.Since(startedAt).String())
+	} else {
+		a.recordTestDriveCopyResult(trialID, analysisAttemptID, "analyzed", "", nil)
 	}
 	if encodeErr == nil && a.grabTracker != nil && progressToken != "" && previewSpider != nil {
 		a.grabTracker.publish(previewSpider.finalProgressEvent(progressToken, "done"))
@@ -31110,6 +31153,7 @@ func (a *App) collectHostingAndSupportPanelSnapshot(ctx context.Context, control
 	clientHostings, desktopHostingGroups, archivedHostings := hostingandsupport.ClassifyClientHostings(allClientHostings, time.Now().UTC())
 	// Completed registrations are ordinary websites, not active temporary
 	// sites. An overdue trial stays visible until deletion actually commits.
+	a.locatePublicTrialIPs(ctx, publicTrialSites)
 	trialGroups := hostingandsupport.GroupPublicTrialSites(publicTrialSites, time.Now().UTC())
 	activePublicTrialSites := trialGroups.Active
 	cleanupPendingTrialSites := trialGroups.CleanupPending
@@ -38852,17 +38896,19 @@ func (a *App) checkMailRecipient(stop <-chan struct{}, message mailout.Message, 
 		}
 	}()
 	_, err := mailout.ResolveRecipient(dnsContext, a.mailRecipientDNS, message.To)
-	if dnsContext.Err() == nil || errors.Is(dnsContext.Err(), context.DeadlineExceeded) {
+	failure := mailDeliveryFailure(err)
+	// An address rejected locally has no bearing on the server's mail health.
+	if failure != mailout.RecipientDomainInvalid && (dnsContext.Err() == nil || errors.Is(dnsContext.Err(), context.DeadlineExceeded)) {
 		domain := emailAddressDomain(message.To)
 		if domain != "" {
-			a.recordMailHealth("mail-recipient-"+domain, "mail-recipient", domain+" · "+mailDeliveryFailure(err), err != nil)
+			a.recordMailHealth("mail-recipient-"+domain, "mail-recipient", domain+" · "+failure, err != nil)
 		}
 	}
 	if err != nil && newMail && mailout.IsPermanentFailure(err) {
 		a.recordMailMonitorEvent(dnsContext, mailmonitor.Event{
 			FlowID: message.MonitorFlowID, Kind: message.Kind, Stage: "failed",
 			Domain: mailMonitorDomainForMessage(message), Recipient: message.To,
-			Detail: (mailmonitor.Diagnostic{Sender: mailmonitor.JournalMailbox(message.From), Failure: mailDeliveryFailure(err)}).String(),
+			Detail: (mailmonitor.Diagnostic{Sender: mailmonitor.JournalMailbox(message.From), Failure: failure}).String(),
 		})
 	}
 	return err
@@ -52243,7 +52289,17 @@ func (a *App) render(w http.ResponseWriter, r *http.Request, templateName string
 
 // Associated templates share html/template's escaping context instead of trusting rendered HTML.
 func parseEmbeddedPageTemplate(templateName string, source []byte) (*template.Template, error) {
-	parsedTemplate, err := template.New(templateName).Parse(string(source))
+	pageTemplate := template.New(templateName)
+	if templateName == "expenses.html" {
+		pageTemplate.Funcs(template.FuncMap{
+			"trialRow": func(translations map[string]string, site hostingandsupport.PublicTrialSite, active bool) publicTrialRow {
+				return publicTrialRow{T: translations, Site: site, Active: active}
+			},
+			"trialTime":           formatPublicTrialTime,
+			"trialGeoAttribution": func() template.HTML { return template.HTML(geoip.AttributionHTML) },
+		})
+	}
+	parsedTemplate, err := pageTemplate.Parse(string(source))
 	if err != nil {
 		return nil, err
 	}
@@ -66001,6 +66057,117 @@ func (a *App) privateTestDrive(ctx context.Context, domain string) (privateTestD
 	return trial, err == nil, err
 }
 
+func (a *App) locatePublicTrialIPs(ctx context.Context, sites []hostingandsupport.PublicTrialSite) {
+	if a.geoIP == nil || len(sites) == 0 {
+		return
+	}
+	// Resolve from the local database outside the SQL owner and within one snapshot budget.
+	boundary, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	locations := make(map[string]string)
+	city := func(ip string) string {
+		if ip == "" {
+			return ""
+		}
+		if knownCity, found := locations[ip]; found {
+			return knownCity
+		}
+		location, _ := a.geoIP.Lookup(boundary, ip)
+		locations[ip] = location.City
+		return location.City
+	}
+	for index := range sites {
+		if boundary.Err() != nil {
+			break
+		}
+		site := &sites[index]
+		if site.City == "" {
+			site.City = city(site.ClientIP)
+		} else {
+			locations[site.ClientIP] = site.City
+		}
+		site.LastCity = city(site.LastIP)
+		for changeIndex := range site.IPChanges {
+			change := &site.IPChanges[changeIndex]
+			change.City = city(change.IP)
+		}
+	}
+}
+
+func formatPublicTrialTime(stored string) string {
+	parsed, err := time.Parse(time.RFC3339, stored)
+	if err != nil {
+		return ""
+	}
+	return parsed.Local().Format("02.01.2006, 15:04:05 MST")
+}
+
+type publicTrialRow struct {
+	T      map[string]string
+	Site   hostingandsupport.PublicTrialSite
+	Active bool
+}
+
+func (a *App) beginTestDriveCopy(r *http.Request, domain, status string) (int64, string) {
+	if _, err := r.Cookie("sitebrush_test_drive"); err != nil {
+		return 0, ""
+	}
+	trial, found, err := a.privateTestDrive(r.Context(), domain)
+	if err != nil || !found || !testDriveOwner(r, trial) {
+		return 0, ""
+	}
+	startedAt := time.Now().UTC().Format(time.RFC3339Nano)
+	attemptID := randomAccessToken()
+	started := false
+	err = a.writeServerControlDatabase(r.Context(), "test-drive-copy-start", func(sqlContext context.Context, database *sql.DB) error {
+		result, err := database.ExecContext(sqlContext, `UPDATE public_trial_sites SET copy_attempt_id=?,copy_started_at=?,copy_status=?,copy_error='' WHERE id=? AND session_hash=? AND delete_after>? AND status IN ('private','email_pending','email_verified')`, attemptID, startedAt, status, trial.ID, trial.SessionHash, time.Now().UTC().Format(time.RFC3339))
+		if err != nil {
+			return err
+		}
+		count, err := result.RowsAffected()
+		started = count == 1
+		return err
+	})
+	if err != nil {
+		a.logTestDriveError("copy-start", trial.ID, r, err)
+		return 0, ""
+	}
+	if !started {
+		return 0, ""
+	}
+	a.refreshHostingAndSupportPanel()
+	return trial.ID, attemptID
+}
+
+func (a *App) finishTestDriveCopy(trialID int64, attemptID, sourceURL string, partial bool, copyErr error) {
+	status := "complete"
+	switch {
+	case copyErr != nil:
+		status = "failed"
+		sourceURL = ""
+	case partial:
+		status = "partial"
+	}
+	a.recordTestDriveCopyResult(trialID, attemptID, status, sourceURL, copyErr)
+}
+
+func (a *App) recordTestDriveCopyResult(trialID int64, attemptID, status, sourceURL string, copyErr error) {
+	if trialID == 0 {
+		return
+	}
+	// A detached import can finish after the browser leaves. The attempt ID prevents
+	// its result from replacing a newer copy or a source reset.
+	err := a.writeServerControlDatabase(context.Background(), "test-drive-copy-finish", func(sqlContext context.Context, database *sql.DB) error {
+		_, err := database.ExecContext(sqlContext, `UPDATE public_trial_sites SET copy_status=?,copy_error=?,copied_url=CASE WHEN ?='' THEN copied_url ELSE ? END WHERE id=? AND copy_attempt_id=?`, status, mailmonitor.SafeError(copyErr), sourceURL, sourceURL, trialID, attemptID)
+		return err
+	})
+	if err != nil {
+		log.Printf("TEST_DRIVE copy journal trial_id=%d error=%s", trialID, diagnosticlog.SafeLogValue(err.Error()))
+		return
+	}
+	a.refreshHostingAndSupportPanel()
+}
+
 func testDriveOwner(r *http.Request, trial privateTestDrive) bool {
 	if trial.DeleteAfter != "" {
 		expires, expiryErr := time.Parse(time.RFC3339, trial.DeleteAfter)
@@ -66300,7 +66467,7 @@ func (a *App) changeTestDriveSource(w http.ResponseWriter, r *http.Request, tria
 		return
 	}
 	if err := a.writeServerControlDatabase(r.Context(), "test-drive-source", func(sqlContext context.Context, database *sql.DB) error {
-		_, updateErr := database.ExecContext(sqlContext, `UPDATE public_trial_sites SET source_url=? WHERE id=? AND status IN ('private','email_pending','email_verified')`, sourceURL, trial.ID)
+		_, updateErr := database.ExecContext(sqlContext, `UPDATE public_trial_sites SET source_url=?,copied_url='',copy_status='',copy_started_at='',copy_error='',copy_attempt_id='' WHERE id=? AND status IN ('private','email_pending','email_verified')`, sourceURL, trial.ID)
 		return updateErr
 	}); err != nil {
 		a.logTestDriveError("source-update", trial.ID, r, err)
@@ -66308,6 +66475,7 @@ func (a *App) changeTestDriveSource(w http.ResponseWriter, r *http.Request, tria
 		return
 	}
 	a.logTestDriveEvent("source", trial.ID, r, "changed", http.StatusOK)
+	a.refreshHostingAndSupportPanel()
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]string{"source_url": sourceURL})
 }
@@ -66944,7 +67112,7 @@ func (a *App) testDriveHandoff(w http.ResponseWriter, r *http.Request, trial pri
 	}
 	secret := randomAccessToken() + randomAccessToken()
 	err := a.writeServerControlDatabase(r.Context(), "test-drive-handoff", func(sqlContext context.Context, database *sql.DB) error {
-		result, err := database.ExecContext(sqlContext, `UPDATE public_trial_sites SET session_hash=?,handoff_hash='',first_opened_at=? WHERE id=? AND handoff_hash=?`, testDriveHash(secret), time.Now().UTC().Format(time.RFC3339), trial.ID, trial.HandoffHash)
+		result, err := database.ExecContext(sqlContext, `UPDATE public_trial_sites SET session_hash=?,handoff_hash='',first_opened_at=COALESCE(NULLIF(first_opened_at,''),?) WHERE id=? AND handoff_hash=?`, testDriveHash(secret), time.Now().UTC().Format(time.RFC3339), trial.ID, trial.HandoffHash)
 		if err != nil {
 			return err
 		}
@@ -66967,6 +67135,7 @@ func (a *App) testDriveHandoff(w http.ResponseWriter, r *http.Request, trial pri
 	a.storeProfileSessionDetails(r.WithContext(domainContext), sessionToken)
 	setTestDriveEditorCookie(w, r, sessionToken, testDriveIdleDuration(trial))
 	a.logTestDriveEvent("handoff", trial.ID, r, "owner_session_ready", http.StatusSeeOther)
+	a.refreshHostingAndSupportPanel()
 	http.Redirect(w, r, "/?edit#test-drive-copy", http.StatusSeeOther)
 }
 
@@ -67606,6 +67775,7 @@ func (a *App) verifyTestDriveCode(w http.ResponseWriter, r *http.Request, trial 
 	trial.VerifiedEmail = trial.PendingEmail
 	trial.HumanVerified = true
 	a.logTestDriveEvent("verify", trial.ID, r, "code_accepted", http.StatusOK)
+	a.refreshHostingAndSupportPanel()
 	a.activatePrivateTestDrive(w, r, trial)
 }
 

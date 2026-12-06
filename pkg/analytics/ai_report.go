@@ -295,7 +295,7 @@ func aiSourceRow(source ConversionSource) map[string]any {
 	}
 	kind := source.Kind
 	switch kind {
-	case "direct", "search", "social", "referral", "campaign", "app", "internal", "unknown":
+	case "direct", "search", "social", "referral", "campaign", "ai", "messenger", "app", "internal", "unknown":
 	default:
 		kind = "unknown"
 	}

@@ -250,6 +250,28 @@ func TestSourceQualityAggregatesExactReferrersAndLandingPages(t *testing.T) {
 	}
 }
 
+func TestConversionCombinesStoredAndNewUTMLabels(t *testing.T) {
+	now := time.Now().UTC()
+	for _, withGoal := range []bool{false, true} {
+		site := New(now)
+		if withGoal {
+			site.Goals = []Goal{{Name: "Purchase", Kind: "event", Match: "purchase"}}
+		}
+		first := conversionEvent("1111111111111111", "2222222222222222", "/product", 1, Signal{Kind: "page"})
+		first.Campaign = Campaign{Source: "chatgpt.com"}
+		first.Attribution = Attribution{Name: "chatgpt.com", Kind: "campaign", Evidence: "utm"}
+		site.Record(first, now, 4<<20)
+		second := conversionEvent("3333333333333333", "4444444444444444", "/product", 1, Signal{Kind: "page"})
+		second.Campaign = Campaign{Source: "ChatGPT"}
+		second.Attribution = SourceAttribution(second.Campaign, "", "site.example")
+		site.Record(second, now, 4<<20)
+		report := site.Report(now, 7).Conversion
+		if len(report.Sources) != 1 || report.Sources[0].Name != "ChatGPT" || report.Sources[0].Visitors != 2 || len(report.Referrers) != 1 {
+			t.Fatalf("with goal %t: sources=%+v referrers=%+v", withGoal, report.Sources, report.Referrers)
+		}
+	}
+}
+
 func TestConversionAcceptsTabletWithoutFieldContents(t *testing.T) {
 	event := Event{Version: 2, Visitor: "1111111111111111", View: "2222222222222222", Device: "tablet", Layout: "0123456789abcdef", Signals: []Signal{{Kind: "page"}}}
 	if !ValidSignals(event) {

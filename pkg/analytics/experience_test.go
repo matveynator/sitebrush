@@ -174,7 +174,7 @@ func TestExperienceSourceEvidenceAndCleaning(t *testing.T) {
 		{"https://gemini.google.com/app/abc", Campaign{}, "Gemini", "referrer"},
 		{"https://www.google.com/search?q=sitebrush", Campaign{}, "Google", "referrer"},
 		{"https://google.com.attacker.example/path?q=1", Campaign{}, "google.com.attacker.example", "referrer"},
-		{"", Campaign{Source: "telegram", Name: "launch"}, "telegram", "utm"},
+		{"", Campaign{Source: "telegram", Name: "launch"}, "Telegram", "utm"},
 		{"", Campaign{Google: true}, "Google Ads", "click-parameter"},
 		{"https://site.example/page", Campaign{}, "site.example", "referrer"},
 	}
@@ -203,6 +203,32 @@ func TestExperienceSourceEvidenceAndCleaning(t *testing.T) {
 	}
 	if err := ValidateGoals([]Goal{{Name: "x", Kind: "path", Match: "/?token=x"}}); err == nil {
 		t.Fatal("sensitive query goal accepted")
+	}
+}
+
+func TestKnownUTMSourcesShareReferrerLabels(t *testing.T) {
+	for _, test := range []struct{ tag, name, kind string }{
+		{"ChatGPT.COM", "ChatGPT", "ai"},
+		{"chat.openai.com", "ChatGPT", "ai"},
+		{"gemini.google.com", "Gemini", "ai"},
+		{"google", "Google", "search"},
+		{"ya.ru", "Yandex", "search"},
+		{"tg", "Telegram", "messenger"},
+		{"l.facebook.com", "Facebook", "social"},
+		{"twitter", "X", "social"},
+		{"instagram.com", "Instagram", "social"},
+		{"youtu.be", "YouTube", "social"},
+		{"github", "GitHub", "referral"},
+		{"chatgpt.com.example", "chatgpt.com.example", "campaign"},
+		{"newsletter", "newsletter", "campaign"},
+	} {
+		source := SourceAttribution(Campaign{Source: test.tag, Name: "launch"}, "https://unrelated.example/path", "site.example")
+		if source != (Attribution{test.name, test.kind, "utm", "launch"}) {
+			t.Errorf("utm_source=%q: %+v", test.tag, source)
+		}
+	}
+	if source := SourceAttribution(Campaign{Source: "  "}, "https://t.me/channel", "site.example"); source.Name != "Telegram" || source.Evidence != "referrer" {
+		t.Fatalf("empty campaign overwrote referral: %+v", source)
 	}
 }
 

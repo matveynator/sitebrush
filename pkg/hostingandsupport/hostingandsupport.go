@@ -63,6 +63,54 @@ type PublicTrialSite struct {
 	HumanVerified bool
 	PendingEmail  string
 	IPHistory     string
+	EmailHistory  []string
+	FirstOpenedAt string
+	LastMailAt    string
+	CodeAttempts  int
+	ActivatedAt   string
+	CopiedURL     string
+	CopyStatus    string
+	CopyStartedAt string
+	CopyError     string
+	LastCity      string
+	IPChanges     []PublicTrialIPChange
+}
+
+type PublicTrialIPChange struct {
+	IP   string `json:"ip"`
+	At   string `json:"at"`
+	City string `json:"city,omitempty"`
+}
+
+func (site PublicTrialSite) CreatorEmail() string {
+	if len(site.EmailHistory) == 0 {
+		return ""
+	}
+	return site.EmailHistory[0]
+}
+
+func (site PublicTrialSite) CopiedFrom() string {
+	if site.CopiedURL != "" {
+		return site.CopiedURL
+	}
+	switch site.Status {
+	case "active", "registered", "importing", "deleted":
+		return site.SourceURL
+	}
+	return ""
+}
+
+func (site PublicTrialSite) RegistrationStage() string {
+	switch {
+	case site.Status == "activated" || site.Status == "registered" || site.Status == "importing":
+		return "registered"
+	case site.Status == "email_verified" || site.VerifiedEmail != "":
+		return "email_verified"
+	case site.Status == "email_pending" || site.MailCount > 0:
+		return "email_pending"
+	default:
+		return "created"
+	}
 }
 
 type Database interface {
@@ -1139,6 +1187,13 @@ func hostingSchemaSteps(ctx context.Context, repair bool) []migrations.Step {
 		steps = append(steps, step)
 	}
 	steps = append(steps, hostingSchemaColumnSteps(ctx, repair, billingCapacityColumns())...)
+	steps = append(steps, hostingSchemaColumnSteps(ctx, repair, []hostingAndSupportColumn{
+		{tableName: "public_trial_sites", columnName: "copied_url", definition: "TEXT NOT NULL DEFAULT ''"},
+		{tableName: "public_trial_sites", columnName: "copy_status", definition: "TEXT NOT NULL DEFAULT ''"},
+		{tableName: "public_trial_sites", columnName: "copy_started_at", definition: "TEXT NOT NULL DEFAULT ''"},
+		{tableName: "public_trial_sites", columnName: "copy_error", definition: "TEXT NOT NULL DEFAULT ''"},
+		{tableName: "public_trial_sites", columnName: "copy_attempt_id", definition: "TEXT NOT NULL DEFAULT ''"},
+	})...)
 	return steps
 }
 
@@ -1550,7 +1605,7 @@ func (store Store) PublicTrialSites(ctx context.Context) []PublicTrialSite {
 }
 
 func (store Store) PublicTrialSitesWithError(ctx context.Context) ([]PublicTrialSite, error) {
-	rows, err := store.DB.QueryContext(ctx, `SELECT id,domain,source_url,COALESCE(client_ip,''),COALESCE(country,''),COALESCE(city,''),COALESCE(verified_email,''),status,created_at,delete_after,COALESCE(deleted_at,''),COALESCE(last_error,''),COALESCE(last_active_at,''),COALESCE(last_ip,''),COALESCE(user_agent,''),COALESCE(mail_count,0),COALESCE(human_verified,0),COALESCE(pending_email,''),COALESCE(ip_history,'') FROM public_trial_sites ORDER BY created_at DESC,id DESC`)
+	rows, err := store.DB.QueryContext(ctx, `SELECT id,domain,COALESCE(source_url,''),COALESCE(client_ip,''),COALESCE(country,''),COALESCE(city,''),COALESCE(verified_email,''),status,created_at,delete_after,COALESCE(deleted_at,''),COALESCE(last_error,''),COALESCE(last_active_at,''),COALESCE(last_ip,''),COALESCE(user_agent,''),COALESCE(mail_count,0),COALESCE(human_verified,0),COALESCE(pending_email,''),COALESCE(ip_history,''),COALESCE(email_history,''),COALESCE(first_opened_at,''),COALESCE(last_mail_at,''),COALESCE(code_attempts,0),analytics_activated_at,copied_url,copy_status,copy_started_at,copy_error FROM public_trial_sites ORDER BY created_at DESC,id DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -1558,8 +1613,19 @@ func (store Store) PublicTrialSitesWithError(ctx context.Context) ([]PublicTrial
 	sites := make([]PublicTrialSite, 0, 8)
 	for rows.Next() {
 		var site PublicTrialSite
-		if scanErr := rows.Scan(&site.ID, &site.Domain, &site.SourceURL, &site.ClientIP, &site.Country, &site.City, &site.VerifiedEmail, &site.Status, &site.CreatedAt, &site.DeleteAfter, &site.DeletedAt, &site.LastError, &site.LastActiveAt, &site.LastIP, &site.UserAgent, &site.MailCount, &site.HumanVerified, &site.PendingEmail, &site.IPHistory); scanErr != nil {
+		var emailHistory string
+		if scanErr := rows.Scan(&site.ID, &site.Domain, &site.SourceURL, &site.ClientIP, &site.Country, &site.City, &site.VerifiedEmail, &site.Status, &site.CreatedAt, &site.DeleteAfter, &site.DeletedAt, &site.LastError, &site.LastActiveAt, &site.LastIP, &site.UserAgent, &site.MailCount, &site.HumanVerified, &site.PendingEmail, &site.IPHistory, &emailHistory, &site.FirstOpenedAt, &site.LastMailAt, &site.CodeAttempts, &site.ActivatedAt, &site.CopiedURL, &site.CopyStatus, &site.CopyStartedAt, &site.CopyError); scanErr != nil {
 			return nil, scanErr
+		}
+		if emailHistory != "" {
+			if err := json.Unmarshal([]byte(emailHistory), &site.EmailHistory); err != nil {
+				site.EmailHistory = nil
+			}
+		}
+		if site.IPHistory != "" {
+			if err := json.Unmarshal([]byte(site.IPHistory), &site.IPChanges); err != nil {
+				site.IPChanges = nil
+			}
 		}
 		sites = append(sites, site)
 	}
