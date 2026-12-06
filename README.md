@@ -36,11 +36,7 @@
   </a>
 </p>
 
-<p align="center">
-  <img src="https://shields.io" alt="Single Go Binary">
-  <img src="https://shields.io" alt="Automatic HTTPS">
-  <img src="https://shields.io" alt="MCP Ready">
-</p>
+
 
 ---
 
