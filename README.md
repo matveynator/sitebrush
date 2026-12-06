@@ -44,13 +44,40 @@
 
 Most websites stay on WordPress only because someone occasionally needs to update a phone number, photo, or paragraph. SiteBrush replaces PHP, databases, and plugins with a single Go binary that serves fast static files—while letting you edit content directly in the browser.
 
-| WordPress / Dynamic CMS | SiteBrush |
-| :--- | :--- |
-| PHP, database, and 20+ plugins | Single Go binary, static HTML/CSS/JS |
-| Public `/wp-admin` attack surface | Automatic HTTPS (ACME) & `chroot`/`pledge` isolation |
-| Heavy admin dashboard | Right-click any element to edit live |
+## Before vs. After
 
----
+<table>
+<tr>
+<th width="50%">Before (WordPress / Legacy CMS)</th>
+<th width="50%">After SiteBrush</th>
+</tr>
+<tr>
+<td>
+
+```text
+Legacy Stack
+├── PHP runtime & FPM workers
+├── MySQL / MariaDB database
+├── 20+ third-party plugins
+├── Public /wp-admin attack surface
+└── Constant security patches
+```
+
+</td>
+<td>
+
+```text
+One Binary
+├── Pure static HTML, CSS, JS & images
+├── Built-in automatic HTTPS (ACME)
+├── Inline browser & AI (MCP) editing
+├── Instant revisions & ZIP backups
+└── Nothing to hack at 3 AM
+```
+
+</td>
+</tr>
+</table>
 
 ## Install in 30 seconds
 
