@@ -100,16 +100,17 @@ irm https://sitebrush.com | iex
 
 ## Features
 
-* **One-URL import:** Crawls WordPress, Wix, Joomla, or custom sites and saves HTML, CSS, JS, and assets locally.
-* **Shared templates:** Add `class="SiteBrush-Template"` to sync headers, footers, or menus across all pages automatically.
-* **Safe staging & backups:** Freeze the live site while editing drafts, roll back revisions, or download a static ZIP anytime.
-* **AI integration (MCP):** Connect Claude, ChatGPT, or Cursor to edit content. Add MCP plugin with address  https://YOUR-WEBSITE.DOMAIN/?mcp 
+* **One-click import** — Copy any existing website (WordPress, Wix, HTML) into clean static files.
+* **Live editing** — Right-click (or long-press) any element on the page to edit it.
+* **Synced templates** — Add `class="SiteBrush-Template"` to update headers or footers across all pages at once.
+* **Safe publishing** — Freeze the live site while editing drafts, roll back revisions, and backup as ZIP.
+* **AI editing (MCP)** — Connect Claude, ChatGPT, or Cursor via `https://your-domain.com/?mcp`.
 
-> Best for company sites, portfolios, docs, and legacy WordPress blogs. 
+> Best for company sites, portfolios, docs, and legacy WordPress blogs.
 
 ---
 
 ## Uninstall
 
-* **Linux / macOS / BSD:** `sitebrush -uninstall`
+* **Linux, macOS, FreeBSD, OpenBSD** (as root): `sitebrush -uninstall`
 * **Windows (Admin PowerShell):** `& "$env:ProgramFiles\sitebrush\sitebrush.exe" -uninstall`
