@@ -21,6 +21,8 @@ const (
 	ReferenceJavaScript
 )
 
+const javascriptSpacing = `(?:\s|/\*[^*]*\*+(?:[^/*][^*]*\*+)*/|//[^\r\n]*[\r\n])*`
+
 // Parser rewrites references found in external pages.
 //
 // The package owns parsing rules. The application owns side effects: fetching,
@@ -49,7 +51,7 @@ var (
 	htmlInlineStylePattern         = regexp.MustCompile(`(?is)<style\b[^>]*>(.*?)</style\s*>`)
 	htmlStyleAttributePattern      = regexp.MustCompile(`(?is)\sstyle\s*=\s*(?:"([^"]*)"|'([^']*)')`)
 	htmlScriptSrcPattern           = regexp.MustCompile(`(?is)(?:^|\s)src\s*=`)
-	javascriptModuleSourcePattern  = regexp.MustCompile(`\b(?:import\s*\(?|from)\s*$`)
+	javascriptModuleSourcePattern  = regexp.MustCompile(`\b(?:import(?:` + javascriptSpacing + `\()?|from)` + javascriptSpacing + `$`)
 	cssURLPattern                  = regexp.MustCompile(`(?is)url\(\s*['"]?([^'")]+)['"]?\s*\)`)
 	cssImportPattern               = regexp.MustCompile(`(?is)@import\s+(?:url\(\s*)?['"]?([^'")\s;]+)['"]?`)
 	staticURLPattern               = regexp.MustCompile(`(?is)https?://[^\s"'<>\\)]+`)
@@ -257,6 +259,10 @@ func (parser Parser) RewriteJavaScriptReferences(source, baseRawURL string, dept
 	previousLiteralEnd := 0
 	for currentIndex := 0; currentIndex < len(source); currentIndex++ {
 		quote := source[currentIndex]
+		if parser.SavedPageAssets && quote == '/' {
+			currentIndex = javascriptCommentEnd(source, currentIndex)
+			continue
+		}
 		if quote != '\'' && quote != '"' && quote != '`' {
 			continue
 		}
@@ -285,14 +291,23 @@ func (parser Parser) RewriteJavaScriptReferences(source, baseRawURL string, dept
 		}
 		rawReference := source[referenceStart:referenceEnd]
 		decodedReference := decodeJavaScriptResourceReference(rawReference)
-		moduleSource := !parser.SavedPageAssets || javascriptModuleSourcePattern.MatchString(source[previousLiteralEnd:currentIndex])
+		var shouldRewrite bool
+		if parser.SavedPageAssets {
+			// Bare specifiers may be defined by an import map. Leave resolution to
+			// the browser and mirror only specifiers that explicitly name a URL.
+			shouldRewrite = javascriptModuleSourcePattern.MatchString(source[previousLiteralEnd:currentIndex]) &&
+				(isExplicitJSResourceReference(decodedReference) || strings.HasPrefix(decodedReference, "/") ||
+					strings.HasPrefix(decodedReference, "./") || strings.HasPrefix(decodedReference, "../"))
+		} else {
+			shouldRewrite = ShouldRewriteJSResourceReference(decodedReference)
+		}
 		previousLiteralEnd = referenceEnd + 1
-		if !moduleSource || !ShouldRewriteJSResourceReference(decodedReference) {
+		if !shouldRewrite {
 			currentIndex = referenceEnd
 			continue
 		}
 		normalizedURL, blocked := parser.normalize(decodedReference, baseURL, ReferenceJavaScript)
-		if !blocked && HasAllowedResourceExtension(normalizedURL) {
+		if !blocked && (parser.SavedPageAssets || HasAllowedResourceExtension(normalizedURL)) {
 			rewrittenReference := parser.rewriteResource(decodedReference, baseURL, depth, ReferenceJavaScript)
 			if !parser.SavedPageAssets || rewrittenReference != decodedReference {
 				rewritten.WriteString(source[lastWrittenIndex:referenceStart])
@@ -307,6 +322,23 @@ func (parser Parser) RewriteJavaScriptReferences(source, baseRawURL string, dept
 	}
 	rewritten.WriteString(source[lastWrittenIndex:])
 	return rewritten.String()
+}
+
+// Skip quotes inside comments while recognizing a module specifier.
+func javascriptCommentEnd(source string, start int) int {
+	switch {
+	case strings.HasPrefix(source[start:], "//"):
+		if end := strings.IndexAny(source[start+2:], "\r\n"); end >= 0 {
+			return start + 1 + end
+		}
+	case strings.HasPrefix(source[start:], "/*"):
+		if end := strings.Index(source[start+2:], "*/"); end >= 0 {
+			return start + 3 + end
+		}
+	default:
+		return start
+	}
+	return len(source) - 1
 }
 
 func decodeJavaScriptResourceReference(rawReference string) string {

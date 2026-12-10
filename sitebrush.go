@@ -28830,7 +28830,11 @@ func (a *App) preparePageSave(r *http.Request, domain, previousPath, pagePath, s
 	}
 	spider := newPageSpider(domain, pageURL, grabResourceMaxDepth, a.grabTracker, "", grabSourceOptions{})
 	spider.currentPagePath = pagePath
-	spider.setContext(ctx)
+	// Give optional downloads one HTTP deadline for the entire page. The
+	// original request remains live for saving links after that deadline.
+	assetFetchContext, stopAssetFetch := context.WithTimeout(ctx, grabImportResourceTimeout)
+	defer stopAssetFetch()
+	spider.setContext(assetFetchContext)
 	spider.externalResourcesOnly = true
 	spider.storage = a
 	prepared.HTML = spider.grabberParser().RewriteTextReferences(source, pageURL.String(), 0)
@@ -53130,7 +53134,10 @@ func (spider *pageSpider) fetchResource(rawURL string, baseURL *url.URL, depth i
 	defer idleTimer.Stop()
 	resetIdle := func() { idleTimer.Reset(45 * time.Second) }
 	// #nosec G704 -- RequirePublicURL validates the target; the transport pins public DNS and checks redirects.
-	request, _ := http.NewRequestWithContext(requestContext, http.MethodGet, normalizedURL, nil)
+	request, err := http.NewRequestWithContext(requestContext, http.MethodGet, normalizedURL, nil)
+	if err != nil {
+		return nil, err
+	}
 	applyGrabRequestHeaders(request, spider.sourceOptions)
 	largeResourceClient := *spider.client
 	largeResourceClient.Timeout = 0
