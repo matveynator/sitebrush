@@ -10029,6 +10029,9 @@ func TestSavePageImportsExternalImageAndKeepsLocalReferences(t *testing.T) {
 	}
 }
 
+const externalPageDocumentationURL = "https://github.com/google-gemini/gemini-cli/blob/main/docs/tools/mcp-server.md"
+const unavailablePageImageURL = "https://assets.example/missing.jpg?signature=secret&size=1"
+
 func externalPageResourcesFixture(t *testing.T) (string, map[string]fakeGrabResponse) {
 	t.Helper()
 	const origin = "https://assets.example"
@@ -10036,23 +10039,32 @@ func externalPageResourcesFixture(t *testing.T) (string, map[string]fakeGrabResp
 	resources := map[string]fakeGrabResponse{
 		photo:                                {contentType: "image/jpeg", body: "\xff\xd8\xfftest"},
 		origin + "/retina.jpg":               {contentType: "image/jpeg", body: "\xff\xd8\xffretina"},
-		origin + "/main.css":                 {contentType: "text/css", body: `@font-face{font-family:test;src:url("font.woff2")}`},
+		origin + "/main.css":                 {contentType: "text/css", body: `@font-face{font-family:test;src:url("font.woff2")}body{background:url("missing.svg#background")}`},
 		origin + "/font.woff2":               {contentType: "font/woff2", body: "wOF2-test"},
 		origin + "/app.js":                   {contentType: "application/javascript", body: "console.log('fixture');"},
 		origin + "/sound.mp3":                {contentType: "audio/mpeg", body: "ID3-fixture"},
 		origin + "/poster.jpg?size=full&v=1": {contentType: "image/jpeg", body: "\xff\xd8\xffposter"},
 		origin + "/clip.mp4":                 {contentType: "video/mp4", body: "\x00\x00\x00\x18ftypmp42fixture"},
-		origin + "/manual.pdf":               {contentType: "application/pdf", body: "%PDF-1.4 fixture"},
 	}
 	previousClient := newGrabHTTPClient
 	newGrabHTTPClient = func() *http.Client {
-		return &http.Client{Transport: fakeGrabTransport{responses: resources}}
+		return &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+			switch request.URL.String() {
+			case externalPageDocumentationURL, origin + "/manual.pdf":
+				t.Errorf("page save requested a navigation link: %s", request.URL)
+			case unavailablePageImageURL:
+				return nil, errors.New("test network failure")
+			}
+			return fakeGrabTransport{responses: resources}.RoundTrip(request)
+		})}
 	}
 	t.Cleanup(func() { newGrabHTTPClient = previousClient })
 	source := `<html><head><link rel="stylesheet" href="` + origin + `/main.css"><script src="` + origin + `/app.js"></script></head><body>` +
 		`<img src="` + photo + `" srcset="` + origin + `/retina.jpg 2x"><audio src="` + origin + `/sound.mp3"></audio>` +
 		`<video src="` + origin + `/clip.mp4#t=1" poster="` + origin + `/poster.jpg?size=full&amp;v=1"></video>` +
-		`<a download href="` + origin + `/manual.pdf">PDF</a><a href="https://outside.example/about">About</a></body></html>`
+		`<a download href="` + origin + `/manual.pdf">PDF</a><a href="https://outside.example/about">About</a>` +
+		`<a href="` + externalPageDocumentationURL + `">Documentation</a><p>` + externalPageDocumentationURL + `</p>` +
+		`<script>const guide = {docs:"` + externalPageDocumentationURL + `"};</script></body></html>`
 	return source, resources
 }
 
@@ -10067,6 +10079,9 @@ func assertLocalizedPageResources(t *testing.T, application *App, pagePath strin
 	files, err := application.listManagedFiles(ctx, request, pagePath)
 	if err != nil || len(files) != len(resources) || !strings.Contains(page.HTML, "https://outside.example/about") {
 		t.Fatalf("incorrect localized page and file associations: files=%+v err=%v, html=%q", files, err, page.HTML)
+	}
+	if strings.Count(page.HTML, externalPageDocumentationURL) != 3 || !strings.Contains(page.HTML, `href="https://assets.example/manual.pdf"`) {
+		t.Fatalf("saved page changed an external link: %s", page.HTML)
 	}
 	for sourceURL, resource := range resources {
 		if strings.Contains(page.HTML, sourceURL) {
@@ -10088,7 +10103,8 @@ func assertLocalizedPageResources(t *testing.T, application *App, pagePath strin
 			t.Fatalf("bad stored file %s: %v", name, readErr)
 		}
 		if filepath.Ext(name) == ".css" {
-			if !strings.Contains(string(payload), "/p/") || strings.Contains(string(payload), `url("font.woff2")`) {
+			if !strings.Contains(string(payload), "/p/") || strings.Contains(string(payload), `url("font.woff2")`) ||
+				!strings.Contains(string(payload), `url("https://assets.example/missing.svg#background")`) {
 				t.Fatalf("stylesheet dependency was not rewritten: %s", payload)
 			}
 		} else if string(payload) != resource.body {
@@ -10150,11 +10166,30 @@ func TestPageSaveLocalizesResourcesThroughEditorAndAIApply(t *testing.T) {
 		}
 		assertLocalizedPageResources(t, application, "/assistant", resources, true)
 	})
-	resources["https://assets.example/before-failure.jpg"] = fakeGrabResponse{contentType: "image/jpeg", body: "\xff\xd8\xffbefore-failure"}
-	form.Set("html", `<img src="https://assets.example/before-failure.jpg"><img src="https://assets.example/missing.jpg?signature=secret">`)
-	send("save", "application/x-www-form-urlencoded", form.Encode(), http.StatusUnprocessableEntity)
-	delete(resources, "https://assets.example/before-failure.jpg")
-	assertLocalizedPageResources(t, application, "/assistant", resources, true)
+	form.Set("path", "/partial")
+	form.Set("html", strings.Replace(source, "<body>", `<body><img src="https://assets.example/missing.jpg?signature=secret&amp;size=1#preview">`, 1))
+	send("save", "application/x-www-form-urlencoded", form.Encode(), http.StatusFound)
+	assertLocalizedPageResources(t, application, "/partial", resources, true)
+	page, err := application.findPage(context.Background(), "localhost", "/partial")
+	if err != nil || !strings.Contains(page.HTML, `src="https://assets.example/missing.jpg?signature=secret&amp;size=1#preview"`) {
+		t.Fatalf("saved page lost the failed image URL: %v %q", err, page.HTML)
+	}
+	quotaContext := contextWithDomain(context.Background(), "localhost")
+	usage := application.storedDomainStorageUsage(quotaContext, "localhost")
+	if err := application.initializeRegistrationQuota(quotaContext, "localhost", usage.totalBytes()+usage.AnalyticsReservedBytes+1024); err != nil {
+		t.Fatal(err)
+	}
+	const largeImage = "https://assets.example/large.jpg"
+	resources[largeImage] = fakeGrabResponse{contentType: "image/jpeg", body: "\xff\xd8\xff" + strings.Repeat("x", 950)}
+	form.Set("path", "/asset-quota")
+	form.Set("html", `<img src="`+largeImage+`">`)
+	send("save", "application/x-www-form-urlencoded", form.Encode(), http.StatusFound)
+	page, err = application.findPage(quotaContext, "localhost", "/asset-quota")
+	if err != nil || page.HTML != form.Get("html") {
+		t.Fatalf("asset quota prevented saving the original HTML: %v %q", err, page.HTML)
+	}
+	delete(resources, largeImage)
+	form.Set("path", "/page-quota")
 	if err := application.initializeRegistrationQuota(context.Background(), "localhost", 1); err != nil {
 		t.Fatal(err)
 	}

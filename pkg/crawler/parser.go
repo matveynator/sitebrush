@@ -46,7 +46,10 @@ var (
 	htmlImageAltPattern            = regexp.MustCompile(`(?is)<img\b[^>]*\balt\s*=\s*["']([^"']+)["'][^>]*>`)
 	htmlSrcSetPattern              = regexp.MustCompile(`(?is)\b(srcset|imagesrcset|data-srcset|data-lazy-srcset)\s*=\s*["']([^"']+)["']`)
 	htmlInlineScriptPattern        = regexp.MustCompile(`(?is)<script\b([^>]*)>(.*?)</script\s*>`)
+	htmlInlineStylePattern         = regexp.MustCompile(`(?is)<style\b[^>]*>(.*?)</style\s*>`)
+	htmlStyleAttributePattern      = regexp.MustCompile(`(?is)\sstyle\s*=\s*(?:"([^"]*)"|'([^']*)')`)
 	htmlScriptSrcPattern           = regexp.MustCompile(`(?is)(?:^|\s)src\s*=`)
+	javascriptModuleSourcePattern  = regexp.MustCompile(`\b(?:import\s*\(?|from)\s*$`)
 	cssURLPattern                  = regexp.MustCompile(`(?is)url\(\s*['"]?([^'")]+)['"]?\s*\)`)
 	cssImportPattern               = regexp.MustCompile(`(?is)@import\s+(?:url\(\s*)?['"]?([^'")\s;]+)['"]?`)
 	staticURLPattern               = regexp.MustCompile(`(?is)https?://[^\s"'<>\\)]+`)
@@ -121,6 +124,9 @@ func (parser Parser) RewriteTextReferences(source, baseRawURL string, depth int)
 		if parser.SavedPageAssets && tagName == "link" && nonAssetLink(match) {
 			return preserveReference(match, parts[3])
 		}
+		if parser.SavedPageAssets && isNavigationDocumentAttribute(tagName, attributeName) {
+			return match
+		}
 		if tagName == "link" && attributeName == "href" && isManifestLinkTag(match) {
 			manifestReference := parser.rewriteDataManifestReference(parts[3], baseURL)
 			if manifestReference != parts[3] {
@@ -164,47 +170,76 @@ func (parser Parser) RewriteTextReferences(source, baseRawURL string, depth int)
 		return strings.Replace(match, parts[3], rewriteSingle(parts[3]), 1)
 	})
 	rewritten = rewriteLazyResourceReferences(rewritten, rewriteSingle)
-	rewritten = htmlImageAltPattern.ReplaceAllStringFunc(rewritten, func(match string) string {
-		parts := htmlImageAltPattern.FindStringSubmatch(match)
-		if len(parts) != 2 || parser.ShouldRewriteImageAltResource == nil || !parser.ShouldRewriteImageAltResource(parts[1], baseURL) {
-			return match
-		}
-		return strings.Replace(match, parts[1], rewriteSingle(parts[1]), 1)
-	})
+	if !parser.SavedPageAssets {
+		rewritten = htmlImageAltPattern.ReplaceAllStringFunc(rewritten, func(match string) string {
+			parts := htmlImageAltPattern.FindStringSubmatch(match)
+			if len(parts) != 2 || parser.ShouldRewriteImageAltResource == nil || !parser.ShouldRewriteImageAltResource(parts[1], baseURL) {
+				return match
+			}
+			return strings.Replace(match, parts[1], rewriteSingle(parts[1]), 1)
+		})
+	}
 	rewritten = RewriteSrcSetReferences(rewritten, rewriteSingle)
-	rewritten = RewriteCSSImportReferences(rewritten, rewriteSingle)
-	rewritten = RewriteCSSURLReferences(rewritten, rewriteSingle)
+	if parser.SavedPageAssets {
+		rewritten = rewriteSavedPageStyles(rewritten, rewriteSingle)
+	} else {
+		rewritten = RewriteCSSImportReferences(rewritten, rewriteSingle)
+		rewritten = RewriteCSSURLReferences(rewritten, rewriteSingle)
+	}
 	rewritten = parser.rewriteInlineJavaScriptReferences(rewritten, baseRawURL, depth)
-	rewritten = parser.RewriteStaticURLTextReferences(rewritten, baseURL, depth)
+	if !parser.SavedPageAssets {
+		rewritten = parser.RewriteStaticURLTextReferences(rewritten, baseURL, depth)
+	}
 	for placeholder, originalReference := range preservedReferences {
 		rewritten = strings.ReplaceAll(rewritten, placeholder, originalReference)
 	}
 	return rewritten
 }
 
+func rewriteSavedPageStyles(source string, rewriteSingle func(string) string) string {
+	source = htmlTagPattern.ReplaceAllStringFunc(source, func(tag string) string {
+		return htmlStyleAttributePattern.ReplaceAllStringFunc(tag, func(attribute string) string {
+			parts := htmlStyleAttributePattern.FindStringSubmatch(attribute)
+			style := parts[1] + parts[2]
+			return strings.Replace(attribute, style, RewriteCSSURLReferences(style, rewriteSingle), 1)
+		})
+	})
+	return htmlInlineStylePattern.ReplaceAllStringFunc(source, func(element string) string {
+		style := htmlInlineStylePattern.FindStringSubmatch(element)[1]
+		return strings.Replace(element, style, RewriteCSSURLReferences(RewriteCSSImportReferences(style, rewriteSingle), rewriteSingle), 1)
+	})
+}
+
+func (parser Parser) RewriteStylesheetReferences(source, baseRawURL string, depth int) string {
+	baseURL, _ := url.Parse(baseRawURL)
+	rewriteSingle := func(reference string) string {
+		return parser.rewriteResource(reference, baseURL, depth, ReferenceDocument)
+	}
+	return RewriteCSSURLReferences(RewriteCSSImportReferences(source, rewriteSingle), rewriteSingle)
+}
+
 func nonAssetLink(tag string) bool {
+	var relation, destination string
 	for _, attribute := range htmlAttributePattern.FindAllStringSubmatch(tag, -1) {
-		if !strings.EqualFold(attribute[1], "rel") {
-			continue
+		switch strings.ToLower(attribute[1]) {
+		case "rel":
+			relation = strings.ToLower(attribute[2] + attribute[3])
+		case "as":
+			destination = strings.ToLower(strings.TrimSpace(attribute[2] + attribute[3]))
 		}
-		relations := strings.Fields(strings.ToLower(attribute[2] + attribute[3]))
-		for _, relation := range relations {
-			if relation == "stylesheet" {
+	}
+	for _, relationType := range strings.Fields(relation) {
+		switch relationType {
+		case "stylesheet", "icon", "apple-touch-icon", "apple-touch-icon-precomposed", "mask-icon", "manifest", "modulepreload":
+			return false
+		case "preload":
+			switch destination {
+			case "audio", "font", "image", "script", "style", "track", "video":
 				return false
 			}
 		}
-		for _, relation := range relations {
-			switch relation {
-			case "canonical", "alternate", "dns-prefetch", "preconnect", "preload", "prefetch":
-				// Preloads that explicitly identify a file are still resources.
-				if relation == "preload" || relation == "prefetch" {
-					return strings.Contains(strings.ToLower(tag), `as="document"`) || strings.Contains(strings.ToLower(tag), `as='document'`)
-				}
-				return true
-			}
-		}
 	}
-	return false
+	return true
 }
 
 func isLiveSiteBrushAssetReference(rawReference string) bool {
@@ -219,6 +254,7 @@ func (parser Parser) RewriteJavaScriptReferences(source, baseRawURL string, dept
 	baseURL, _ := url.Parse(baseRawURL)
 	var rewritten strings.Builder
 	lastWrittenIndex := 0
+	previousLiteralEnd := 0
 	for currentIndex := 0; currentIndex < len(source); currentIndex++ {
 		quote := source[currentIndex]
 		if quote != '\'' && quote != '"' && quote != '`' {
@@ -249,15 +285,20 @@ func (parser Parser) RewriteJavaScriptReferences(source, baseRawURL string, dept
 		}
 		rawReference := source[referenceStart:referenceEnd]
 		decodedReference := decodeJavaScriptResourceReference(rawReference)
-		if !ShouldRewriteJSResourceReference(decodedReference) {
+		moduleSource := !parser.SavedPageAssets || javascriptModuleSourcePattern.MatchString(source[previousLiteralEnd:currentIndex])
+		previousLiteralEnd = referenceEnd + 1
+		if !moduleSource || !ShouldRewriteJSResourceReference(decodedReference) {
 			currentIndex = referenceEnd
 			continue
 		}
 		normalizedURL, blocked := parser.normalize(decodedReference, baseURL, ReferenceJavaScript)
 		if !blocked && HasAllowedResourceExtension(normalizedURL) {
-			rewritten.WriteString(source[lastWrittenIndex:referenceStart])
-			rewritten.WriteString(parser.rewriteResource(decodedReference, baseURL, depth, ReferenceJavaScript))
-			lastWrittenIndex = referenceEnd
+			rewrittenReference := parser.rewriteResource(decodedReference, baseURL, depth, ReferenceJavaScript)
+			if !parser.SavedPageAssets || rewrittenReference != decodedReference {
+				rewritten.WriteString(source[lastWrittenIndex:referenceStart])
+				rewritten.WriteString(rewrittenReference)
+				lastWrittenIndex = referenceEnd
+			}
 		}
 		currentIndex = referenceEnd
 	}
