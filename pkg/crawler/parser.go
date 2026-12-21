@@ -303,8 +303,7 @@ func (parser Parser) RewriteJavaScriptReferences(source, baseRawURL string, dept
 			// the browser and mirror only specifiers that explicitly name a URL.
 			modulePrefix.WriteString(source[modulePrefixStart:currentIndex])
 			shouldRewrite = javascriptModuleSourcePattern.MatchString(modulePrefix.String()) &&
-				(isExplicitJSResourceReference(decodedReference) || strings.HasPrefix(decodedReference, "/") ||
-					strings.HasPrefix(decodedReference, "./") || strings.HasPrefix(decodedReference, "../"))
+				isSavedPageModuleSpecifier(decodedReference)
 		} else {
 			shouldRewrite = ShouldRewriteJSResourceReference(decodedReference)
 		}
@@ -330,6 +329,31 @@ func (parser Parser) RewriteJavaScriptReferences(source, baseRawURL string, dept
 	}
 	rewritten.WriteString(source[lastWrittenIndex:])
 	return rewritten.String()
+}
+
+// Parse an explicit module specifier as a URL, not as a local redirect.
+// Network-path references are allowed only with an actual HTTP(S) authority;
+// root-relative paths must not be ambiguous after URL decoding. Bare specifiers
+// remain the browser's responsibility (e.g. import maps).
+func isSavedPageModuleSpecifier(raw string) bool {
+	if strings.ContainsAny(raw, "\\\r\n\t") {
+		return false
+	}
+	reference, err := url.Parse(raw)
+	if err != nil || reference.User != nil || reference.Opaque != "" {
+		return false
+	}
+	if reference.IsAbs() || reference.Host != "" {
+		return reference.Hostname() != "" &&
+			(reference.Scheme == "http" || reference.Scheme == "https" || reference.Scheme == "")
+	}
+	if strings.HasPrefix(raw, "//") || strings.HasPrefix(reference.Path, "//") ||
+		strings.ContainsAny(reference.Path, "\\\r\n\t") {
+		return false
+	}
+	// EscapedPath distinguishes a literal root slash from a bare specifier
+	// beginning with %2f, which must not become root-relative on decoding.
+	return path.IsAbs(reference.EscapedPath()) || strings.HasPrefix(raw, "./") || strings.HasPrefix(raw, "../")
 }
 
 // Skip quotes inside comments while recognizing a module specifier.

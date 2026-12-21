@@ -54,6 +54,55 @@ func TestSavedPageModuleImportsWithComments(t *testing.T) {
 	}
 }
 
+func TestSavedPageModuleURLClassification(t *testing.T) {
+	tests := []struct {
+		specifier string
+		resolved  string
+	}{
+		{"/modules/entry", "https://assets.example/modules/entry"},
+		{"./dep.js", "https://assets.example/modules/dep.js"},
+		{"../dep", "https://assets.example/dep"},
+		{"//cdn.example/module", "https://cdn.example/module"},
+		{"https://cdn.example/module.js", "https://cdn.example/module.js"},
+		{"http://cdn.example/module.js", "http://cdn.example/module.js"},
+		{"package/entry.js", ""},
+		{"%2fmodules/entry.js", ""},
+		{"///cdn.example/module", ""},
+		{"/%2fcdn.example/module", ""},
+		{"/%5ccdn.example/module", ""},
+		{`/\cdn.example/module`, ""},
+		{"//user:password@cdn.example/module", ""},
+		{"https://user@cdn.example/module", ""},
+		{"https:/module.js", ""},
+		{"data:text/javascript,export", ""},
+	}
+	for _, test := range tests {
+		t.Run(test.specifier, func(t *testing.T) {
+			var requested []string
+			parser := Parser{
+				SavedPageAssets: true,
+				RewriteResourceReference: func(raw string, base *url.URL, _ int, kind ReferenceContext) string {
+					resolved, blocked := NormalizeURL(raw, base, kind)
+					if blocked {
+						t.Fatalf("unexpected blocked request: %s", raw)
+					}
+					requested = append(requested, resolved)
+					return "/p/local.js"
+				},
+			}
+			source := `import "` + test.specifier + `";`
+			rewritten := parser.RewriteJavaScriptReferences(source, "https://assets.example/modules/app.js", 0)
+			if test.resolved == "" {
+				if len(requested) != 0 || rewritten != source {
+					t.Fatalf("non-module or ambiguous URL rewritten: requests=%v, script=%q", requested, rewritten)
+				}
+			} else if !slices.Equal(requested, []string{test.resolved}) || rewritten != `import "/p/local.js";` {
+				t.Fatalf("module rewrite failed: requests=%v, script=%q", requested, rewritten)
+			}
+		})
+	}
+}
+
 func TestDocumentReferenceAndTrailingPunctuationHelpers(t *testing.T) {
 	rewritten := RewriteDocumentResourceReferences(`<a href="/page">go</a><img src="/image.png"><link rel="stylesheet" href="/site.css">`, func(reference string) string { return "/local" + reference })
 	for _, expected := range []string{`href="/local/page"`, `src="/local/image.png"`, `href="/local/site.css"`} {
