@@ -1,6 +1,6 @@
 module github.com/matveynator/sitebrush/v2/scripts/securitytools
 
-go 1.27.4
+go 1.27.5
 
 // The export-data reader must understand the compiler used by the application.
 // Isolating analyzer dependencies keeps them out of the application module graph.

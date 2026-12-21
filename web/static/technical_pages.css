@@ -864,6 +864,34 @@
     line-height: 1;
 }
 
+/* An administrator's 301 notice uses the same service-page card. */
+.technical-page .missing-page-redirect-card {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 16px;
+}
+
+.technical-page .missing-page-redirect-paths {
+    display: grid;
+    gap: 6px;
+    margin: 8px 0 4px;
+}
+
+.technical-page .missing-page-redirect-paths dt {
+    font-size: 13px;
+    color: var(--theme-muted-foreground);
+}
+
+.technical-page .missing-page-redirect-paths dd {
+    margin: 0 0 8px;
+    color: var(--theme-foreground);
+    overflow-wrap: anywhere;
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+
+.technical-page .missing-page-redirect-help {
+    max-width: 62ch;
+}
+
 .technical-page .missing-page-secondary-actions {
     max-width: 760px;
     padding-top: 24px;

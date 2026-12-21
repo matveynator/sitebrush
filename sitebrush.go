@@ -15248,6 +15248,12 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) {
 	}
 	if isGuestStaticRequest(r) {
 		if rule, found := a.pagePasswordRuleFromPrefixFile(requestDomain, pagePath); found {
+			if !a.publishedStaticPageExists(requestDomain, pagePath) {
+				if target := a.resolvedPageRedirectPath(r.Context(), requestDomain, pagePath); target != "" {
+					redirectMovedPage(w, r, target)
+					return
+				}
+			}
 			failureDomainPrefix := pagePasswordFailureDomainPrefix(rule.Domain)
 			clientIP := clientIPAddress(r)
 			if blocked, hardLocked, blockedUntil := a.cachedAuthIPIsBlockedForDomainPrefix(failureDomainPrefix, clientIP); blocked {
@@ -15274,6 +15280,10 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !a.enforceAdminIPAllowlist(w, r, requestDomain) {
+		return
+	}
+	if hasQueryFlag(r, "move") {
+		a.movePageAction(w, r)
 		return
 	}
 	if hasQueryFlag(r, "save") {
@@ -15547,6 +15557,12 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) {
 	pagePasswordUnlockedForGuest := false
 	if isGuestStaticRequest(r) {
 		if rule, found := a.pagePasswordRuleFromPrefixFile(requestDomain, pagePath); found {
+			if !a.publishedStaticPageExists(requestDomain, pagePath) {
+				if target := a.resolvedPageRedirectPath(r.Context(), requestDomain, pagePath); target != "" {
+					redirectMovedPage(w, r, target)
+					return
+				}
+			}
 			failureDomainPrefix := pagePasswordFailureDomainPrefix(rule.Domain)
 			clientIP := clientIPAddress(r)
 			if blocked, hardLocked, blockedUntil := a.cachedAuthIPIsBlockedForDomainPrefix(failureDomainPrefix, clientIP); blocked {
@@ -15568,7 +15584,31 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	domain := a.siteDomain(r.Context(), r)
+	adminEmail := ""
+	isAdmin := false
+	if hasSitebrushSessionCookie(r) {
+		adminEmail, isAdmin = a.currentAdminEmailForDomain(r, domain)
+	}
 	redirectTargetPath := a.resolvedPageRedirectPath(r.Context(), domain, pagePath)
+	if redirectTargetPath != "" && redirectTargetPath != pagePath && publicOrdinaryRequest(r) {
+		if !isAdmin {
+			redirectMovedPage(w, r, redirectTargetPath)
+			return
+		}
+		// A session's presence is only a routing hint. Only the authenticated
+		// administrator may see the redirect notice or an occupying draft.
+		page, err := a.findPage(r.Context(), domain, pagePath)
+		if errors.Is(err, sql.ErrNoRows) {
+			a.renderPageRedirectNotice(w, r, domain, pagePath, redirectTargetPath)
+			return
+		}
+		if err != nil {
+			http.Error(w, "page temporarily unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		a.serveManagedPageContent(w, r, domain, page.Path, page.HTML, "db-draft", true, adminEmail, a.isDomainFrozen(r.Context(), domain))
+		return
+	}
 	if redirectTarget := a.canonicalTrailingSlashRedirectTargetForResolvedPath(r, domain, pagePath, redirectTargetPath); redirectTarget != "" {
 		httpsecurity.RedirectLocal(w, r, redirectTarget, http.StatusMovedPermanently)
 		return
@@ -15576,11 +15616,6 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) {
 	if hasQueryFlag(r, "page_password_unlock") {
 		a.pagePasswordUnlock(w, r, domain, pagePath)
 		return
-	}
-	adminEmail := ""
-	isAdmin := false
-	if hasSitebrushSessionCookie(r) {
-		adminEmail, isAdmin = a.currentAdminEmailForDomain(r, domain)
 	}
 	pagePasswordHandled, pagePasswordUnlocked := a.requirePagePassword(w, r, domain, pagePath)
 	if pagePasswordHandled {
@@ -15594,7 +15629,7 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if redirectTargetPath != "" && redirectTargetPath != pagePath {
-		httpsecurity.RedirectLocal(w, r, redirectTargetPath, http.StatusMovedPermanently)
+		redirectMovedPage(w, r, redirectTargetPath)
 		return
 	}
 	if isGuestStaticRequest(r) && !pagePasswordUnlockedForGuest {
@@ -15732,7 +15767,7 @@ func (store *appAIStore) Execute(request aieditor.Request, done <-chan struct{})
 		return aieditor.Result{Operation: request.Operation, Path: fileName, Payload: payload}
 	case aieditor.OperationPublish:
 		return aieditor.Result{Operation: request.Operation, Message: "published", Err: store.application.publishAI(ctx, domain, request.WorkspaceEpoch)}
-	case aieditor.OperationGetSiteState, aieditor.OperationGetPageSettings, aieditor.OperationDeletePage, aieditor.OperationDeleteRevision, aieditor.OperationSetRevisionActive, aieditor.OperationGetFileSettings, aieditor.OperationSetFileAccess, aieditor.OperationSetPagePassword, aieditor.OperationRemovePagePassword, aieditor.OperationFreezeSite:
+	case aieditor.OperationGetSiteState, aieditor.OperationGetPageSettings, aieditor.OperationMovePage, aieditor.OperationDeletePage, aieditor.OperationDeleteRevision, aieditor.OperationSetRevisionActive, aieditor.OperationGetFileSettings, aieditor.OperationSetFileAccess, aieditor.OperationSetPagePassword, aieditor.OperationRemovePagePassword, aieditor.OperationFreezeSite:
 		return store.application.executeAISiteOperation(ctx, domain, request)
 	case aieditor.OperationRollback:
 		return aieditor.Result{Operation: request.Operation, Path: cleanPath(request.Path), Message: "rolled back", Err: store.application.rollbackAIPage(ctx, domain, request)}
@@ -15971,7 +16006,7 @@ func (a *App) aiWriteTransaction(ctx context.Context, write func(*sql.Tx) error)
 // same scopes before a request reaches these participants.
 func isAISiteOperation(operation string) bool {
 	switch operation {
-	case "get_site_state", "get_page_settings", "delete_page", "delete_revision", "set_page_password", "remove_page_password", "freeze_site", "import_site", "get_import_status", "cancel_import", "set_revision_active", "get_file_settings", "set_file_access":
+	case "get_site_state", "get_page_settings", "move_page", "delete_page", "delete_revision", "set_page_password", "remove_page_password", "freeze_site", "import_site", "get_import_status", "cancel_import", "set_revision_active", "get_file_settings", "set_file_access":
 		return true
 	}
 	return false
@@ -16123,6 +16158,12 @@ func (a *App) executeAISiteOperation(ctx context.Context, domain string, request
 			a.writePagePasswordPrefixFile(ctx, domain)
 		}
 		result.Payload = map[string]bool{"rule_removed": result.Err == nil}
+	case aieditor.OperationMovePage:
+		result.Err = a.movePageTree(ctx, domain, request.Path, request.Destination, request.ExpectedVersion)
+		if result.Err == nil {
+			result.Path = request.Destination
+			result.Payload = map[string]any{"path": request.Destination, "previous_path": request.Path, "redirect_status": 301}
+		}
 	case aieditor.OperationDeletePage, aieditor.OperationDeleteRevision, aieditor.OperationSetRevisionActive:
 		result.Err = a.stageAIPageDeletion(ctx, domain, request)
 		if result.Err == nil {
@@ -17149,6 +17190,9 @@ func (a *App) publishPageCandidate(ctx context.Context, domain string, candidate
 			return errors.New("storage limit reached: site quota exceeded")
 		}
 		if err := updateOrInsertPublishedPage(ctx, transaction, domain, candidate.Path, candidate.Title, candidate.HTML); err != nil {
+			return err
+		}
+		if _, err := transaction.ExecContext(ctx, `DELETE FROM page_redirects WHERE domain=? AND old_path=?`, domain, candidate.Path); err != nil {
 			return err
 		}
 		if candidate.Path == "/robots.txt" {
@@ -24312,6 +24356,457 @@ func (a *App) saveEndpoint(w http.ResponseWriter, r *http.Request) {
 	a.route(w, r)
 }
 
+// Match complete path components, not textual prefixes such as /family-photo.
+func pageMovePath(value, source, destination string) string {
+	if value == source || strings.HasPrefix(value, source+"/") {
+		return destination + strings.TrimPrefix(value, source)
+	}
+	return value
+}
+
+func validatePageMove(source, destination string) error {
+	for _, value := range []string{source, destination} {
+		if value == "/" || value != cleanPath(value) || !strings.HasPrefix(value, "/") ||
+			strings.ContainsAny(value, "?#%\\\x00\r\n") || value == "/p" || strings.HasPrefix(value, "/p/") {
+			return aieditor.ErrInvalidRequest
+		}
+	}
+	if dirprotect.HasProtectedPrefix(source, destination) || dirprotect.HasProtectedPrefix(destination, source) {
+		return aieditor.ErrInvalidRequest
+	}
+	return nil
+}
+
+type pageMoveFileBackup struct {
+	filename string
+	content  []byte
+	existed  bool
+}
+
+type pageMoveProtection struct {
+	before, added []PagePasswordRule
+}
+
+func readMovePasswordRules(ctx context.Context, db sqlExecutor, domain string) ([]PagePasswordRule, error) {
+	rows, err := db.QueryContext(ctx, `SELECT path,password_hash FROM page_password_rules WHERE domain=? ORDER BY path`, domain)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var rules []PagePasswordRule
+	for rows.Next() {
+		rule := PagePasswordRule{Domain: domain}
+		if err = rows.Scan(&rule.Path, &rule.PasswordHash); err != nil {
+			return nil, err
+		}
+		rules = append(rules, rule)
+	}
+	return rules, rows.Err()
+}
+
+func checkPageMoveFrozen(ctx context.Context, tx *sql.Tx, domain string) error {
+	var frozen int
+	if err := tx.QueryRowContext(ctx, `SELECT is_frozen FROM domain_states WHERE domain=?`, domain).Scan(&frozen); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if frozen != 0 {
+		return fmt.Errorf("%w: publish or discard frozen changes before moving pages", aieditor.ErrVersionConflict)
+	}
+	return nil
+}
+
+// First install destination guards, leaving the original rules in place. The
+// partitioned control and content owners cannot share a SQL transaction.
+func preparePageMoveProtection(ctx context.Context, tx *sql.Tx, domain, source, destination string) (pageMoveProtection, error) {
+	var plan pageMoveProtection
+	if err := checkPageMoveFrozen(ctx, tx, domain); err != nil {
+		return plan, err
+	}
+	var err error
+	plan.before, err = readMovePasswordRules(ctx, tx, domain)
+	if err != nil {
+		return plan, err
+	}
+	locations, err := tx.QueryContext(ctx, `SELECT url_path FROM domain_chroot_locations WHERE domain=?`, domain)
+	if err != nil {
+		return plan, err
+	}
+	for locations.Next() {
+		var location string
+		if err = locations.Scan(&location); err != nil {
+			locations.Close()
+			return plan, err
+		}
+		if dirprotect.HasProtectedPrefix(location, destination) || dirprotect.HasProtectedPrefix(destination, location) || dirprotect.HasProtectedPrefix(location, source) || dirprotect.HasProtectedPrefix(source, location) {
+			locations.Close()
+			return plan, fmt.Errorf("%w: move intersects a mounted directory", aieditor.ErrVersionConflict)
+		}
+	}
+	err = locations.Err()
+	locations.Close()
+	if err != nil {
+		return plan, err
+	}
+	var inherited PagePasswordRule
+	hasRoot := false
+	for _, rule := range plan.before {
+		if dirprotect.HasProtectedPrefix(rule.Path, destination) ||
+			(dirprotect.HasProtectedPrefix(destination, rule.Path) && !dirprotect.HasProtectedPrefix(source, rule.Path)) {
+			return plan, fmt.Errorf("%w: destination contains independent password rules", aieditor.ErrVersionConflict)
+		}
+		if dirprotect.HasProtectedPrefix(rule.Path, source) {
+			hasRoot = hasRoot || rule.Path == source
+			rule.Path = pageMovePath(rule.Path, source, destination)
+			plan.added = append(plan.added, rule)
+		} else if dirprotect.HasProtectedPrefix(source, rule.Path) && len(rule.Path) > len(inherited.Path) {
+			inherited = rule
+		}
+	}
+	if inherited.Path != "" && !hasRoot && !dirprotect.HasProtectedPrefix(destination, inherited.Path) {
+		inherited.Path = destination
+		plan.added = append(plan.added, inherited)
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	for _, rule := range plan.added {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO page_password_rules(domain,path,password_hash,created_at,updated_at) VALUES(?,?,?,?,?)`, domain, rule.Path, rule.PasswordHash, now, now); err != nil {
+			return plan, err
+		}
+	}
+	return plan, nil
+}
+
+func finishPageMoveProtection(ctx context.Context, tx *sql.Tx, domain, source, destination string) error {
+	if _, err := tx.ExecContext(ctx, `UPDATE file_access_rules SET protected_page_path=? || substr(protected_page_path,length(?)+1) WHERE domain=? AND access_mode='page_password' AND (protected_page_path=? OR substr(protected_page_path,1,length(?)+1)=? || '/')`, destination, source, domainStorageName(domain), source, source, source); err != nil {
+		return err
+	}
+	for _, table := range []string{"page_password_sessions", "page_password_rules"} {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE domain=? AND (path=? OR substr(path,1,length(?)+1)=? || '/')`, domain, source, source, source); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (a *App) writeMovePasswordPrefixes(ctx context.Context, db sqlExecutor, domain string) error {
+	rules, err := readMovePasswordRules(ctx, db, domain)
+	if err != nil {
+		return err
+	}
+	filename := a.pagePasswordPrefixFilePath(domain)
+	temporary := filename + ".move-" + randomAccessToken()
+	defer a.removeInsideStorage(temporary)
+	if err := a.writeFileInsideStorage(temporary, dirprotect.PrefixFileBody(rules), 0600); err != nil {
+		return err
+	}
+	return a.renameInsideStorage(temporary, filename)
+}
+
+// The content owner changes existing rows and revision IDs, and moves their
+// static representations. Neither HTML nor the revision history is duplicated.
+func (a *App) movePageTree(ctx context.Context, domain, source, destination string, expectedVersions ...string) error {
+	expectedVersion := ""
+	if len(expectedVersions) != 0 {
+		expectedVersion = expectedVersions[0]
+	}
+	return a.movePageTreeWithSave(ctx, domain, source, destination, expectedVersion, nil)
+}
+
+// A rename submitted by the editor also changes the document. These synchronous
+// SQL callbacks are loaned to the same content owner as the tree move. The save
+// finish callback returns whether filesystem compensation failed.
+type pageMoveSave struct {
+	write  func(*sql.Tx) error
+	finish func(error) bool
+}
+
+func (a *App) movePageTreeWithSave(ctx context.Context, domain, source, destination, expectedVersion string, save *pageMoveSave) error {
+	if err := validatePageMove(source, destination); err != nil {
+		return err
+	}
+	ctx = contextWithDomain(ctx, domain)
+	if err := a.publicPublicationRequest("protect", domain); err != nil {
+		return err
+	}
+	var rollbackFailed bool
+	defer func() {
+		if !rollbackFailed {
+			_ = a.publicPublicationRequest("unprotect", domain)
+		}
+	}()
+	partitioned := a.siteDatabaseRouter != nil && a.siteDatabaseRouter.partitioned
+	var backups []pageMoveFileBackup
+	var plan pageMoveProtection
+	var prepared, committed bool
+	relations := []struct{ table, column string }{
+		{"pages", "path"}, {"published_pages", "path"}, {"revisions", "page_path"},
+		{"page_pending_deletions", "path"}, {"resource_page_uses", "page_path"},
+		{"page_import_sources", "page_path"}, {"file_metadata", "page_path"},
+		{"resource_public_paths", "public_path"},
+	}
+	moveContent := func(tx *sql.Tx) error {
+		if expectedVersion != "" {
+			var page aiPageView
+			err := tx.QueryRowContext(ctx, `SELECT path,title,html,published,EXISTS(SELECT 1 FROM page_pending_deletions WHERE domain=pages.domain AND path=pages.path),COALESCE((SELECT MAX(id) FROM revisions WHERE domain=pages.domain AND page_path=pages.path),0) FROM pages WHERE domain=? AND path=?`, domain, source).Scan(&page.Path, &page.Title, &page.HTML, &page.Published, &page.PendingDelete, &page.Version)
+			if err != nil {
+				return fmt.Errorf("%w: source page changed", aieditor.ErrVersionConflict)
+			}
+			page.RevisionState, err = aiRevisionState(ctx, tx, domain, source)
+			if err != nil {
+				return err
+			}
+			if aiPageVersion(page, page.Version) != expectedVersion {
+				return aieditor.ErrVersionConflict
+			}
+		}
+		paths := map[string]bool{}
+		hasPage := false
+		for _, relation := range relations {
+			rows, err := tx.QueryContext(ctx, `SELECT DISTINCT `+relation.column+` FROM `+relation.table+` WHERE domain=?`, domain)
+			if err != nil {
+				return err
+			}
+			for rows.Next() {
+				var value string
+				if err = rows.Scan(&value); err != nil {
+					rows.Close()
+					return err
+				}
+				if value == "" {
+					continue
+				}
+				if dirprotect.HasProtectedPrefix(value, destination) {
+					rows.Close()
+					return fmt.Errorf("%w: destination already contains content", aieditor.ErrVersionConflict)
+				}
+				if dirprotect.HasProtectedPrefix(value, source) {
+					if relation.table == "pages" || relation.table == "published_pages" {
+						paths[value] = true
+						hasPage = true
+					} else if relation.table == "resource_public_paths" {
+						if _, exists := paths[value]; !exists {
+							paths[value] = false
+						}
+					}
+				}
+			}
+			err = rows.Err()
+			rows.Close()
+			if err != nil {
+				return err
+			}
+		}
+		if !hasPage {
+			return errors.New("source page tree not found")
+		}
+		if !partitioned {
+			var err error
+			plan, err = preparePageMoveProtection(ctx, tx, domain, source, destination)
+			if err != nil {
+				return err
+			}
+			if err = a.writeMovePasswordPrefixes(ctx, tx, domain); err != nil {
+				return err
+			}
+		}
+		now := time.Now().UTC().Format(time.RFC3339)
+		for old, isPage := range paths {
+			target := pageMovePath(old, source, destination)
+			if _, err := tx.ExecContext(ctx, `DELETE FROM page_redirects WHERE domain=? AND old_path=? AND new_path=?`, domain, target, old); err != nil {
+				return err
+			}
+			var occupied int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM page_redirects WHERE domain=? AND old_path=?`, domain, target).Scan(&occupied); err != nil {
+				return err
+			}
+			if occupied != 0 {
+				return fmt.Errorf("%w: destination is an existing redirect", aieditor.ErrVersionConflict)
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE page_redirects SET new_path=?,created_at=? WHERE domain=? AND new_path=?`, target, now, domain, old); err != nil {
+				return err
+			}
+			if err := updateOrInsertPageRedirect(ctx, tx, domain, old, target, now); err != nil {
+				return err
+			}
+			if !isPage {
+				continue
+			}
+			oldFile := filepath.Join(a.domainStaticDir(domain), staticRelativePathForPage(old))
+			newFile := filepath.Join(a.domainStaticDir(domain), staticRelativePathForPage(target))
+			if _, err := a.statInsideStorage(newFile); err == nil || !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("%w: destination static file exists or is inaccessible", aieditor.ErrVersionConflict)
+			}
+			previous, err := a.readFileInsideStorage(oldFile)
+			existed := err == nil
+			if errors.Is(err, os.ErrNotExist) {
+				var published string
+				err = tx.QueryRowContext(ctx, `SELECT html FROM published_pages WHERE domain=? AND path=?`, domain, old).Scan(&published)
+				if errors.Is(err, sql.ErrNoRows) {
+					continue
+				}
+				previous = []byte(published)
+			}
+			if err != nil {
+				return err
+			}
+			backups = append(backups, pageMoveFileBackup{filename: newFile})
+			if existed {
+				backups = append(backups, pageMoveFileBackup{oldFile, previous, true})
+			}
+			if err := a.writeAtomicStorageFile(newFile, previous); err != nil {
+				return err
+			}
+			if existed {
+				if err := a.removeInsideStorage(oldFile); err != nil {
+					return err
+				}
+			}
+		}
+		for _, relation := range relations {
+			column := relation.column
+			query := `UPDATE ` + relation.table + ` SET ` + column + `=? || substr(` + column + `,length(?)+1) WHERE domain=? AND (` + column + `=? OR substr(` + column + `,1,length(?)+1)=? || '/')`
+			if _, err := tx.ExecContext(ctx, query, destination, source, domain, source, source, source); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE site_hidden_assets SET path=? || substr(path,length(?)+1) WHERE domain=? AND tree='page' AND (path=? OR substr(path,1,length(?)+1)=? || '/')`, destination, source, domain, source, source, source); err != nil {
+			return err
+		}
+		if !partitioned {
+			if err := finishPageMoveProtection(ctx, tx, domain, source, destination); err != nil {
+				return err
+			}
+		}
+		if save != nil {
+			return save.write(tx)
+		}
+		return nil
+	}
+	runContent := func() error {
+		return a.siteContentTransaction(ctx, moveContent, func(err error) {
+			committed = err == nil
+			// The save overwrites the moved static files. Undo those writes
+			// before restoring the original tree, still in the owner's turn.
+			if save != nil && save.finish(err) {
+				rollbackFailed = true
+			}
+			if err != nil {
+				for i := len(backups) - 1; i >= 0; i-- {
+					backup := backups[i]
+					if restoreErr := a.rollbackStorageFile(backup.filename, backup.content, backup.existed); restoreErr != nil {
+						rollbackFailed = true
+						log.Printf("MOVE static rollback failed: %v", restoreErr)
+					}
+				}
+			}
+		})
+	}
+	var err error
+	if partitioned {
+		err = a.accountTransaction(ctx, func(tx *sql.Tx) error {
+			var prepareErr error
+			plan, prepareErr = preparePageMoveProtection(ctx, tx, domain, source, destination)
+			return prepareErr
+		})
+		if err == nil {
+			prepared = true
+			err = a.accountTransaction(ctx, func(tx *sql.Tx) error {
+				// Revalidate the whole rule set inside its owner, and hold
+				// that owner until the content turn returns.
+				if err := checkPageMoveFrozen(ctx, tx, domain); err != nil {
+					return err
+				}
+				rules, err := readMovePasswordRules(ctx, tx, domain)
+				if err != nil {
+					return err
+				}
+				expected := make(map[string]string)
+				for _, rule := range plan.before {
+					expected[rule.Path] = rule.PasswordHash
+				}
+				for _, rule := range plan.added {
+					expected[rule.Path] = rule.PasswordHash
+				}
+				if len(rules) != len(expected) {
+					return aieditor.ErrVersionConflict
+				}
+				for _, rule := range rules {
+					if expected[rule.Path] != rule.PasswordHash {
+						return aieditor.ErrVersionConflict
+					}
+				}
+				if err := a.writeMovePasswordPrefixes(ctx, tx, domain); err != nil {
+					return err
+				}
+				// Do the fallible control SQL before the content transaction.
+				// It stays uncommitted until the content owner succeeds; the
+				// prefix file still guards both paths throughout the move.
+				if err := finishPageMoveProtection(ctx, tx, domain, source, destination); err != nil {
+					return err
+				}
+				return runContent()
+			})
+		}
+	} else {
+		err = runContent()
+	}
+	if err != nil && prepared && !committed && !rollbackFailed {
+		// If another writer has changed a copied rule, do not erase it.
+		_ = a.accountTransaction(context.WithoutCancel(ctx), func(tx *sql.Tx) error {
+			for _, rule := range plan.added {
+				if _, err := tx.Exec(`DELETE FROM page_password_rules WHERE domain=? AND path=? AND password_hash=?`, domain, rule.Path, rule.PasswordHash); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	}
+	if rollbackFailed {
+		if guardErr := a.accountTransaction(context.WithoutCancel(ctx), func(tx *sql.Tx) error {
+			for _, rule := range plan.added {
+				now := time.Now().UTC().Format(time.RFC3339)
+				if _, err := tx.Exec(`INSERT INTO page_password_rules(domain,path,password_hash,created_at,updated_at) VALUES(?,?,?,?,?) ON CONFLICT(domain,path) DO NOTHING`, domain, rule.Path, rule.PasswordHash, now, now); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); guardErr != nil {
+			log.Printf("MOVE recovery guards failed: %v", guardErr)
+		}
+	} else {
+		if prefixErr := a.accountTransaction(context.WithoutCancel(ctx), func(tx *sql.Tx) error {
+			return a.writeMovePasswordPrefixes(context.WithoutCancel(ctx), tx, domain)
+		}); prefixErr != nil && err == nil {
+			err = prefixErr
+		}
+	}
+	return err
+}
+
+func (a *App) movePageAction(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !a.isAdminRequest(r) || !adminMutationSourceAllowed(r) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	source := cleanPath(r.URL.Path)
+	destination := strings.TrimSpace(r.FormValue("destination"))
+	if err := a.movePageTree(r.Context(), a.siteDomain(r.Context(), r), source, destination); err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, aieditor.ErrInvalidRequest) {
+			status = http.StatusBadRequest
+		}
+		if errors.Is(err, aieditor.ErrVersionConflict) {
+			status = http.StatusConflict
+		}
+		http.Error(w, err.Error(), status)
+		return
+	}
+	httpsecurity.RedirectLocal(w, r, (&url.URL{Path: destination}).EscapedPath(), http.StatusSeeOther)
+}
+
 func (a *App) savePage(w http.ResponseWriter, r *http.Request) {
 	allowLongStreamingResponse(w)
 	if r.Method != http.MethodPost {
@@ -24384,20 +24879,28 @@ func (a *App) persistFinalPageSave(ctx context.Context, domain, previousPath, pa
 }
 
 func (a *App) persistPageSave(ctx context.Context, domain, previousPath, pagePath, title, savedHTML string, options pageSaveOptions) error {
+	moving := previousPath != pagePath
 	frozenState := 0
-	frozenRows, freezeErr := a.db.QueryContext(ctx, `SELECT is_frozen FROM domain_states WHERE domain=?`, domain)
-	if freezeErr != nil {
-		return freezeErr
-	}
-	if frozenRows.Next() {
-		freezeErr = frozenRows.Scan(&frozenState)
-	}
-	if freezeErr == nil {
-		freezeErr = frozenRows.Err()
-	}
-	frozenRows.Close()
-	if freezeErr != nil {
-		return freezeErr
+	if moving {
+		if err := validatePageMove(previousPath, pagePath); err != nil {
+			return err
+		}
+		// The move checks the unfrozen state at the control owner boundary.
+	} else {
+		frozenRows, freezeErr := a.db.QueryContext(ctx, `SELECT is_frozen FROM domain_states WHERE domain=?`, domain)
+		if freezeErr != nil {
+			return freezeErr
+		}
+		if frozenRows.Next() {
+			freezeErr = frozenRows.Scan(&frozenState)
+		}
+		if freezeErr == nil {
+			freezeErr = frozenRows.Err()
+		}
+		frozenRows.Close()
+		if freezeErr != nil {
+			return freezeErr
+		}
 	}
 
 	a.ensureDomainStorageUsageRow(ctx, domain)
@@ -24414,7 +24917,7 @@ func (a *App) persistPageSave(ctx context.Context, domain, previousPath, pagePat
 	backups := []publishedFileBackup{}
 	createdAssets := []string{}
 	publicationChanges := []browserstats.PageChange{}
-	err := a.siteContentTransaction(ctx, func(transaction *sql.Tx) error {
+	writeSave := func(transaction *sql.Tx) error {
 		if _, err := transaction.Exec(`DELETE FROM site_hidden_assets WHERE domain=? AND tree='page' AND path=?`, domain, pagePath); err != nil {
 			return err
 		}
@@ -24432,7 +24935,7 @@ func (a *App) persistPageSave(ctx context.Context, domain, previousPath, pagePat
 				pageRows.Close()
 				return err
 			}
-			if page.path == previousPath {
+			if page.path == pagePath {
 				previousHTML = page.html
 				previousFound = true
 			}
@@ -24484,7 +24987,7 @@ func (a *App) persistPageSave(ctx context.Context, domain, previousPath, pagePat
 				}
 				for _, previousPage := range previousPages {
 					if previousPage.path == pagePath {
-						currentVersion = aiPageVersion(aiPageView{Path: pagePath, Title: previousPage.title, HTML: previousPage.html, Published: previousPage.published, PendingDelete: pendingDeletion != 0, RevisionState: revisionState}, currentVersion)
+						currentVersion = aiPageVersion(aiPageView{Path: previousPath, Title: previousPage.title, HTML: previousPage.html, Published: previousPage.published, PendingDelete: pendingDeletion != 0, RevisionState: revisionState}, currentVersion)
 						break
 					}
 				}
@@ -24617,14 +25120,8 @@ func (a *App) persistPageSave(ctx context.Context, domain, previousPath, pagePat
 				}
 			}
 		}
-		if _, err = transaction.ExecContext(ctx, `DELETE FROM page_redirects WHERE domain=? AND old_path=?`, domain, pagePath); err != nil {
-			return err
-		}
-		if previousPath != pagePath {
-			if _, err = transaction.ExecContext(ctx, `UPDATE page_redirects SET new_path=?,created_at=? WHERE domain=? AND new_path=?`, pagePath, now, domain, previousPath); err != nil {
-				return err
-			}
-			if err = updateOrInsertPageRedirect(ctx, transaction, domain, previousPath, pagePath, now); err != nil {
+		if frozen != 1 {
+			if _, err = transaction.ExecContext(ctx, `DELETE FROM page_redirects WHERE domain=? AND old_path=?`, domain, pagePath); err != nil {
 				return err
 			}
 		}
@@ -24644,20 +25141,24 @@ func (a *App) persistPageSave(ctx context.Context, domain, previousPath, pagePat
 			}
 		}
 		return nil
-	}, func(saveErr error) {
+	}
+	finishSave := func(saveErr error) bool {
 		if saveErr != nil {
+			rollbackFailed := false
 			for index := len(backups) - 1; index >= 0; index-- {
 				backup := backups[index]
-				if backup.existed {
-					_ = a.writeAtomicStorageFile(backup.path, backup.content)
-				} else {
-					_ = a.removeInsideStorage(backup.path)
+				if err := a.rollbackStorageFile(backup.path, backup.content, backup.existed); err != nil {
+					rollbackFailed = true
+					log.Printf("SAVE static rollback failed: %v", err)
 				}
 			}
 			for _, filename := range createdAssets {
-				_ = a.removeInsideStorage(filename)
+				if err := a.rollbackStorageFile(filename, nil, false); err != nil {
+					rollbackFailed = true
+					log.Printf("SAVE asset rollback failed: %v", err)
+				}
 			}
-			return
+			return rollbackFailed
 		}
 		if a.browserAnalytics != nil {
 			for _, change := range publicationChanges {
@@ -24668,7 +25169,14 @@ func (a *App) persistPageSave(ctx context.Context, domain, previousPath, pagePat
 				}
 			}
 		}
-	})
+		return false
+	}
+	var err error
+	if moving {
+		err = a.movePageTreeWithSave(ctx, domain, previousPath, pagePath, "", &pageMoveSave{write: writeSave, finish: finishSave})
+	} else {
+		err = a.siteContentTransaction(ctx, writeSave, func(err error) { finishSave(err) })
+	}
 	if err == nil {
 		a.reportHostingSnapshotAsync(ctx)
 	}
@@ -49169,8 +49677,12 @@ func (a *App) serveAssetFile(w http.ResponseWriter, r *http.Request, domain, fil
 			http.Error(w, "file password protection is unavailable", http.StatusForbidden)
 			return
 		}
+		if hasQueryFlag(r, "page_password_unlock") {
+			a.pagePasswordUnlockRule(w, r, protection.Domain, cleanPath(r.URL.Path), protection)
+			return
+		}
 		if !a.isAdminRequest(r) && !a.pagePasswordSessionValid(r, protection) {
-			http.Error(w, "unlock the protected section first: "+rule.ProtectedPagePath, http.StatusUnauthorized)
+			a.renderPagePasswordPrompt(w, r, protection.Domain, cleanPath(r.URL.Path), "", http.StatusUnauthorized, time.Time{})
 			return
 		}
 	}
@@ -49275,6 +49787,14 @@ func (a *App) findPage(ctx context.Context, domain, pagePath string) (Page, erro
 	var current Page
 	err := a.db.QueryRowContext(ctx, `SELECT domain,path,title,html,published FROM pages WHERE domain=? AND path=?`, domain, pagePath).Scan(&current.Domain, &current.Path, &current.Title, &current.HTML, &current.Published)
 	return current, err
+}
+
+// Permanent, but revalidate on subsequent visits: a page can move back to an
+// earlier address, and a cached redirect must not create a browser-side loop.
+func redirectMovedPage(w http.ResponseWriter, r *http.Request, target string) {
+	w.Header().Set("Cache-Control", "no-store")
+	location := (&url.URL{Path: target, RawQuery: r.URL.RawQuery}).String()
+	httpsecurity.RedirectLocal(w, r, location, http.StatusMovedPermanently)
 }
 
 func (a *App) resolvedPageRedirectPath(ctx context.Context, domain, pagePath string) string {
@@ -49812,6 +50332,12 @@ func (a *App) pagePasswordUnlock(w http.ResponseWriter, r *http.Request, domain,
 		httpsecurity.RedirectLocal(w, r, pagePath, http.StatusFound)
 		return
 	}
+	a.pagePasswordUnlockRule(w, r, domain, pagePath, rule)
+}
+
+func (a *App) pagePasswordUnlockRule(w http.ResponseWriter, r *http.Request, domain, pagePath string, rule PagePasswordRule) {
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Add("Vary", "Cookie")
 	if r.Method != http.MethodPost {
 		a.renderPagePasswordPrompt(w, r, domain, pagePath, "", http.StatusUnauthorized, time.Time{})
 		return
@@ -50084,9 +50610,11 @@ func (a *App) renderPagePasswordPrompt(w http.ResponseWriter, r *http.Request, d
       </div>`
 		formControlsHTML = ""
 	}
-	actionURL := template.HTMLEscapeString(cleanPath(pagePath) + "?page_password_unlock")
+	actionURL := template.HTMLEscapeString((&url.URL{Path: cleanPath(pagePath), RawQuery: "page_password_unlock"}).String())
 	menuScript := buildGuestContextMenuScriptForLanguage(pagePath, domain, languageCode)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Add("Vary", "Cookie")
 	w.Header().Set("X-Robots-Tag", "noindex, nofollow, noarchive")
 	w.WriteHeader(statusCode)
 	_, _ = w.Write([]byte(`<!doctype html>
@@ -50270,6 +50798,25 @@ func (a *App) renderMissingPage(w http.ResponseWriter, r *http.Request, pagePath
 			_, _ = io.WriteString(w, overlay)
 		}
 	}
+}
+
+// Only call after validating the administrator's live session. Visiting an
+// alias never mutates it: the normal page-save transaction removes the redirect.
+func (a *App) renderPageRedirectNotice(w http.ResponseWriter, r *http.Request, domain, pagePath, redirectTarget string) {
+	pageData := missingPageTemplateData(pagePath, true)
+	pageURL := url.URL{Path: pagePath, RawQuery: "visual"}
+	if pageContentKind(pagePath, "") != "html" {
+		pageURL.RawQuery = "text"
+	}
+	pageData["Domain"] = domain
+	pageData["EditLink"] = pageURL.String()
+	pageData["RedirectTarget"] = redirectTarget
+	pageData["RedirectLink"] = (&url.URL{Path: redirectTarget}).String()
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Add("Vary", "Cookie")
+	w.Header().Set("X-Robots-Tag", "noindex, nofollow")
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	a.render(w, r, "missing.html", pageData)
 }
 
 func missingPageTemplateData(pagePath string, isAdmin bool) map[string]any {
@@ -50553,6 +51100,11 @@ func buildContextMenuScript(isAdmin bool, isServerManager bool, isFrozen bool, p
 		if revisionID > 0 {
 			deleteActionEntry = "<li class='SiteBrushContextMenu'><button type='button' data-sitebrush-action='delete' class='SiteBrushContextMenuLink SiteBrushContextMenuButton'><img src='/p/static/cross.png' class='SiteBrushMenuIcon' alt=''>" + deleteLabel + "</button></li>"
 		}
+		moveLabel := template.JSEscapeString(translationOrDefault(translations, "menu_move", "Move"))
+		moveActionEntry := ""
+		if !isFrozen && pagePath != "/" {
+			moveActionEntry = "<li class='SiteBrushContextMenu'><button type='button' data-sitebrush-action='move' class='SiteBrushContextMenuLink SiteBrushContextMenuButton'><img src='/p/static/tree.png' class='SiteBrushMenuIcon' alt=''>" + moveLabel + "</button></li>"
+		}
 		freezeActionEntry := "<li class='SiteBrushContextMenu SiteBrushSeparatedMenuItem'><button type='button' data-sitebrush-action='freeze' class='SiteBrushContextMenuLink SiteBrushContextMenuButton'><img src='/p/static/freeze.png' class='SiteBrushMenuIcon' alt=''>" + freezeLabel + "</button></li>"
 		if isFrozen {
 			freezeActionEntry = "<li class='SiteBrushContextMenu SiteBrushSeparatedMenuItem'><button type='button' data-sitebrush-action='publish' class='SiteBrushContextMenuLink SiteBrushContextMenuButton'><img src='/p/static/publish.png' class='SiteBrushMenuIcon' alt=''>" + publishLabel + "</button></li>"
@@ -50792,6 +51344,111 @@ func buildContextMenuScript(isAdmin bool, isServerManager bool, isFrozen bool, p
       passwordInputElement.focus();
     }, 0);
   }
+  function openMovePageDialog() {
+    closeSitebrushMenu();
+    const overlayElement = document.createElement("div");
+    overlayElement.className = "SiteBrushConfirmOverlay";
+    const modalElement = document.createElement("form");
+    modalElement.className = "SiteBrushConfirmModal SiteBrushPasswordModal";
+    modalElement.setAttribute("data-sitebrush-owned", "true");
+    modalElement.method = "post";
+    modalElement.action = currentPagePath + "?move";
+    modalElement.setAttribute("role", "dialog");
+    modalElement.setAttribute("aria-modal", "true");
+    modalElement.setAttribute("aria-label", "` + moveLabel + `");
+    appendConfirmationIcon(modalElement, "tree");
+    const titleElement = document.createElement("p");
+    titleElement.dir = "auto";
+    titleElement.className = "SiteBrushConfirmText SiteBrushMoveTitle";
+    titleElement.textContent = "` + moveLabel + `";
+    const sourceLabel = document.createElement("label");
+    sourceLabel.dir = "auto";
+    sourceLabel.className = "SiteBrushMoveLabel";
+    sourceLabel.htmlFor = "SiteBrushMoveSource";
+    sourceLabel.textContent = "` + template.JSEscapeString(translationOrDefault(translations, "move_page_source", "Current URI")) + `";
+    const sourceInput = document.createElement("input");
+    sourceInput.type = "text";
+    sourceInput.id = "SiteBrushMoveSource";
+    sourceInput.value = currentPagePath;
+    sourceInput.readOnly = true;
+    sourceInput.dir = "ltr";
+    sourceInput.className = "SiteBrushPasswordInput SiteBrushMoveSource";
+    const destinationLabel = document.createElement("label");
+    destinationLabel.dir = "auto";
+    destinationLabel.className = "SiteBrushMoveLabel";
+    destinationLabel.htmlFor = "SiteBrushMoveDestination";
+    destinationLabel.textContent = "` + template.JSEscapeString(translationOrDefault(translations, "move_page_prompt", "New URI for this page and its subpages")) + `";
+    const destinationInput = document.createElement("input");
+    destinationInput.type = "text";
+    destinationInput.id = "SiteBrushMoveDestination";
+    destinationInput.name = "destination";
+    destinationInput.value = currentPagePath;
+    destinationInput.className = "SiteBrushPasswordInput";
+    destinationInput.required = true;
+    destinationInput.autocomplete = "off";
+    destinationInput.autocapitalize = "off";
+    destinationInput.spellcheck = false;
+    destinationInput.dir = "ltr";
+    destinationInput.setAttribute("aria-describedby", "SiteBrushMoveHint");
+    const hintElement = document.createElement("p");
+    hintElement.id = "SiteBrushMoveHint";
+    hintElement.dir = "auto";
+    hintElement.className = "SiteBrushMoveHint";
+    hintElement.textContent = "` + template.JSEscapeString(translationOrDefault(translations, "move_page_hint", "The old URI will redirect with HTTP 301, so existing links will still lead to the moved pages.")) + `";
+    const csrfInput = document.createElement("input");
+    csrfInput.type = "hidden";
+    csrfInput.name = "account_csrf";
+    csrfInput.value = mutationCSRFToken;
+    const actionRowElement = document.createElement("div");
+    actionRowElement.className = "SiteBrushConfirmActions";
+    const confirmButtonElement = document.createElement("button");
+    confirmButtonElement.type = "submit";
+    confirmButtonElement.className = "SiteBrushConfirmButton";
+    confirmButtonElement.textContent = "` + moveLabel + `";
+    const cancelButtonElement = document.createElement("button");
+    cancelButtonElement.type = "button";
+    cancelButtonElement.className = "SiteBrushCancelButton";
+    cancelButtonElement.textContent = "` + template.JSEscapeString(translationOrDefault(translations, "edit_cancel", "Cancel")) + `";
+    actionRowElement.appendChild(confirmButtonElement);
+    actionRowElement.appendChild(cancelButtonElement);
+    modalElement.appendChild(titleElement);
+    modalElement.appendChild(sourceLabel);
+    modalElement.appendChild(sourceInput);
+    modalElement.appendChild(destinationLabel);
+    modalElement.appendChild(destinationInput);
+    modalElement.appendChild(csrfInput);
+    modalElement.appendChild(actionRowElement);
+    modalElement.appendChild(hintElement);
+    overlayElement.appendChild(modalElement);
+    (document.body || document.documentElement).appendChild(overlayElement);
+    function closeDialog() { overlayElement.remove(); }
+    function updateMoveDestination() {
+      const destination = destinationInput.value.trim();
+      confirmButtonElement.disabled = !destination || destination === currentPagePath;
+    }
+    updateMoveDestination();
+    destinationInput.addEventListener("input", updateMoveDestination);
+    modalElement.addEventListener("submit", function validateMoveDestination(browserEvent) {
+      updateMoveDestination();
+      if (confirmButtonElement.disabled) {
+        browserEvent.preventDefault();
+        destinationInput.focus();
+        return;
+      }
+      confirmButtonElement.disabled = true;
+    });
+    cancelButtonElement.addEventListener("click", closeDialog);
+    modalElement.addEventListener("keydown", function onMoveKeyDown(browserEvent) {
+      if (browserEvent.key === "Escape") {
+        browserEvent.preventDefault();
+        closeDialog();
+      }
+    });
+    window.setTimeout(function focusMoveInput() {
+      destinationInput.focus();
+      destinationInput.select();
+    }, 0);
+  }
   function randomSitebrushToken() {
     return Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 12);
   }
@@ -50955,6 +51612,10 @@ func buildContextMenuScript(isAdmin bool, isServerManager bool, isFrozen bool, p
       openCopySiteDialog();
       return;
     }
+    if (actionName === "move") {
+      openMovePageDialog();
+      return;
+    }
     if (actionName === "protect_password") {
       openPasswordProtectionDialog(function submitProtectedPagePassword(passwordText) {
         submitPasswordActionForm("?page_password=protect", passwordText);
@@ -51057,6 +51718,7 @@ func buildContextMenuScript(isAdmin bool, isServerManager bool, isFrozen bool, p
       "<li class='SiteBrushContextMenu'><a href='?text' class='SiteBrushContextMenuLink'><img src='/p/static/pencil-text.png' class='SiteBrushMenuIcon' alt=''>" + "` + textEditLabel + `" + "</a></li>",
       "<li class='SiteBrushContextMenu'><a href='/?mcp' class='SiteBrushContextMenuLink'><img src='/p/static/ai-assistant.svg' class='SiteBrushMenuIcon' alt=''>" + "` + connectAILabel + `" + "</a></li>",
       "` + deleteActionEntry + `",
+      "` + moveActionEntry + `",
       "<li class='SiteBrushContextMenu'><a href='?revisions' class='SiteBrushContextMenuLink'><img src='/p/static/revisions.png' class='SiteBrushMenuIcon' alt=''>" + "` + revisionsLabel + `" + "</a></li>",
       "` + freezeActionEntry + `",
       "` + passwordActionEntry + `",
@@ -51583,6 +52245,11 @@ func sitebrushMenuMeridianStyles() string {
 .SiteBrushConfirmActions{gap:8px!important;flex-wrap:wrap}
 .SiteBrushConfirmButton,.SiteBrushCancelButton,.SiteBrushTreeCloseButton,.SiteBrushPasswordInput{box-sizing:border-box!important;border:1px solid #c9cfd8!important;border-radius:8px!important;padding:8px 16px!important;font:inherit!important;background:#e8eaee!important;color:#181b21!important}
 .SiteBrushPasswordInput{background:#fff!important;padding:10px 12px!important;margin-bottom:16px!important}
+.SiteBrushMoveTitle{font-size:18px!important;font-weight:650!important;margin-bottom:12px!important}
+.SiteBrushMoveLabel{display:block!important;color:inherit!important;font-size:13px!important;font-weight:600!important;margin:0 0 6px!important}
+.SiteBrushMoveSource{background:#f2f4f7!important}
+.SiteBrushMoveHint{color:inherit!important;opacity:.8!important;font-size:12px!important;line-height:1.5!important;margin:14px 0 0!important;overflow-wrap:anywhere!important}
+@media (prefers-color-scheme:dark){.SiteBrushMoveSource{background:#303640!important}}
 .SiteBrushTreeCloseButton{margin:24px 0 0!important}
 @media(prefers-color-scheme:dark){
  .SiteBrushMenuBox{background:#1c2027;border-color:#353c48}
@@ -64324,6 +64991,25 @@ func applyFreezePolicy(policy *publicsite.Policy, point sitefreeze.Checkpoint) {
 		policy.PublishedVersions[cleanPath(page.Path)] = page.Hash
 		policy.PublishedVersions["/"+filepath.ToSlash(staticRelativePathForPage(page.Path))] = page.Hash
 	}
+	// A page that reclaims a redirect is not public until the entire frozen
+	// publication is opened. Use the same retained redirect table as the pages.
+	for _, property := range point.Properties {
+		if property.Table != "page_redirects" {
+			continue
+		}
+		policy.Redirects = nil
+		for _, record := range property.Rows {
+			if len(record) < 2 {
+				continue
+			}
+			from, fromOK := record[0].(string)
+			to, toOK := record[1].(string)
+			if fromOK && toOK && from == cleanPath(from) && to == cleanPath(to) && from != to {
+				policy.Redirects = append(policy.Redirects, publicsite.Redirect{From: from, To: to})
+			}
+		}
+		break
+	}
 	// A deleted live rule is not an instruction to publish the retained body.
 	// Checkpoint protection is private SQL state; only its denial status enters
 	// the public catalog, never token identities or password hashes.
@@ -65017,6 +65703,9 @@ func publicAdministratorPageRequest(r *http.Request, decision publicsite.Decisio
 	if !decision.Administrator || !publicOrdinaryRequest(r) || strings.HasPrefix(r.URL.Path, "/p/") {
 		return false
 	}
+	if decision.Redirect != "" {
+		return true
+	}
 	if decision.ResourceFile != "" {
 		return false
 	}
@@ -65034,7 +65723,7 @@ func sitebrushControlQueryFlag(flag string) bool {
 		"ai_execute", "ai_execute_ws", "ai_apply", "ai_background",
 		"login", "logout", "login_link", "register", "recover", "profile", "email_confirm", "https_status",
 		"server_control_diagnostics_ws", "server_profiler_ws", "server_update", "server_update_ws", "server_update_client_error", "settings", "properties", "domain", "analytics",
-		"visual", "edit", "editraw", "text", "save", "delete", "files", "revisions",
+		"visual", "edit", "editraw", "text", "save", "move", "delete", "files", "revisions",
 		"revision_preview", "revision_restore", "revision_delete", "revision_toggle", "tree",
 		"freeze", "unfreeze", "unfreeze_ws", "publish", "publish_events", "publish_preview",
 		"page_password", "page_password_unlock", "captcha", "security_incident_report", "indexing_review",
@@ -65071,10 +65760,7 @@ func (a *App) servePublicPublished(w http.ResponseWriter, r *http.Request, pause
 	}
 	host := domainFromRequest(r)
 	pagePath := cleanPath(r.URL.Path)
-	fileName := ""
-	if strings.HasPrefix(r.URL.Path, "/p/") {
-		fileName = publicAssetFileNameFromPath(r.URL.Path, host)
-	}
+	fileName := publicAssetFileNameFromPath(r.URL.Path, host)
 	decision := a.publicRequestDecision(r)
 	publicsite.ApplyServerHeader(w.Header(), decision)
 	// Only the database owner may validate a private Test Drive capability.
@@ -65151,12 +65837,16 @@ func (a *App) servePublicPublished(w http.ResponseWriter, r *http.Request, pause
 				}
 			}
 		case "page_password":
-			if decision.Password.Path == "" || !a.pagePasswordSessionValid(r, decision.Password) {
-				http.Error(w, "unlock the protected section first", http.StatusUnauthorized)
-				return true
-			}
 			w.Header().Set("Cache-Control", "private, no-store")
 			w.Header().Add("Vary", "Cookie")
+			if decision.Password.Path == "" {
+				http.Error(w, "file password protection is unavailable", http.StatusForbidden)
+				return true
+			}
+			if !a.pagePasswordSessionValid(r, decision.Password) {
+				a.renderPagePasswordPrompt(w, r, domain, pagePath, "", http.StatusUnauthorized, time.Time{})
+				return true
+			}
 		case "", "public":
 		default:
 			return false
@@ -65185,6 +65875,10 @@ func (a *App) servePublicPublished(w http.ResponseWriter, r *http.Request, pause
 		serveContentWithDownloadObservation(w, r, fileName, info.ModTime(), info.Size(), file)
 		return true
 	}
+	if decision.Redirect != "" {
+		redirectMovedPage(w, r, decision.Redirect)
+		return true
+	}
 	if decision.Password.Path != "" {
 		if !a.pagePasswordSessionValid(r, decision.Password) {
 			a.renderPagePasswordPrompt(w, r, domain, pagePath, "", http.StatusUnauthorized, time.Time{})
@@ -65192,10 +65886,6 @@ func (a *App) servePublicPublished(w http.ResponseWriter, r *http.Request, pause
 		}
 		w.Header().Set("Cache-Control", "private, no-store")
 		w.Header().Add("Vary", "Cookie")
-	}
-	if decision.Redirect != "" {
-		httpsecurity.RedirectLocal(w, r, decision.Redirect, http.StatusMovedPermanently)
-		return true
 	}
 	if decision.ResourceFile != "" {
 		file, openErr := a.openPublicSiteFile(domain, "files", filepath.FromSlash(decision.ResourceFile), decision)
