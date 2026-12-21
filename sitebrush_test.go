@@ -39372,6 +39372,9 @@ process.stdout.write(JSON.stringify(responses));`)
 			t.Fatal("page context or root MCP link changed", responses[index].Links)
 		}
 		translations := translationsForLanguageCode(fixture.Language)
+		if !fixture.Frozen && !strings.Contains(strings.Join(responses[index].Entries, ""), translations["menu_move"]) {
+			t.Fatalf("%s missing localized move action", fixture.Language)
+		}
 		for _, key := range []string{"menu_connect_ai", "menu_copy_site"} {
 			label := translationCatalog[fixture.Language][key]
 			if label == "" || !strings.Contains(strings.Join(responses[index].Entries, ""), label) {
@@ -39415,8 +39418,19 @@ const open = new Function("document", "window", "closeSitebrushMenu", "appendCon
 open();
 const overlay = body.children[0];
 const [form] = overlay.children;
-const [label, destination, csrf, actions] = form.children;
+const [title, sourceLabel, source, destinationLabel, destination, csrf, actions, hint] = form.children;
 const [confirm, cancel] = actions.children;
+assert.equal(title.textContent, "Move");
+assert.equal(sourceLabel.htmlFor, source.id);
+assert.equal(source.value, "/family");
+assert.equal(source.readOnly, true);
+assert.equal(source.name, undefined);
+assert.equal(destinationLabel.htmlFor, destination.id);
+assert.equal(destination.dir, "ltr");
+assert.equal(destination["aria-describedby"], hint.id);
+assert.ok(hint.textContent.includes("HTTP 301"));
+assert.equal(confirm.textContent, "Move");
+assert.equal(cancel.textContent, "Cancel");
 assert.equal(form.method, "post");
 assert.equal(form.action, "/family?move");
 assert.equal(destination.name, "destination");
@@ -39442,6 +39456,165 @@ assert.equal(overlay.removed, true);
 	command.Stdin = strings.NewReader(script[start : start+end])
 	if output, err := command.CombinedOutput(); err != nil {
 		t.Fatalf("move dialog JavaScript: %v: %s", err, output)
+	}
+}
+
+func TestMoveAndRedirectTranslationsCoverAllLanguages(t *testing.T) {
+	for language, translations := range translationCatalog {
+		for _, key := range []string{"menu_move", "move_page_source", "move_page_prompt", "move_page_hint", "redirect_title", "redirect_notice", "redirect_destination", "redirect_reclaim_hint"} {
+			if strings.TrimSpace(translations[key]) == "" {
+				t.Fatalf("%s missing %s", language, key)
+			}
+		}
+		if !strings.Contains(translations["move_page_hint"], "301") {
+			t.Fatalf("%s missing the permanent redirect explanation", language)
+		}
+		script := buildContextMenuScript(true, true, false, false, true, "/family", "example.org", 7, 3, "", "move-csrf", translationsForLanguageCode(language))
+		for _, key := range []string{"menu_move", "move_page_source", "move_page_prompt", "move_page_hint"} {
+			if !strings.Contains(script, template.JSEscapeString(translations[key])) {
+				t.Fatalf("%s move dialog missing %s", language, key)
+			}
+		}
+	}
+	if translationCatalog["en"]["menu_move"] != "Move" || translationCatalog["ru"]["menu_move"] != "Перенести" {
+		t.Fatal("move menu label is not the requested short action")
+	}
+}
+
+func TestAdministratorCanReclaimRedirectURI(t *testing.T) {
+	for _, frozen := range []bool{false, true} {
+		t.Run(fmt.Sprintf("frozen=%t", frozen), func(t *testing.T) {
+			application, db := newTestApplication(t)
+			ctx := contextWithDomain(context.Background(), "localhost")
+			const domain = "localhost"
+			if _, err := db.Exec(`INSERT INTO users(domain,email,password,is_admin) VALUES(?,?,?,1)`, domain, "admin@example.com", "old"); err != nil {
+				t.Fatal(err)
+			}
+			for _, pagePath := range []string{"/original", "/original/child", "/original/report.txt"} {
+				if err := application.persistFinalPageSave(ctx, domain, pagePath, pagePath, pagePath, "<p>Original content</p>"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := application.movePageTree(ctx, domain, "/original", "/family"); err != nil {
+				t.Fatal(err)
+			}
+			if err := application.movePageTree(ctx, domain, "/family", "/health"); err != nil {
+				t.Fatal(err)
+			}
+			if err := application.setPagePasswordRule(ctx, domain, "/health", "secret"); err != nil {
+				t.Fatal(err)
+			}
+			cookie := newAdminSessionCookie(t, application, "admin@example.com")
+			stop := make(chan struct{})
+			application.publicCatalog = publicsite.NewCatalog(application.storagePath, stop)
+			application.startPublicPublication(stop)
+			t.Cleanup(func() { close(stop); <-application.publicPublicationDone })
+			if err := application.writePublicPolicy(domain); err != nil {
+				t.Fatal(err)
+			}
+			if frozen {
+				if _, err := application.createFreezeCheckpoint(ctx, domain); err != nil {
+					t.Fatal(err)
+				}
+			}
+			handler := application.siteHTTPHandler(http.HandlerFunc(application.route))
+			request := func(method, path, language string, session *http.Cookie, form url.Values) *httptest.ResponseRecorder {
+				t.Helper()
+				r := httptest.NewRequest(method, "http://localhost:8080"+path, strings.NewReader(form.Encode()))
+				r.Header.Set("Accept-Language", language)
+				if session != nil {
+					r.AddCookie(session)
+				}
+				if method == http.MethodPost {
+					r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+					r.Header.Set("Origin", "http://localhost:8080")
+				}
+				w := httptest.NewRecorder()
+				handler.ServeHTTP(w, r)
+				return w
+			}
+			assertRedirect := func(oldPath, destination string, session *http.Cookie) {
+				t.Helper()
+				response := request(http.MethodGet, oldPath, "en", session, nil)
+				if response.Code != http.StatusMovedPermanently || response.Header().Get("Location") != destination || strings.Contains(response.Body.String(), "sitebrush-redirect-notice") {
+					t.Fatalf("guest redirect %s: %d %q %s", oldPath, response.Code, response.Header().Get("Location"), response.Body.String())
+				}
+			}
+			assertRedirect("/family?ref=old", "/health?ref=old", nil)
+			assertRedirect("/family", "/health", &http.Cookie{Name: "sitebrush_session", Value: "forged-cookie"})
+			for language, translations := range translationCatalog {
+				response := request(http.MethodGet, "/family", language, cookie, nil)
+				body := response.Body.String()
+				if response.Code != http.StatusOK || response.Header().Get("Location") != "" || !strings.Contains(response.Header().Get("Cache-Control"), "no-store") || !strings.Contains(response.Header().Get("X-Robots-Tag"), "noindex") {
+					t.Fatalf("%s admin notice: %d %v %s", language, response.Code, response.Header(), body)
+				}
+				for _, fragment := range []string{`id="sitebrush-redirect-notice"`, `href="/family?visual"`, `href="/health"`, "301", translations["redirect_title"], translations["redirect_notice"], translations["redirect_reclaim_hint"]} {
+					if !strings.Contains(body, template.HTMLEscapeString(fragment)) && !strings.Contains(body, fragment) {
+						t.Fatalf("%s redirect notice missing %q", language, fragment)
+					}
+				}
+			}
+			textNotice := request(http.MethodGet, "/family/report.txt", "en", cookie, nil)
+			if textNotice.Code != http.StatusOK || !strings.Contains(textNotice.Body.String(), `href="/family/report.txt?text"`) {
+				t.Fatalf("non-HTML redirect has no text editor: %d %s", textNotice.Code, textNotice.Body.String())
+			}
+			edit := request(http.MethodGet, "/family?visual", "en", cookie, nil)
+			if edit.Code != http.StatusOK || !strings.Contains(edit.Body.String(), `name="previous_path" value="/family"`) {
+				t.Fatalf("redirect cannot be edited as a new page: %d", edit.Code)
+			}
+			assertRedirect("/family", "/health", nil)
+			form := url.Values{"path": {"/family"}, "previous_path": {"/family"}, "title": {"New family"}, "html": {"<p>Replacement page</p>"}}
+			if err := application.initializeRegistrationQuota(ctx, domain, 1); err != nil {
+				t.Fatal(err)
+			}
+			failed := request(http.MethodPost, "/family?save", "en", cookie, form)
+			if failed.Code != http.StatusInsufficientStorage {
+				t.Fatalf("expected rejected save: %d %s", failed.Code, failed.Body.String())
+			}
+			assertRedirect("/family", "/health", nil)
+			if err := application.initializeRegistrationQuota(ctx, domain, 8<<20); err != nil {
+				t.Fatal(err)
+			}
+			saved := request(http.MethodPost, "/family?save", "en", cookie, form)
+			if saved.Code != http.StatusFound || saved.Header().Get("Location") != "/family" {
+				t.Fatalf("reclaim failed: %d %s", saved.Code, saved.Body.String())
+			}
+			if frozen {
+				assertRedirect("/family", "/health", nil)
+				draft := request(http.MethodGet, "/family", "en", cookie, nil)
+				if draft.Code != http.StatusOK || !strings.Contains(draft.Body.String(), "Replacement page") || strings.Contains(draft.Body.String(), "sitebrush-redirect-notice") {
+					t.Fatalf("admin cannot access occupying draft: %d %s", draft.Code, draft.Body.String())
+				}
+				point, _, err := application.loadFreezeCheckpoint(ctx, domain)
+				if err != nil {
+					t.Fatal(err)
+				}
+				// Publication proceeds page by page. Even when the replacement
+				// candidate has committed, the frozen public view retains its 301
+				// until the entire site opens.
+				if changed, err := application.publishPageCandidate(ctx, domain, publishPageCandidate{Path: "/family", Title: "New family", HTML: "<p>Replacement page</p>"}); err != nil || !changed {
+					t.Fatalf("publish candidate: changed=%t err=%v", changed, err)
+				}
+				if err := application.writePublicPolicy(domain); err != nil {
+					t.Fatal(err)
+				}
+				assertRedirect("/family", "/health", nil)
+				published := request(http.MethodPost, "/family?publish", "en", cookie, url.Values{"checkpoint_id": {point.ID}})
+				if published.Code != http.StatusFound {
+					t.Fatalf("publish failed: %d %s", published.Code, published.Body.String())
+				}
+			}
+			response := request(http.MethodGet, "/family/", "en", nil, nil)
+			if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "Replacement page") || response.Header().Get("Location") != "" {
+				t.Fatalf("new content did not replace only its alias: %d %s", response.Code, response.Body.String())
+			}
+			for _, alias := range []struct{ old, destination string }{{"/original", "/health"}, {"/original/child", "/health/child"}, {"/family/child", "/health/child"}, {"/family/report.txt", "/health/report.txt"}} {
+				assertRedirect(alias.old, alias.destination, nil)
+			}
+			if protected := request(http.MethodGet, "/health/", "en", nil, nil); protected.Code != http.StatusUnauthorized || strings.Contains(protected.Body.String(), "Original content") {
+				t.Fatalf("replacement removed the destination password: %d", protected.Code)
+			}
+		})
 	}
 }
 

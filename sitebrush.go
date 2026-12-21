@@ -15584,9 +15584,29 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	domain := a.siteDomain(r.Context(), r)
+	adminEmail := ""
+	isAdmin := false
+	if hasSitebrushSessionCookie(r) {
+		adminEmail, isAdmin = a.currentAdminEmailForDomain(r, domain)
+	}
 	redirectTargetPath := a.resolvedPageRedirectPath(r.Context(), domain, pagePath)
 	if redirectTargetPath != "" && redirectTargetPath != pagePath && publicOrdinaryRequest(r) {
-		redirectMovedPage(w, r, redirectTargetPath)
+		if !isAdmin {
+			redirectMovedPage(w, r, redirectTargetPath)
+			return
+		}
+		// A session's presence is only a routing hint. Only the authenticated
+		// administrator may see the redirect notice or an occupying draft.
+		page, err := a.findPage(r.Context(), domain, pagePath)
+		if errors.Is(err, sql.ErrNoRows) {
+			a.renderPageRedirectNotice(w, r, domain, pagePath, redirectTargetPath)
+			return
+		}
+		if err != nil {
+			http.Error(w, "page temporarily unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		a.serveManagedPageContent(w, r, domain, page.Path, page.HTML, "db-draft", true, adminEmail, a.isDomainFrozen(r.Context(), domain))
 		return
 	}
 	if redirectTarget := a.canonicalTrailingSlashRedirectTargetForResolvedPath(r, domain, pagePath, redirectTargetPath); redirectTarget != "" {
@@ -15596,11 +15616,6 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) {
 	if hasQueryFlag(r, "page_password_unlock") {
 		a.pagePasswordUnlock(w, r, domain, pagePath)
 		return
-	}
-	adminEmail := ""
-	isAdmin := false
-	if hasSitebrushSessionCookie(r) {
-		adminEmail, isAdmin = a.currentAdminEmailForDomain(r, domain)
 	}
 	pagePasswordHandled, pagePasswordUnlocked := a.requirePagePassword(w, r, domain, pagePath)
 	if pagePasswordHandled {
@@ -17175,6 +17190,9 @@ func (a *App) publishPageCandidate(ctx context.Context, domain string, candidate
 			return errors.New("storage limit reached: site quota exceeded")
 		}
 		if err := updateOrInsertPublishedPage(ctx, transaction, domain, candidate.Path, candidate.Title, candidate.HTML); err != nil {
+			return err
+		}
+		if _, err := transaction.ExecContext(ctx, `DELETE FROM page_redirects WHERE domain=? AND old_path=?`, domain, candidate.Path); err != nil {
 			return err
 		}
 		if candidate.Path == "/robots.txt" {
@@ -25102,8 +25120,10 @@ func (a *App) persistPageSave(ctx context.Context, domain, previousPath, pagePat
 				}
 			}
 		}
-		if _, err = transaction.ExecContext(ctx, `DELETE FROM page_redirects WHERE domain=? AND old_path=?`, domain, pagePath); err != nil {
-			return err
+		if frozen != 1 {
+			if _, err = transaction.ExecContext(ctx, `DELETE FROM page_redirects WHERE domain=? AND old_path=?`, domain, pagePath); err != nil {
+				return err
+			}
 		}
 		// Files are published in the same owner turn, so concurrent saves cannot
 		// publish an older document after the next save has already committed.
@@ -50780,6 +50800,25 @@ func (a *App) renderMissingPage(w http.ResponseWriter, r *http.Request, pagePath
 	}
 }
 
+// Only call after validating the administrator's live session. Visiting an
+// alias never mutates it: the normal page-save transaction removes the redirect.
+func (a *App) renderPageRedirectNotice(w http.ResponseWriter, r *http.Request, domain, pagePath, redirectTarget string) {
+	pageData := missingPageTemplateData(pagePath, true)
+	pageURL := url.URL{Path: pagePath, RawQuery: "visual"}
+	if pageContentKind(pagePath, "") != "html" {
+		pageURL.RawQuery = "text"
+	}
+	pageData["Domain"] = domain
+	pageData["EditLink"] = pageURL.String()
+	pageData["RedirectTarget"] = redirectTarget
+	pageData["RedirectLink"] = (&url.URL{Path: redirectTarget}).String()
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Add("Vary", "Cookie")
+	w.Header().Set("X-Robots-Tag", "noindex, nofollow")
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	a.render(w, r, "missing.html", pageData)
+}
+
 func missingPageTemplateData(pagePath string, isAdmin bool) map[string]any {
 	pagePath = cleanPath(pagePath)
 	return map[string]any{"Path": pagePath, "EditLink": pagePath + "?visual", "IsAdmin": isAdmin}
@@ -51061,7 +51100,7 @@ func buildContextMenuScript(isAdmin bool, isServerManager bool, isFrozen bool, p
 		if revisionID > 0 {
 			deleteActionEntry = "<li class='SiteBrushContextMenu'><button type='button' data-sitebrush-action='delete' class='SiteBrushContextMenuLink SiteBrushContextMenuButton'><img src='/p/static/cross.png' class='SiteBrushMenuIcon' alt=''>" + deleteLabel + "</button></li>"
 		}
-		moveLabel := template.JSEscapeString(translationOrDefault(translations, "menu_move", "Move page and subpages"))
+		moveLabel := template.JSEscapeString(translationOrDefault(translations, "menu_move", "Move"))
 		moveActionEntry := ""
 		if !isFrozen && pagePath != "/" {
 			moveActionEntry = "<li class='SiteBrushContextMenu'><button type='button' data-sitebrush-action='move' class='SiteBrushContextMenuLink SiteBrushContextMenuButton'><img src='/p/static/tree.png' class='SiteBrushMenuIcon' alt=''>" + moveLabel + "</button></li>"
@@ -51318,17 +51357,44 @@ func buildContextMenuScript(isAdmin bool, isServerManager bool, isFrozen bool, p
     modalElement.setAttribute("aria-modal", "true");
     modalElement.setAttribute("aria-label", "` + moveLabel + `");
     appendConfirmationIcon(modalElement, "tree");
-    const labelElement = document.createElement("p");
-    labelElement.className = "SiteBrushConfirmText";
-    labelElement.textContent = "` + template.JSEscapeString(translationOrDefault(translations, "move_page_prompt", "New address for this page and all nested pages:")) + `";
+    const titleElement = document.createElement("p");
+    titleElement.dir = "auto";
+    titleElement.className = "SiteBrushConfirmText SiteBrushMoveTitle";
+    titleElement.textContent = "` + moveLabel + `";
+    const sourceLabel = document.createElement("label");
+    sourceLabel.dir = "auto";
+    sourceLabel.className = "SiteBrushMoveLabel";
+    sourceLabel.htmlFor = "SiteBrushMoveSource";
+    sourceLabel.textContent = "` + template.JSEscapeString(translationOrDefault(translations, "move_page_source", "Current URI")) + `";
+    const sourceInput = document.createElement("input");
+    sourceInput.type = "text";
+    sourceInput.id = "SiteBrushMoveSource";
+    sourceInput.value = currentPagePath;
+    sourceInput.readOnly = true;
+    sourceInput.dir = "ltr";
+    sourceInput.className = "SiteBrushPasswordInput SiteBrushMoveSource";
+    const destinationLabel = document.createElement("label");
+    destinationLabel.dir = "auto";
+    destinationLabel.className = "SiteBrushMoveLabel";
+    destinationLabel.htmlFor = "SiteBrushMoveDestination";
+    destinationLabel.textContent = "` + template.JSEscapeString(translationOrDefault(translations, "move_page_prompt", "New URI for this page and its subpages")) + `";
     const destinationInput = document.createElement("input");
     destinationInput.type = "text";
+    destinationInput.id = "SiteBrushMoveDestination";
     destinationInput.name = "destination";
     destinationInput.value = currentPagePath;
     destinationInput.className = "SiteBrushPasswordInput";
     destinationInput.required = true;
     destinationInput.autocomplete = "off";
-    destinationInput.setAttribute("aria-label", labelElement.textContent);
+    destinationInput.autocapitalize = "off";
+    destinationInput.spellcheck = false;
+    destinationInput.dir = "ltr";
+    destinationInput.setAttribute("aria-describedby", "SiteBrushMoveHint");
+    const hintElement = document.createElement("p");
+    hintElement.id = "SiteBrushMoveHint";
+    hintElement.dir = "auto";
+    hintElement.className = "SiteBrushMoveHint";
+    hintElement.textContent = "` + template.JSEscapeString(translationOrDefault(translations, "move_page_hint", "The old URI will redirect with HTTP 301, so existing links will still lead to the moved pages.")) + `";
     const csrfInput = document.createElement("input");
     csrfInput.type = "hidden";
     csrfInput.name = "account_csrf";
@@ -51342,13 +51408,17 @@ func buildContextMenuScript(isAdmin bool, isServerManager bool, isFrozen bool, p
     const cancelButtonElement = document.createElement("button");
     cancelButtonElement.type = "button";
     cancelButtonElement.className = "SiteBrushCancelButton";
-    cancelButtonElement.textContent = confirmNoLabel;
+    cancelButtonElement.textContent = "` + template.JSEscapeString(translationOrDefault(translations, "edit_cancel", "Cancel")) + `";
     actionRowElement.appendChild(confirmButtonElement);
     actionRowElement.appendChild(cancelButtonElement);
-    modalElement.appendChild(labelElement);
+    modalElement.appendChild(titleElement);
+    modalElement.appendChild(sourceLabel);
+    modalElement.appendChild(sourceInput);
+    modalElement.appendChild(destinationLabel);
     modalElement.appendChild(destinationInput);
     modalElement.appendChild(csrfInput);
     modalElement.appendChild(actionRowElement);
+    modalElement.appendChild(hintElement);
     overlayElement.appendChild(modalElement);
     (document.body || document.documentElement).appendChild(overlayElement);
     function closeDialog() { overlayElement.remove(); }
@@ -52175,6 +52245,11 @@ func sitebrushMenuMeridianStyles() string {
 .SiteBrushConfirmActions{gap:8px!important;flex-wrap:wrap}
 .SiteBrushConfirmButton,.SiteBrushCancelButton,.SiteBrushTreeCloseButton,.SiteBrushPasswordInput{box-sizing:border-box!important;border:1px solid #c9cfd8!important;border-radius:8px!important;padding:8px 16px!important;font:inherit!important;background:#e8eaee!important;color:#181b21!important}
 .SiteBrushPasswordInput{background:#fff!important;padding:10px 12px!important;margin-bottom:16px!important}
+.SiteBrushMoveTitle{font-size:18px!important;font-weight:650!important;margin-bottom:12px!important}
+.SiteBrushMoveLabel{display:block!important;color:inherit!important;font-size:13px!important;font-weight:600!important;margin:0 0 6px!important}
+.SiteBrushMoveSource{background:#f2f4f7!important}
+.SiteBrushMoveHint{color:inherit!important;opacity:.8!important;font-size:12px!important;line-height:1.5!important;margin:14px 0 0!important;overflow-wrap:anywhere!important}
+@media (prefers-color-scheme:dark){.SiteBrushMoveSource{background:#303640!important}}
 .SiteBrushTreeCloseButton{margin:24px 0 0!important}
 @media(prefers-color-scheme:dark){
  .SiteBrushMenuBox{background:#1c2027;border-color:#353c48}
@@ -64916,6 +64991,25 @@ func applyFreezePolicy(policy *publicsite.Policy, point sitefreeze.Checkpoint) {
 		policy.PublishedVersions[cleanPath(page.Path)] = page.Hash
 		policy.PublishedVersions["/"+filepath.ToSlash(staticRelativePathForPage(page.Path))] = page.Hash
 	}
+	// A page that reclaims a redirect is not public until the entire frozen
+	// publication is opened. Use the same retained redirect table as the pages.
+	for _, property := range point.Properties {
+		if property.Table != "page_redirects" {
+			continue
+		}
+		policy.Redirects = nil
+		for _, record := range property.Rows {
+			if len(record) < 2 {
+				continue
+			}
+			from, fromOK := record[0].(string)
+			to, toOK := record[1].(string)
+			if fromOK && toOK && from == cleanPath(from) && to == cleanPath(to) && from != to {
+				policy.Redirects = append(policy.Redirects, publicsite.Redirect{From: from, To: to})
+			}
+		}
+		break
+	}
 	// A deleted live rule is not an instruction to publish the retained body.
 	// Checkpoint protection is private SQL state; only its denial status enters
 	// the public catalog, never token identities or password hashes.
@@ -65608,6 +65702,9 @@ func publicOrdinaryRequest(r *http.Request) bool {
 func publicAdministratorPageRequest(r *http.Request, decision publicsite.Decision) bool {
 	if !decision.Administrator || !publicOrdinaryRequest(r) || strings.HasPrefix(r.URL.Path, "/p/") {
 		return false
+	}
+	if decision.Redirect != "" {
+		return true
 	}
 	if decision.ResourceFile != "" {
 		return false
