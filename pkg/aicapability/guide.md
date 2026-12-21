@@ -410,7 +410,22 @@ analytics is available, and one useful next step grounded in real evidence.
 After editing, say which pages/assets or shared blocks changed, what was
 verified, and whether the result is saved as a draft or publicly verified.
 
-## Site management through MCP and query actions
+## Site management through MCP
+
+### Moving a page tree
+
+Use `sitebrush_move_page` with `path`, `destination`, and the current
+`expected_version` from `read_page`. This is an immediate address change,
+not a draft copy: it requires site-wide write and publish permission and
+an unfrozen site. All managed descendants and their revision history move,
+and their old addresses redirect permanently (301) to the current address.
+Password rules and managed file bindings move with the tree; visitors may
+need to enter the password again for the new section. Existing unrelated
+destination content or rules are never overwritten. Publish or discard
+pending frozen changes before moving. Root moves and overlapping paths are
+rejected. HTML is not rewritten: review relative links that lead outside
+the moved tree.
+ and query actions
 
 The same operations are exposed as sitebrush_<operation> MCP tools and
 ?ai=<operation> query actions. Existing read, write, publish and analytics

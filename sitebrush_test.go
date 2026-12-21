@@ -40205,3 +40205,231 @@ func TestBrowserAudienceReportsVisitsBeyondDetailBudget(t *testing.T) {
 		}
 	}
 }
+
+func TestMovePageTreePreservesHistoryProtectionAndAliases(t *testing.T) {
+	application, db := newTestApplication(t)
+	ctx := context.Background()
+	const domain = "localhost"
+	for _, page := range []string{"/family", "/family/natalia", "/family-photo"} {
+		body := "<p>" + page + "</p>"
+		if _, err := db.Exec(`INSERT INTO pages(domain,path,title,html,published) VALUES(?,?,?,?,1)`, domain, page, page, body); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`INSERT INTO published_pages(domain,path,title,html) VALUES(?,?,?,?)`, domain, page, page, body); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`INSERT INTO revisions(domain,page_path,html,is_active) VALUES(?,?,?,1)`, domain, page, body); err != nil {
+			t.Fatal(err)
+		}
+		application.writePublishedStaticHTML(domain, page, body)
+	}
+	var revisionID int
+	if err := db.QueryRow(`SELECT id FROM revisions WHERE domain=? AND page_path='/family/natalia'`, domain).Scan(&revisionID); err != nil {
+		t.Fatal(err)
+	}
+	if err := application.setPagePasswordRule(ctx, domain, "/family", "family-password"); err != nil {
+		t.Fatal(err)
+	}
+	if err := application.setPagePasswordRule(ctx, domain, "/family/natalia", "nested-password"); err != nil {
+		t.Fatal(err)
+	}
+	if err := application.setFilePasswordAccess(ctx, domain, []string{"photo.png"}, "page_password", "/family/natalia"); err != nil {
+		t.Fatal(err)
+	}
+	current := "/family"
+	for i := 0; i < 100; i++ {
+		next := fmt.Sprintf("/health-%d", i)
+		if err := application.movePageTree(ctx, domain, current, next); err != nil {
+			t.Fatalf("move %d: %v", i, err)
+		}
+		current = next
+	}
+	for _, old := range []string{"/family", "/health-0", "/health-50", "/health-98"} {
+		for _, suffix := range []string{"", "/natalia"} {
+			var target string
+			if err := db.QueryRow(`SELECT new_path FROM page_redirects WHERE domain=? AND old_path=?`, domain, old+suffix).Scan(&target); err != nil || target != current+suffix {
+				t.Fatalf("alias %s = %s, error %v", old+suffix, target, err)
+			}
+			if application.publishedStaticPageExists(domain, old+suffix) {
+				t.Fatalf("old static page remains: %s", old+suffix)
+			}
+		}
+	}
+	var id int
+	if err := db.QueryRow(`SELECT id FROM revisions WHERE domain=? AND page_path=?`, domain, current+"/natalia").Scan(&id); err != nil || id != revisionID {
+		t.Fatalf("revision lost or replaced: %d != %d, %v", id, revisionID, err)
+	}
+	if _, err := application.findPage(ctx, domain, "/family-photo"); err != nil {
+		t.Fatalf("sibling moved: %v", err)
+	}
+	var binding string
+	if err := db.QueryRow(`SELECT protected_page_path FROM file_access_rules WHERE domain=? AND file_name='photo.png'`, domain).Scan(&binding); err != nil || binding != current+"/natalia" {
+		t.Fatalf("file password binding = %s: %v", binding, err)
+	}
+	for _, pair := range []struct{ path, password string }{{current, "family-password"}, {current+"/natalia", "nested-password"}} {
+		rule, found := application.pagePasswordRuleFromPrefixFile(domain, pair.path)
+		if !found || !dirprotect.Matches(rule.PasswordHash, pair.password) {
+			t.Fatalf("protection lost at %s", pair.path)
+		}
+	}
+	if err := application.movePageTree(ctx, domain, current, "/family"); err != nil {
+		t.Fatalf("move back to previous address: %v", err)
+	}
+	if target := application.resolvedPageRedirectPath(ctx, domain, "/health-50/natalia"); target != "/family/natalia" {
+		t.Fatalf("reverse move alias = %q", target)
+	}
+	if target := application.resolvedPageRedirectPath(ctx, domain, "/family/natalia"); target != "" {
+		t.Fatalf("cycle at live address: %q", target)
+	}
+	response := httptest.NewRecorder()
+	application.route(response, httptest.NewRequest(http.MethodGet, "http://localhost:8080/health-50/natalia?utm_source=old", nil))
+	if response.Code != 301 || response.Header().Get("Location") != "/family/natalia?utm_source=old" {
+		t.Fatalf("old URL: %d %q", response.Code, response.Header().Get("Location"))
+	}
+}
+
+func TestMovePageTreeConflictAndRollback(t *testing.T) {
+	application, db := newTestApplication(t)
+	ctx := context.Background()
+	const domain = "localhost"
+	for _, page := range []string{"/private", "/occupied/child"} {
+		if _, err := db.Exec(`INSERT INTO pages(domain,path,title,html,published) VALUES(?,?,?,?,1)`, domain, page, page, "body"); err != nil {
+			t.Fatal(err)
+		}
+		application.writePublishedStaticHTML(domain, page, "body")
+	}
+	if err := application.setPagePasswordRule(ctx, domain, "/private", "password"); err != nil {
+		t.Fatal(err)
+	}
+	for _, destination := range []string{"/private/nested", "/occupied", "/", "//external.example", "/p/file"} {
+		if err := application.movePageTree(ctx, domain, "/private", destination); err == nil {
+			t.Fatalf("accepted unsafe or occupied destination %s", destination)
+		}
+	}
+	if _, err := db.Exec(`CREATE TRIGGER fail_page_move BEFORE UPDATE OF path ON pages BEGIN SELECT RAISE(FAIL,'injected move failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := application.movePageTree(ctx, domain, "/private", "/new"); err == nil {
+		t.Fatal("injected SQL error was ignored")
+	}
+	if !application.publishedStaticPageExists(domain, "/private") || application.publishedStaticPageExists(domain, "/new") {
+		t.Fatal("failed move did not restore static publication")
+	}
+	if _, err := application.findPage(ctx, domain, "/private"); err != nil {
+		t.Fatal("source row lost", err)
+	}
+	if application.pagePasswordRuleExists(ctx, domain, "/new") || !application.pagePasswordRuleExists(ctx, domain, "/private") {
+		t.Fatal("password changes were not rolled back")
+	}
+}
+
+func TestMovePageTreePartitionedOwners(t *testing.T) {
+	application := newPartitionedTestApplication(t)
+	const domain = "move.example.org"
+	if err := application.createManagedSite(context.Background(), domain, "owner@example.org", "test", 8<<20); err != nil {
+		t.Fatal(err)
+	}
+	ctx := contextWithDomain(context.Background(), domain)
+	if _, err := application.db.ExecContext(ctx, `INSERT INTO pages(domain,path,title,html,published) VALUES(?,?,?, ?,1)`, domain, "/family", "Family", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	application.writePublishedStaticHTML(domain, "/family", "secret")
+	if err := application.setPagePasswordRule(ctx, domain, "/family", "password"); err != nil {
+		t.Fatal(err)
+	}
+	if err := application.setFilePasswordAccess(ctx, domain, []string{"photo.png"}, "page_password", "/family"); err != nil {
+		t.Fatal(err)
+	}
+	page, err := application.readAIPage(ctx, domain, "/family")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := application.movePageTree(ctx, domain, "/family", "/health", "stale"); !errors.Is(err, aieditor.ErrVersionConflict) {
+		t.Fatalf("stale move version: %v", err)
+	}
+	if err := application.movePageTree(ctx, domain, "/family", "/health", page.Version); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := application.findPage(ctx, domain, "/health"); err != nil {
+		t.Fatal(err)
+	}
+	rule, found := application.pagePasswordRuleForPath(ctx, domain, "/health")
+	if !found || !dirprotect.Matches(rule.PasswordHash, "password") {
+		t.Fatal("lost destination protection")
+	}
+	var binding string
+	if err := application.db.QueryRowContext(ctx, `SELECT protected_page_path FROM file_access_rules WHERE domain=? AND file_name='photo.png'`, domain).Scan(&binding); err != nil || binding != "/health" {
+		t.Fatalf("file binding = %q, err=%v", binding, err)
+	}
+}
+
+func TestProtectedAssetDirectUnlockAndSharedSectionCookie(t *testing.T) {
+	application, db := newTestApplication(t)
+	const domain = "localhost"
+	ctx := context.Background()
+	if _, err := db.Exec(`INSERT INTO users(domain,email,password,is_admin) VALUES(?,?,?,1)`, domain, "owner@example.org", "old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := application.setPagePasswordRule(ctx, domain, "/health", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	const filename = "_sitebrush_private/photo.png"
+	if err := application.writeFileInsideStorage(filepath.Join(application.domainFilesDirForDomain(domain), filename), []byte("private image bytes"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := application.setFilePasswordAccess(ctx, domain, []string{filename}, "page_password", "/health/natalia"); err != nil {
+		t.Fatal(err)
+	}
+	request := func(method, address string, body io.Reader) *http.Request {
+		r := httptest.NewRequest(method, "http://localhost:8080"+address, body)
+		r.RemoteAddr = "198.51.100.40:1234"
+		r.Header.Set("User-Agent", "SiteBrush test browser")
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		return r
+	}
+	asset := "/p/"+filename
+	locked := httptest.NewRecorder()
+	application.serveAssetFile(locked, request(http.MethodGet, asset, nil), domain, filename)
+	if locked.Code != 401 || !strings.Contains(locked.Body.String(), "page_password_unlock") || !strings.Contains(locked.Body.String(), `name="password"`) || strings.Contains(locked.Body.String(), "private image bytes") {
+		t.Fatalf("direct asset did not offer password form: %d %s", locked.Code, locked.Body.String())
+	}
+	for _, unlockPath := range []string{"/health/natalia", asset} {
+		form := url.Values{"password": {"secret"}}
+		unlock := request(http.MethodPost, unlockPath+"?page_password_unlock", strings.NewReader(form.Encode()))
+		response := httptest.NewRecorder()
+		if unlockPath == asset {
+			application.serveAssetFile(response, unlock, domain, filename)
+		} else {
+			application.pagePasswordUnlock(response, unlock, domain, unlockPath)
+		}
+		cookies := response.Result().Cookies()
+		if response.Code != 302 || len(cookies) == 0 || cookies[0].Path != "/" || response.Header().Get("Location") != unlockPath {
+			t.Fatalf("unlock failed for %s: %d %v", unlockPath, response.Code, cookies)
+		}
+		open := request(http.MethodGet, asset, nil)
+		open.AddCookie(cookies[0])
+		opened := httptest.NewRecorder()
+		application.serveAssetFile(opened, open, domain, filename)
+		if opened.Code != 200 || opened.Body.String() != "private image bytes" || !strings.Contains(opened.Header().Get("Cache-Control"), "no-store") {
+			t.Fatalf("section cookie did not open asset: %d %s", opened.Code, opened.Body.String())
+		}
+	}
+	stop := make(chan struct{})
+	defer close(stop)
+	application.publicCatalog = publicsite.NewCatalog(application.storagePath, stop)
+	if err := application.writePublicPolicy(domain); err != nil {
+		t.Fatal(err)
+	}
+	rule, found := application.pagePasswordRuleForPath(ctx, domain, "/health")
+	if !found {
+		t.Fatal("missing rule")
+	}
+	for _, target := range []string{asset, "/localhost"+asset} {
+		open := request(http.MethodGet, target, nil)
+		open.AddCookie(newPagePasswordTestCookie(rule, open, time.Now()))
+		opened := httptest.NewRecorder()
+		if !application.servePublicPublished(opened, open, false) || opened.Code != 200 || opened.Body.String() != "private image bytes" {
+			t.Fatalf("immutable policy lost section session for %s: %d %s", target, opened.Code, opened.Body.String())
+		}
+	}
+}
