@@ -859,7 +859,7 @@ func decidePolicy(query Lookup, cached cachedPolicy, serverTrust serverTrustCach
 	if decision.File.Mode == "page_password" {
 		decision.Password = dirprotect.Rule{}
 		for _, rule := range policy.Passwords {
-			if dirprotect.HasProtectedPrefix(decision.File.ProtectedPath, rule.Path) && len(rule.Path) >= len(decision.Password.Path) {
+			if decision.File.ProtectedPath != "" && rule.Path != "" && dirprotect.HasProtectedPrefix(decision.File.ProtectedPath, rule.Path) && len(rule.Path) >= len(decision.Password.Path) {
 				decision.Password = rule
 			}
 		}

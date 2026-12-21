@@ -4678,7 +4678,7 @@ func TestContextMenuUsesDirectEditorProfileAndDeleteActions(t *testing.T) {
 		t.Fatalf("status = %d, body=%q", response.Code, response.Body.String())
 	}
 	body := response.Body.String()
-	for _, expectedFragment := range []string{"href='?visual'", "href='?text'", "href='/?mcp'", "data-sitebrush-action='delete'", "?delete=" + strconv.FormatInt(revisionID, 10), "data-sitebrush-action='protect_password'", "/p/static/lock.png", "Protect with password", "href='?profile'", "href='?analytics'", "/p/static/analytics.svg"} {
+	for _, expectedFragment := range []string{"href='?visual'", "href='?text'", "href='/?mcp'", "data-sitebrush-action='delete'", "data-sitebrush-action='move'", "?delete=" + strconv.FormatInt(revisionID, 10), "data-sitebrush-action='protect_password'", "/p/static/lock.png", "Protect with password", "href='?profile'", "href='?analytics'", "/p/static/analytics.svg"} {
 		if !strings.Contains(body, expectedFragment) {
 			t.Fatalf("context menu missing %q in %s", expectedFragment, body)
 		}
@@ -4704,7 +4704,7 @@ func TestContextMenuUsesDirectEditorProfileAndDeleteActions(t *testing.T) {
 			t.Fatalf("context menu still contains obsolete AI dialog fragment %q: %s", obsoleteAIFragment, body)
 		}
 	}
-	for _, expectedFragment := range []string{`window.location.href = targetHref;`, `closestSitebrushEventElement(browserEvent, "#SiteBrushMenuBox")`, `function closeSitebrushMenu()`, `z-index:2147483647`, `closeSitebrushMenu();`, `data-sitebrush-owned`, `sitebrushContextMenuShadowCSS`, `attachShadow({mode: "open"})`, `menuRoot.appendChild(menuStyleElement)`, `.SiteBrushContextMenuLink:link`, `.SiteBrushContextMenuLink:visited`, `window.addEventListener("contextmenu", onContextMenuOpen, {capture: true, passive: false})`, `installSitebrushLongPressMenu`, `document.addEventListener("pointerdown", startLongPress`, `document.addEventListener("touchstart"`, `positionSitebrushMenuBox(menuBoxElement, menuPoint)`, `max-height:calc(100vh - 16px)`, `@media (pointer: coarse), (max-width: 820px)`, `function openPasswordProtectionDialog`, `SiteBrushPasswordInput`, `buildSitebrushAdminMenuEntries(sitebrushContextMenuWasOpenedByMouse(browserEvent))`, `buildSitebrushAdminMenuEntries(false)`, `closestSitebrushEventElement(browserEvent, "[data-sitebrush-owned]")`} {
+	for _, expectedFragment := range []string{`window.location.href = targetHref;`, `closestSitebrushEventElement(browserEvent, "#SiteBrushMenuBox")`, `function closeSitebrushMenu()`, `z-index:2147483647`, `closeSitebrushMenu();`, `data-sitebrush-owned`, `sitebrushContextMenuShadowCSS`, `attachShadow({mode: "open"})`, `menuRoot.appendChild(menuStyleElement)`, `.SiteBrushContextMenuLink:link`, `.SiteBrushContextMenuLink:visited`, `window.addEventListener("contextmenu", onContextMenuOpen, {capture: true, passive: false})`, `installSitebrushLongPressMenu`, `document.addEventListener("pointerdown", startLongPress`, `document.addEventListener("touchstart"`, `positionSitebrushMenuBox(menuBoxElement, menuPoint)`, `max-height:calc(100vh - 16px)`, `@media (pointer: coarse), (max-width: 820px)`, `function openPasswordProtectionDialog`, `function openMovePageDialog`, `modalElement.action = currentPagePath + "?move"`, `csrfInput.value = mutationCSRFToken`, `SiteBrushPasswordInput`, `buildSitebrushAdminMenuEntries(sitebrushContextMenuWasOpenedByMouse(browserEvent))`, `buildSitebrushAdminMenuEntries(false)`, `closestSitebrushEventElement(browserEvent, "[data-sitebrush-owned]")`} {
 		if !strings.Contains(body, expectedFragment) {
 			t.Fatalf("context menu missing navigation guard %q in %s", expectedFragment, body)
 		}
@@ -39347,6 +39347,9 @@ process.stdout.write(JSON.stringify(responses));`)
 		if fixture.Revision {
 			expected = append(expected, "delete")
 		}
+		if !fixture.Frozen {
+			expected = append(expected, "move")
+		}
 		expected = append(expected, "?revisions")
 		if fixture.Frozen {
 			expected = append(expected, "publish", "unfreeze")
@@ -39404,6 +39407,9 @@ process.stdout.write(JSON.stringify(responses));`)
 			t.Fatal("page context or root MCP link changed", responses[index].Links)
 		}
 		translations := translationsForLanguageCode(fixture.Language)
+		if !fixture.Frozen && !strings.Contains(strings.Join(responses[index].Entries, ""), translations["menu_move"]) {
+			t.Fatalf("%s missing localized move action", fixture.Language)
+		}
 		for _, key := range []string{"menu_connect_ai", "menu_copy_site"} {
 			label := translationCatalog[fixture.Language][key]
 			if label == "" || !strings.Contains(strings.Join(responses[index].Entries, ""), label) {
@@ -39414,9 +39420,236 @@ process.stdout.write(JSON.stringify(responses));`)
 			t.Fatal("browser menu hint behavior changed")
 		}
 	}
+	root := buildContextMenuScript(true, true, false, false, true, "/", "example.org", 7, 3, "", "menu-csrf", translationsForLanguageCode("en"))
+	if strings.Contains(root, "data-sitebrush-action='move'") {
+		t.Fatal("root page received the move action")
+	}
 	guest := buildContextMenuScript(false, false, false, false, false, "/docs/current", "example.org", 0, 0, "", "", translationsForLanguageCode("en"))
-	if strings.Contains(guest, "buildSitebrushAdminMenuEntries") || strings.Contains(guest, "data-sitebrush-action='copy_site'") {
+	if strings.Contains(guest, "buildSitebrushAdminMenuEntries") || strings.Contains(guest, "data-sitebrush-action='copy_site'") || strings.Contains(guest, "data-sitebrush-action='move'") {
 		t.Fatal("guest received administrator actions")
+	}
+}
+
+func TestMovePageDialogSubmitsDestinationAndCSRF(t *testing.T) {
+	script := buildContextMenuScript(true, true, false, false, true, "/family", "example.org", 7, 3, "", "move-csrf", translationsForLanguageCode("en"))
+	start := strings.Index(script, "function openMovePageDialog()")
+	if start < 0 {
+		t.Fatal("move dialog not found")
+	}
+	end := strings.Index(script[start:], "function randomSitebrushToken()")
+	if end < 0 {
+		t.Fatal("move dialog boundary not found")
+	}
+	command := exec.Command("node", "-e", `
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+function element(tag) {
+ return {tag, children: [], events: {}, appendChild(child) {this.children.push(child);},
+  setAttribute(name, value) {this[name] = value;}, addEventListener(name, callback) {this.events[name] = callback;},
+  remove() {this.removed = true;}, focus() {this.focused = true;}, select() {this.selected = true;}};
+}
+const body = element("body");
+const open = new Function("document", "window", "closeSitebrushMenu", "appendConfirmationIcon", "currentPagePath", "mutationCSRFToken", "confirmNoLabel", fs.readFileSync(0,"utf8") + "\nreturn openMovePageDialog;")({body,createElement:element},{setTimeout(callback){callback();}},()=>{},()=>{},"/family","move-csrf","No");
+open();
+const overlay = body.children[0];
+const [form] = overlay.children;
+const [title, sourceLabel, source, destinationLabel, destination, csrf, actions, hint] = form.children;
+const [confirm, cancel] = actions.children;
+assert.equal(title.textContent, "Move");
+assert.equal(sourceLabel.htmlFor, source.id);
+assert.equal(source.value, "/family");
+assert.equal(source.readOnly, true);
+assert.equal(source.name, undefined);
+assert.equal(destinationLabel.htmlFor, destination.id);
+assert.equal(destination.dir, "ltr");
+assert.equal(destination["aria-describedby"], hint.id);
+assert.ok(hint.textContent.includes("HTTP 301"));
+assert.equal(confirm.textContent, "Move");
+assert.equal(cancel.textContent, "Cancel");
+assert.equal(form.method, "post");
+assert.equal(form.action, "/family?move");
+assert.equal(destination.name, "destination");
+assert.equal(destination.value, "/family");
+assert.equal(csrf.name, "account_csrf");
+assert.equal(csrf.value, "move-csrf");
+assert.equal(confirm.type, "submit");
+assert.equal(confirm.disabled, true);
+assert.equal(destination.focused, true);
+let prevented = false;
+form.events.submit({preventDefault(){prevented=true;}});
+assert.equal(prevented, true);
+destination.value = "/health";
+destination.events.input();
+assert.equal(confirm.disabled, false);
+prevented = false;
+form.events.submit({preventDefault(){prevented=true;}});
+assert.equal(prevented, false);
+assert.equal(confirm.disabled, true);
+cancel.events.click();
+assert.equal(overlay.removed, true);
+`)
+	command.Stdin = strings.NewReader(script[start : start+end])
+	if output, err := command.CombinedOutput(); err != nil {
+		t.Fatalf("move dialog JavaScript: %v: %s", err, output)
+	}
+}
+
+func TestMoveAndRedirectTranslationsCoverAllLanguages(t *testing.T) {
+	for language, translations := range translationCatalog {
+		for _, key := range []string{"menu_move", "move_page_source", "move_page_prompt", "move_page_hint", "redirect_title", "redirect_notice", "redirect_destination", "redirect_reclaim_hint"} {
+			if strings.TrimSpace(translations[key]) == "" {
+				t.Fatalf("%s missing %s", language, key)
+			}
+		}
+		if !strings.Contains(translations["move_page_hint"], "301") {
+			t.Fatalf("%s missing the permanent redirect explanation", language)
+		}
+		script := buildContextMenuScript(true, true, false, false, true, "/family", "example.org", 7, 3, "", "move-csrf", translationsForLanguageCode(language))
+		for _, key := range []string{"menu_move", "move_page_source", "move_page_prompt", "move_page_hint"} {
+			if !strings.Contains(script, template.JSEscapeString(translations[key])) {
+				t.Fatalf("%s move dialog missing %s", language, key)
+			}
+		}
+	}
+	if translationCatalog["en"]["menu_move"] != "Move" || translationCatalog["ru"]["menu_move"] != "Перенести" {
+		t.Fatal("move menu label is not the requested short action")
+	}
+}
+
+func TestAdministratorCanReclaimRedirectURI(t *testing.T) {
+	for _, frozen := range []bool{false, true} {
+		t.Run(fmt.Sprintf("frozen=%t", frozen), func(t *testing.T) {
+			application, db := newTestApplication(t)
+			ctx := contextWithDomain(context.Background(), "localhost")
+			const domain = "localhost"
+			if _, err := db.Exec(`INSERT INTO users(domain,email,password,is_admin) VALUES(?,?,?,1)`, domain, "admin@example.com", "old"); err != nil {
+				t.Fatal(err)
+			}
+			for _, pagePath := range []string{"/original", "/original/child", "/original/report.txt"} {
+				if err := application.persistFinalPageSave(ctx, domain, pagePath, pagePath, pagePath, "<p>Original content</p>"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := application.movePageTree(ctx, domain, "/original", "/family"); err != nil {
+				t.Fatal(err)
+			}
+			if err := application.movePageTree(ctx, domain, "/family", "/health"); err != nil {
+				t.Fatal(err)
+			}
+			if err := application.setPagePasswordRule(ctx, domain, "/health", "secret"); err != nil {
+				t.Fatal(err)
+			}
+			cookie := newAdminSessionCookie(t, application, "admin@example.com")
+			stop := make(chan struct{})
+			application.publicCatalog = publicsite.NewCatalog(application.storagePath, stop)
+			application.startPublicPublication(stop)
+			t.Cleanup(func() { close(stop); <-application.publicPublicationDone })
+			if err := application.writePublicPolicy(domain); err != nil {
+				t.Fatal(err)
+			}
+			if frozen {
+				if _, err := application.createFreezeCheckpoint(ctx, domain); err != nil {
+					t.Fatal(err)
+				}
+			}
+			handler := application.siteHTTPHandler(http.HandlerFunc(application.route))
+			request := func(method, path, language string, session *http.Cookie, form url.Values) *httptest.ResponseRecorder {
+				t.Helper()
+				r := httptest.NewRequest(method, "http://localhost:8080"+path, strings.NewReader(form.Encode()))
+				r.Header.Set("Accept-Language", language)
+				if session != nil {
+					r.AddCookie(session)
+				}
+				if method == http.MethodPost {
+					r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+					r.Header.Set("Origin", "http://localhost:8080")
+				}
+				w := httptest.NewRecorder()
+				handler.ServeHTTP(w, r)
+				return w
+			}
+			assertRedirect := func(oldPath, destination string, session *http.Cookie) {
+				t.Helper()
+				response := request(http.MethodGet, oldPath, "en", session, nil)
+				if response.Code != http.StatusMovedPermanently || response.Header().Get("Location") != destination || strings.Contains(response.Body.String(), "sitebrush-redirect-notice") {
+					t.Fatalf("guest redirect %s: %d %q %s", oldPath, response.Code, response.Header().Get("Location"), response.Body.String())
+				}
+			}
+			assertRedirect("/family?ref=old", "/health?ref=old", nil)
+			assertRedirect("/family", "/health", &http.Cookie{Name: "sitebrush_session", Value: "forged-cookie"})
+			for language, translations := range translationCatalog {
+				response := request(http.MethodGet, "/family", language, cookie, nil)
+				body := response.Body.String()
+				if response.Code != http.StatusOK || response.Header().Get("Location") != "" || !strings.Contains(response.Header().Get("Cache-Control"), "no-store") || !strings.Contains(response.Header().Get("X-Robots-Tag"), "noindex") {
+					t.Fatalf("%s admin notice: %d %v %s", language, response.Code, response.Header(), body)
+				}
+				for _, fragment := range []string{`id="sitebrush-redirect-notice"`, `href="/family?visual"`, `href="/health"`, "301", translations["redirect_title"], translations["redirect_notice"], translations["redirect_reclaim_hint"]} {
+					if !strings.Contains(body, template.HTMLEscapeString(fragment)) && !strings.Contains(body, fragment) {
+						t.Fatalf("%s redirect notice missing %q", language, fragment)
+					}
+				}
+			}
+			textNotice := request(http.MethodGet, "/family/report.txt", "en", cookie, nil)
+			if textNotice.Code != http.StatusOK || !strings.Contains(textNotice.Body.String(), `href="/family/report.txt?text"`) {
+				t.Fatalf("non-HTML redirect has no text editor: %d %s", textNotice.Code, textNotice.Body.String())
+			}
+			edit := request(http.MethodGet, "/family?visual", "en", cookie, nil)
+			if edit.Code != http.StatusOK || !strings.Contains(edit.Body.String(), `name="previous_path" value="/family"`) {
+				t.Fatalf("redirect cannot be edited as a new page: %d", edit.Code)
+			}
+			assertRedirect("/family", "/health", nil)
+			form := url.Values{"path": {"/family"}, "previous_path": {"/family"}, "title": {"New family"}, "html": {"<p>Replacement page</p>"}}
+			if err := application.initializeRegistrationQuota(ctx, domain, 1); err != nil {
+				t.Fatal(err)
+			}
+			failed := request(http.MethodPost, "/family?save", "en", cookie, form)
+			if failed.Code != http.StatusInsufficientStorage {
+				t.Fatalf("expected rejected save: %d %s", failed.Code, failed.Body.String())
+			}
+			assertRedirect("/family", "/health", nil)
+			if err := application.initializeRegistrationQuota(ctx, domain, 8<<20); err != nil {
+				t.Fatal(err)
+			}
+			saved := request(http.MethodPost, "/family?save", "en", cookie, form)
+			if saved.Code != http.StatusFound || saved.Header().Get("Location") != "/family" {
+				t.Fatalf("reclaim failed: %d %s", saved.Code, saved.Body.String())
+			}
+			if frozen {
+				assertRedirect("/family", "/health", nil)
+				draft := request(http.MethodGet, "/family", "en", cookie, nil)
+				if draft.Code != http.StatusOK || !strings.Contains(draft.Body.String(), "Replacement page") || strings.Contains(draft.Body.String(), "sitebrush-redirect-notice") {
+					t.Fatalf("admin cannot access occupying draft: %d %s", draft.Code, draft.Body.String())
+				}
+				point, _, err := application.loadFreezeCheckpoint(ctx, domain)
+				if err != nil {
+					t.Fatal(err)
+				}
+				// Publication proceeds page by page. Even when the replacement
+				// candidate has committed, the frozen public view retains its 301
+				// until the entire site opens.
+				if changed, err := application.publishPageCandidate(ctx, domain, publishPageCandidate{Path: "/family", Title: "New family", HTML: "<p>Replacement page</p>"}); err != nil || !changed {
+					t.Fatalf("publish candidate: changed=%t err=%v", changed, err)
+				}
+				if err := application.writePublicPolicy(domain); err != nil {
+					t.Fatal(err)
+				}
+				assertRedirect("/family", "/health", nil)
+				published := request(http.MethodPost, "/family?publish", "en", cookie, url.Values{"checkpoint_id": {point.ID}})
+				if published.Code != http.StatusFound {
+					t.Fatalf("publish failed: %d %s", published.Code, published.Body.String())
+				}
+			}
+			response := request(http.MethodGet, "/family/", "en", nil, nil)
+			if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "Replacement page") || response.Header().Get("Location") != "" {
+				t.Fatalf("new content did not replace only its alias: %d %s", response.Code, response.Body.String())
+			}
+			for _, alias := range []struct{ old, destination string }{{"/original", "/health"}, {"/original/child", "/health/child"}, {"/family/child", "/health/child"}, {"/family/report.txt", "/health/report.txt"}} {
+				assertRedirect(alias.old, alias.destination, nil)
+			}
+			if protected := request(http.MethodGet, "/health/", "en", nil, nil); protected.Code != http.StatusUnauthorized || strings.Contains(protected.Body.String(), "Original content") {
+				t.Fatalf("replacement removed the destination password: %d", protected.Code)
+			}
+		})
 	}
 }
 
@@ -40237,6 +40470,402 @@ func TestBrowserAudienceReportsVisitsBeyondDetailBudget(t *testing.T) {
 		conversion := reports["7"].Conversion
 		if conversion.Visitors != 2 || conversion.Audience == nil || conversion.Audience.Sessions != 2 || len(conversion.PageAudience) != 1 || conversion.PageAudience[0].PageViews != 2 {
 			t.Fatalf("%s lost visits: %+v", domain, conversion)
+		}
+	}
+}
+
+func TestMovePageTreePreservesHistoryProtectionAndAliases(t *testing.T) {
+	application, db := newTestApplication(t)
+	ctx := context.Background()
+	const domain = "localhost"
+	for _, page := range []string{"/family", "/family/natalia", "/family-photo"} {
+		body := "<p>" + page + "</p>"
+		if _, err := db.Exec(`INSERT INTO pages(domain,path,title,html,published) VALUES(?,?,?,?,1)`, domain, page, page, body); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`INSERT INTO published_pages(domain,path,title,html) VALUES(?,?,?,?)`, domain, page, page, body); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`INSERT INTO revisions(domain,page_path,html,is_active) VALUES(?,?,?,1)`, domain, page, body); err != nil {
+			t.Fatal(err)
+		}
+		application.writePublishedStaticHTML(domain, page, body)
+	}
+	var revisionID int
+	if err := db.QueryRow(`SELECT id FROM revisions WHERE domain=? AND page_path='/family/natalia'`, domain).Scan(&revisionID); err != nil {
+		t.Fatal(err)
+	}
+	if err := application.setPagePasswordRule(ctx, domain, "/family", "family-password"); err != nil {
+		t.Fatal(err)
+	}
+	if err := application.setPagePasswordRule(ctx, domain, "/family/natalia", "nested-password"); err != nil {
+		t.Fatal(err)
+	}
+	if err := application.setFilePasswordAccess(ctx, domain, []string{"photo.png"}, "page_password", "/family/natalia"); err != nil {
+		t.Fatal(err)
+	}
+	current := "/family"
+	for i := 0; i < 100; i++ {
+		next := fmt.Sprintf("/health-%d", i)
+		if err := application.movePageTree(ctx, domain, current, next); err != nil {
+			t.Fatalf("move %d: %v", i, err)
+		}
+		current = next
+	}
+	for _, old := range []string{"/family", "/health-0", "/health-50", "/health-98"} {
+		for _, suffix := range []string{"", "/natalia"} {
+			var target string
+			if err := db.QueryRow(`SELECT new_path FROM page_redirects WHERE domain=? AND old_path=?`, domain, old+suffix).Scan(&target); err != nil || target != current+suffix {
+				t.Fatalf("alias %s = %s, error %v", old+suffix, target, err)
+			}
+			if application.publishedStaticPageExists(domain, old+suffix) {
+				t.Fatalf("old static page remains: %s", old+suffix)
+			}
+		}
+	}
+	var id int
+	if err := db.QueryRow(`SELECT id FROM revisions WHERE domain=? AND page_path=?`, domain, current+"/natalia").Scan(&id); err != nil || id != revisionID {
+		t.Fatalf("revision lost or replaced: %d != %d, %v", id, revisionID, err)
+	}
+	if _, err := application.findPage(ctx, domain, "/family-photo"); err != nil {
+		t.Fatalf("sibling moved: %v", err)
+	}
+	var binding string
+	if err := db.QueryRow(`SELECT protected_page_path FROM file_access_rules WHERE domain=? AND file_name='photo.png'`, domain).Scan(&binding); err != nil || binding != current+"/natalia" {
+		t.Fatalf("file password binding = %s: %v", binding, err)
+	}
+	for _, pair := range []struct{ path, password string }{{current, "family-password"}, {current + "/natalia", "nested-password"}} {
+		rule, found := application.pagePasswordRuleFromPrefixFile(domain, pair.path)
+		if !found || !dirprotect.Matches(rule.PasswordHash, pair.password) {
+			t.Fatalf("protection lost at %s", pair.path)
+		}
+	}
+	if err := application.movePageTree(ctx, domain, current, "/family"); err != nil {
+		t.Fatalf("move back to previous address: %v", err)
+	}
+	if target := application.resolvedPageRedirectPath(ctx, domain, "/health-50/natalia"); target != "/family/natalia" {
+		t.Fatalf("reverse move alias = %q", target)
+	}
+	if target := application.resolvedPageRedirectPath(ctx, domain, "/family/natalia"); target != "" {
+		t.Fatalf("cycle at live address: %q", target)
+	}
+	response := httptest.NewRecorder()
+	application.route(response, httptest.NewRequest(http.MethodGet, "http://localhost:8080/health-50/natalia?utm_source=old", nil))
+	if response.Code != 301 || response.Header().Get("Location") != "/family/natalia?utm_source=old" {
+		t.Fatalf("old URL: %d %q", response.Code, response.Header().Get("Location"))
+	}
+}
+
+func TestMovePageTreeConflictAndRollback(t *testing.T) {
+	application, db := newTestApplication(t)
+	ctx := context.Background()
+	const domain = "localhost"
+	for _, page := range []string{"/private", "/occupied/child"} {
+		if _, err := db.Exec(`INSERT INTO pages(domain,path,title,html,published) VALUES(?,?,?,?,1)`, domain, page, page, "body"); err != nil {
+			t.Fatal(err)
+		}
+		application.writePublishedStaticHTML(domain, page, "body")
+	}
+	if err := application.setPagePasswordRule(ctx, domain, "/private", "password"); err != nil {
+		t.Fatal(err)
+	}
+	for _, destination := range []string{"/private/nested", "/occupied", "/", "//external.example", "/p/file"} {
+		if err := application.movePageTree(ctx, domain, "/private", destination); err == nil {
+			t.Fatalf("accepted unsafe or occupied destination %s", destination)
+		}
+	}
+	if _, err := db.Exec(`CREATE TRIGGER fail_page_move BEFORE UPDATE OF path ON pages BEGIN SELECT RAISE(FAIL,'injected move failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := application.movePageTree(ctx, domain, "/private", "/new"); err == nil {
+		t.Fatal("injected SQL error was ignored")
+	}
+	if !application.publishedStaticPageExists(domain, "/private") || application.publishedStaticPageExists(domain, "/new") {
+		t.Fatal("failed move did not restore static publication")
+	}
+	if _, err := application.findPage(ctx, domain, "/private"); err != nil {
+		t.Fatal("source row lost", err)
+	}
+	if application.pagePasswordRuleExists(ctx, domain, "/new") || !application.pagePasswordRuleExists(ctx, domain, "/private") {
+		t.Fatal("password changes were not rolled back")
+	}
+}
+
+func TestMovePageTreePartitionedOwners(t *testing.T) {
+	application := newPartitionedTestApplication(t)
+	const domain = "move.example.org"
+	if err := application.createManagedSite(context.Background(), domain, "owner@example.org", "test", 8<<20); err != nil {
+		t.Fatal(err)
+	}
+	ctx := contextWithDomain(context.Background(), domain)
+	if _, err := application.db.ExecContext(ctx, `INSERT INTO pages(domain,path,title,html,published) VALUES(?,?,?, ?,1)`, domain, "/family", "Family", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	application.writePublishedStaticHTML(domain, "/family", "secret")
+	if err := application.setPagePasswordRule(ctx, domain, "/family", "password"); err != nil {
+		t.Fatal(err)
+	}
+	if err := application.setFilePasswordAccess(ctx, domain, []string{"photo.png"}, "page_password", "/family"); err != nil {
+		t.Fatal(err)
+	}
+	page, err := application.readAIPage(ctx, domain, "/family")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := application.movePageTree(ctx, domain, "/family", "/health", "stale"); !errors.Is(err, aieditor.ErrVersionConflict) {
+		t.Fatalf("stale move version: %v", err)
+	}
+	if err := application.movePageTree(ctx, domain, "/family", "/health", page.Version); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := application.findPage(ctx, domain, "/health"); err != nil {
+		t.Fatal(err)
+	}
+	rule, found := application.pagePasswordRuleForPath(ctx, domain, "/health")
+	if !found || !dirprotect.Matches(rule.PasswordHash, "password") {
+		t.Fatal("lost destination protection")
+	}
+	var binding string
+	if err := application.db.QueryRowContext(ctx, `SELECT protected_page_path FROM file_access_rules WHERE domain=? AND file_name='photo.png'`, domain).Scan(&binding); err != nil || binding != "/health" {
+		t.Fatalf("file binding = %q, err=%v", binding, err)
+	}
+}
+
+// A rejected edit must not consume the old address, even when its tree and
+// private-file bindings are spread across content and control owners.
+func TestRenamePageSaveRollsBackTreeAndAllowsRetry(t *testing.T) {
+	for _, partitioned := range []bool{false, true} {
+		t.Run(fmt.Sprintf("partitioned=%t", partitioned), func(t *testing.T) {
+			var application *App
+			domain := "localhost"
+			if partitioned {
+				application = newPartitionedTestApplication(t)
+				domain = "rename-save.example.org"
+				if err := application.createManagedSite(context.Background(), domain, "owner@example.org", "test", 8<<20); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				application, _ = newTestApplication(t)
+			}
+			ctx := contextWithDomain(context.Background(), domain)
+			const before = `<section class="SiteBrush-Template shared"><p>Old</p></section>`
+			after := strings.Replace(before, "Old", strings.Repeat("new content ", 512), 1)
+			for _, pagePath := range []string{"/original", "/original/child", "/z-related"} {
+				if err := application.persistFinalPageSave(ctx, domain, pagePath, pagePath, pagePath, before); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := application.movePageTree(ctx, domain, "/original", "/family"); err != nil {
+				t.Fatal(err)
+			}
+			for _, pagePath := range []string{"/family", "/family/child"} {
+				if err := application.setPagePasswordRule(ctx, domain, pagePath, "secret"+pagePath); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := application.setFilePasswordAccess(ctx, domain, []string{"photo.png"}, "page_password", "/family/child"); err != nil {
+				t.Fatal(err)
+			}
+			var revisionID int
+			if err := application.db.QueryRowContext(ctx, `SELECT id FROM revisions WHERE domain=? AND page_path='/family/child'`, domain).Scan(&revisionID); err != nil {
+				t.Fatal(err)
+			}
+			originalPage, err := application.readAIPage(ctx, domain, "/family")
+			if err != nil {
+				t.Fatal(err)
+			}
+			options := pageSaveOptions{
+				prepared:        &aieditor.PreparedPage{Existed: true, PreviousHTML: originalPage.HTML, HTML: after},
+				expectedVersion: originalPage.Version, strictVersion: true,
+			}
+			// A localized resource that cannot fit must trigger a complete
+			// rollback of the first rename attempt. The original HTML is then
+			// retried, with the same version and password rules.
+			options.prepared.Assets = []aieditor.PageAsset{{
+				OriginalURL: "https://assets.example/large.jpg",
+				StagedFile:  aieditor.StagedFile{Name: "optional-large.jpg", Size: 16 << 20},
+			}}
+			save := func() error {
+				return application.persistPageSave(ctx, domain, "/family", "/health", "Health", after, options)
+			}
+			assertTree := func(current string, moved bool) {
+				t.Helper()
+				absent := "/health"
+				if moved {
+					absent = "/family"
+				}
+				for _, suffix := range []string{"", "/child"} {
+					want := before
+					if moved {
+						want = after
+					}
+					for _, table := range []string{"pages", "published_pages"} {
+						var html string
+						if err := application.db.QueryRowContext(ctx, `SELECT html FROM `+table+` WHERE domain=? AND path=?`, domain, current+suffix).Scan(&html); err != nil || html != want {
+							t.Fatalf("%s %s: content not preserved; error=%v", table, current+suffix, err)
+						}
+						if err := application.db.QueryRowContext(ctx, `SELECT html FROM `+table+` WHERE domain=? AND path=?`, domain, absent+suffix).Scan(&html); !errors.Is(err, sql.ErrNoRows) {
+							t.Fatalf("%s contains unexpected %s: %v", table, absent+suffix, err)
+						}
+					}
+					staticPath := filepath.Join(application.domainStaticDir(domain), staticRelativePathForPage(current+suffix))
+					if bytes, err := application.readFileInsideStorage(staticPath); err != nil || string(bytes) != want {
+						t.Fatalf("static content not preserved at %s: %v", current+suffix, err)
+					}
+					if application.publishedStaticPageExists(domain, absent+suffix) {
+						t.Fatalf("unexpected static page at %s", absent+suffix)
+					}
+					for _, ruleLookup := range []func(string) (PagePasswordRule, bool){
+						func(path string) (PagePasswordRule, bool) {
+							return application.pagePasswordRuleForPath(ctx, domain, path)
+						},
+						func(path string) (PagePasswordRule, bool) {
+							return application.pagePasswordRuleFromPrefixFile(domain, path)
+						},
+					} {
+						rule, found := ruleLookup(current + suffix)
+						if !found || !dirprotect.Matches(rule.PasswordHash, "secret/family"+suffix) {
+							t.Fatalf("password protection lost at %s", current+suffix)
+						}
+						if _, found := ruleLookup(absent + suffix); found {
+							t.Fatalf("unexpected password protection at %s", absent+suffix)
+						}
+					}
+					if target := application.resolvedPageRedirectPath(ctx, domain, "/original"+suffix); target != current+suffix {
+						t.Fatalf("historical alias target = %q, want %q", target, current+suffix)
+					}
+					wantAlias := ""
+					if moved {
+						wantAlias = current + suffix
+					}
+					if target := application.resolvedPageRedirectPath(ctx, domain, absent+suffix); target != wantAlias {
+						t.Fatalf("unexpected alias %s to %q", absent+suffix, target)
+					}
+					if target := application.resolvedPageRedirectPath(ctx, domain, current+suffix); target != "" {
+						t.Fatalf("live page %s redirects to %q", current+suffix, target)
+					}
+				}
+				var revisionPath, binding string
+				if err := application.db.QueryRowContext(ctx, `SELECT page_path FROM revisions WHERE domain=? AND id=?`, domain, revisionID).Scan(&revisionPath); err != nil || revisionPath != current+"/child" {
+					t.Fatalf("original revision moved incorrectly: %q, %v", revisionPath, err)
+				}
+				if err := application.db.QueryRowContext(ctx, `SELECT protected_page_path FROM file_access_rules WHERE domain=? AND file_name='photo.png'`, domainStorageName(domain)).Scan(&binding); err != nil || binding != current+"/child" {
+					t.Fatalf("file binding moved incorrectly: %q, %v", binding, err)
+				}
+				if !moved {
+					page, err := application.readAIPage(ctx, domain, current)
+					if err != nil || page.Version != originalPage.Version {
+						t.Fatalf("failed save modified the original revision: %v", err)
+					}
+				}
+			}
+			if err := application.initializeRegistrationQuota(ctx, domain, 1024); err != nil {
+				t.Fatal(err)
+			}
+			usageBefore := application.domainStorageUsage(ctx, domain)
+			if err := save(); err == nil || !strings.Contains(err.Error(), "storage limit reached") {
+				t.Fatalf("rename save must fail at the quota check: %v", err)
+			}
+			assertTree("/family", false)
+			if usage := application.storedDomainStorageUsage(ctx, domain); usage != usageBefore {
+				t.Fatalf("failed rename changed quota usage: before=%+v after=%+v", usageBefore, usage)
+			}
+			if err := application.initializeRegistrationQuota(ctx, domain, 8<<20); err != nil {
+				t.Fatal(err)
+			}
+			// The template save writes the moved page(s) before the related
+			// page. Make that last publication unreadable to exercise the
+			// second layer of filesystem rollback, after the quota check.
+			blocked := filepath.Join(application.domainStaticDir(domain), staticRelativePathForPage("/z-related"))
+			if err := application.removeInsideStorage(blocked); err != nil {
+				t.Fatal(err)
+			}
+			if err := application.mkdirAllInsideStorage(blocked, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := save(); err == nil || strings.Contains(err.Error(), "storage limit reached") {
+				t.Fatalf("rename save must fail at publication: %v", err)
+			}
+			assertTree("/family", false)
+			if err := application.removeInsideStorage(blocked); err != nil {
+				t.Fatal(err)
+			}
+			application.writePublishedStaticHTML(domain, "/z-related", before)
+			if err := save(); err != nil {
+				t.Fatalf("same rename and content should succeed after the failure is repaired: %v", err)
+			}
+			assertTree("/health", true)
+		})
+	}
+}
+
+func TestProtectedAssetDirectUnlockAndSharedSectionCookie(t *testing.T) {
+	application, db := newTestApplication(t)
+	const domain = "localhost"
+	ctx := context.Background()
+	if _, err := db.Exec(`INSERT INTO users(domain,email,password,is_admin) VALUES(?,?,?,1)`, domain, "owner@example.org", "old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := application.setPagePasswordRule(ctx, domain, "/health", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	const filename = "_sitebrush_private/photo.png"
+	if err := application.writeFileInsideStorage(filepath.Join(application.domainFilesDirForDomain(domain), filename), []byte("private image bytes"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := application.setFilePasswordAccess(ctx, domain, []string{filename}, "page_password", "/health/natalia"); err != nil {
+		t.Fatal(err)
+	}
+	request := func(method, address string, body io.Reader) *http.Request {
+		r := httptest.NewRequest(method, "http://localhost:8080"+address, body)
+		r.RemoteAddr = "198.51.100.40:1234"
+		r.Header.Set("User-Agent", "SiteBrush test browser")
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		return r
+	}
+	asset := "/p/" + filename
+	locked := httptest.NewRecorder()
+	application.serveAssetFile(locked, request(http.MethodGet, asset, nil), domain, filename)
+	if locked.Code != 401 || !strings.Contains(locked.Body.String(), "page_password_unlock") || !strings.Contains(locked.Body.String(), `name="password"`) || strings.Contains(locked.Body.String(), "private image bytes") {
+		t.Fatalf("direct asset did not offer password form: %d %s", locked.Code, locked.Body.String())
+	}
+	for _, unlockPath := range []string{"/health/natalia", asset} {
+		form := url.Values{"password": {"secret"}}
+		unlock := request(http.MethodPost, unlockPath+"?page_password_unlock", strings.NewReader(form.Encode()))
+		response := httptest.NewRecorder()
+		if unlockPath == asset {
+			application.serveAssetFile(response, unlock, domain, filename)
+		} else {
+			application.pagePasswordUnlock(response, unlock, domain, unlockPath)
+		}
+		cookies := response.Result().Cookies()
+		if response.Code != 302 || len(cookies) == 0 || cookies[0].Path != "/" || response.Header().Get("Location") != unlockPath {
+			t.Fatalf("unlock failed for %s: %d %v", unlockPath, response.Code, cookies)
+		}
+		open := request(http.MethodGet, asset, nil)
+		open.AddCookie(cookies[0])
+		opened := httptest.NewRecorder()
+		application.serveAssetFile(opened, open, domain, filename)
+		if opened.Code != 200 || opened.Body.String() != "private image bytes" || !strings.Contains(opened.Header().Get("Cache-Control"), "no-store") {
+			t.Fatalf("section cookie did not open asset: %d %s", opened.Code, opened.Body.String())
+		}
+	}
+	stop := make(chan struct{})
+	defer close(stop)
+	application.publicCatalog = publicsite.NewCatalog(application.storagePath, stop)
+	if err := application.writePublicPolicy(domain); err != nil {
+		t.Fatal(err)
+	}
+	rule, found := application.pagePasswordRuleForPath(ctx, domain, "/health")
+	if !found {
+		t.Fatal("missing rule")
+	}
+	for _, target := range []string{asset, "/localhost" + asset} {
+		open := request(http.MethodGet, target, nil)
+		open.AddCookie(newPagePasswordTestCookie(rule, open, time.Now()))
+		opened := httptest.NewRecorder()
+		if !application.servePublicPublished(opened, open, false) || opened.Code != 200 || opened.Body.String() != "private image bytes" {
+			t.Fatalf("immutable policy lost section session for %s: %d %s", target, opened.Code, opened.Body.String())
 		}
 	}
 }

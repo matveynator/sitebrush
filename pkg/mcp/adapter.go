@@ -35,6 +35,7 @@ type Arguments struct {
 	Mode              string     `json:"mode,omitempty"`
 	JobID             string     `json:"job_id,omitempty"`
 	Path              string     `json:"path,omitempty"`
+	Destination       string     `json:"destination,omitempty"`
 	Title             string     `json:"title,omitempty"`
 	HTML              string     `json:"html,omitempty"`
 	ExpectedVersion   string     `json:"expected_version,omitempty"`
@@ -53,7 +54,7 @@ type Arguments struct {
 }
 
 func (arguments Arguments) EditorRequest() aieditor.Request {
-	return aieditor.Request{Active: arguments.Active, AccessMode: arguments.AccessMode, ProtectedPagePath: arguments.ProtectedPagePath, Password: arguments.Password, Path: arguments.Path, Title: arguments.Title, HTML: arguments.HTML, ExpectedVersion: arguments.ExpectedVersion, RevisionID: arguments.RevisionID, FileName: arguments.FileName, FileContent: arguments.FileContent, ImageFull: arguments.ImageFull, ImageWidth: arguments.ImageWidth, ImageHeight: arguments.ImageHeight, ImageFit: arguments.ImageFit}
+	return aieditor.Request{Active: arguments.Active, AccessMode: arguments.AccessMode, ProtectedPagePath: arguments.ProtectedPagePath, Password: arguments.Password, Path: arguments.Path, Destination: arguments.Destination, Title: arguments.Title, HTML: arguments.HTML, ExpectedVersion: arguments.ExpectedVersion, RevisionID: arguments.RevisionID, FileName: arguments.FileName, FileContent: arguments.FileContent, ImageFull: arguments.ImageFull, ImageWidth: arguments.ImageWidth, ImageHeight: arguments.ImageHeight, ImageFit: arguments.ImageFit}
 }
 
 type Invocation struct {
@@ -264,6 +265,8 @@ func RequiredScopes(operation string) []string {
 		return []string{aicapability.ScopeRead}
 	case "create_page", "update_page", "upload_file", "rollback", "delete_page", "delete_revision", "set_page_password", "remove_page_password", "import_site", "get_import_status", "cancel_import", "set_revision_active", "set_file_access":
 		return []string{aicapability.ScopeWrite}
+	case "move_page":
+		return []string{aicapability.ScopeWrite, aicapability.ScopePublish}
 	case "publish", "freeze_site":
 		return []string{aicapability.ScopePublish}
 	default:
@@ -292,6 +295,7 @@ func toolDescriptor(operation string) *sdk.Tool {
 		"set_file_access":       "Immediately make a managed file public or bind it to an existing section password using access_mode=page_password and protected_page_path. Site-wide write required.",
 		"get_site_state":        "Read publication state and pending changes without exposing credentials.",
 		"get_page_settings":     "Read page title, version, pending deletion and inherited password protection without exposing passwords.",
+		"move_page":             "Immediately move a page tree to a new address, including revisions and password/file protection. Former addresses return 301 redirects. Requires site-wide write and publish access, a current expected_version, and an unfrozen site.",
 		"delete_page":           "Mark a page for deletion as a draft using expected_version. Publication removes the public page; revisions are retained for restoration.",
 		"delete_revision":       "Disable a chosen active revision using expected_version. Restore the newest remaining active revision as a draft; if none remain, mark the ENTIRE PAGE for deletion, so a later publish removes the public page and static file. Does not publish. Tell the owner when this queues page deletion.",
 		"set_page_password":     "Immediately protect a page AND its descendants using the normal password protection mechanism. Requires site-wide write access. Never repeat passwords in your response.",
@@ -351,6 +355,11 @@ func toolDescriptor(operation string) *sdk.Tool {
 			add("active", "boolean")
 			required = append(required, "active")
 		}
+	case "move_page":
+		for _, name := range []string{"path", "destination", "expected_version"} {
+			add(name, "string")
+		}
+		required = []string{"path", "destination", "expected_version"}
 	case "delete_page":
 		add("path", "string")
 		add("expected_version", "string")
@@ -392,7 +401,7 @@ func toolDescriptor(operation string) *sdk.Tool {
 		}
 	}
 	readOnly := operation == "get_access" || operation == "get_guide" || operation == "get_import_status" || hasScope(RequiredScopes(operation), aicapability.ScopeRead) || hasScope(RequiredScopes(operation), aicapability.ScopeAnalytics)
-	destructive := operation == "update_page" || operation == "rollback" || operation == "publish" || operation == "delete_page" || operation == "delete_revision" || operation == "set_page_password" || operation == "remove_page_password" || operation == "set_revision_active" || operation == "set_file_access"
+	destructive := operation == "move_page" || operation == "update_page" || operation == "rollback" || operation == "publish" || operation == "delete_page" || operation == "delete_revision" || operation == "set_page_password" || operation == "remove_page_password" || operation == "set_revision_active" || operation == "set_file_access"
 	openWorld := operation == "upload_file" || operation == "import_site"
 	meta := sdk.Meta{"securitySchemes": []any{map[string]any{"type": "oauth2", "scopes": RequiredScopes(operation)}}}
 	if operation == "upload_file" {

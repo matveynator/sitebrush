@@ -9,7 +9,7 @@ import (
 const Protocol = "sitebrush-ai-editor/v1"
 
 func Operations() []string {
-	return []string{"list_pages", "read_page", "create_page", "update_page", "list_files", "upload_file", "list_revisions", "publish", "rollback", "get_site_report", "get_analytics_summary", "get_funnels", "get_registrations", "get_paths", "get_page_behaviour", "get_forms", "get_sources", "get_page_impacts", "get_insights", "get_site_state", "get_page_settings", "delete_page", "delete_revision", "set_page_password", "remove_page_password", "freeze_site", "import_site", "get_import_status", "cancel_import", "set_revision_active", "get_security_summary", "get_file_settings", "set_file_access"}
+	return []string{"list_pages", "read_page", "create_page", "update_page", "list_files", "upload_file", "list_revisions", "publish", "rollback", "get_site_report", "get_analytics_summary", "get_funnels", "get_registrations", "get_paths", "get_page_behaviour", "get_forms", "get_sources", "get_page_impacts", "get_insights", "get_site_state", "get_page_settings", "move_page", "delete_page", "delete_revision", "set_page_password", "remove_page_password", "freeze_site", "import_site", "get_import_status", "cancel_import", "set_revision_active", "get_security_summary", "get_file_settings", "set_file_access"}
 }
 
 // Documentation is public and provider-neutral. Secrets are exchanged only in
@@ -75,7 +75,7 @@ func OpenAPI(origin string) map[string]any {
 	queryAction := map[string]any{"name": "ai", "in": "query", "required": true, "schema": map[string]any{"type": "string", "enum": append([]string{"manifest", "documentation", "openapi", "pair", "token", "exchange", "access", "pages", "page", "files", "file", "revisions", "publish", "rollback", "revoke"}, Operations()[9:]...)}}
 	body := map[string]any{"type": "object", "properties": map[string]any{
 		"device_code": map[string]string{"type": "string"}, "operation": map[string]any{"type": "string", "enum": []string{"create_page", "update_page"}},
-		"path": map[string]string{"type": "string"}, "title": map[string]string{"type": "string"}, "html": map[string]string{"type": "string"},
+		"path": map[string]string{"type": "string"}, "destination": map[string]string{"type": "string"}, "title": map[string]string{"type": "string"}, "html": map[string]string{"type": "string"},
 		"expected_version": map[string]string{"type": "string"}, "revision_id": map[string]string{"type": "string"},
 		"active": map[string]string{"type": "boolean"}, "access_mode": map[string]any{"type": "string", "enum": []string{"public", "page_password"}}, "protected_page_path": map[string]string{"type": "string"},
 		"password": map[string]string{"type": "string"}, "source_url": map[string]string{"type": "string"}, "mode": map[string]any{"type": "string", "enum": []string{"page", "site"}}, "job_id": map[string]string{"type": "string"},

@@ -23,6 +23,37 @@ func TestParserResolvesRootAssetJavaScriptReferences(t *testing.T) {
 	}
 }
 
+func TestSavedPageModuleImportsWithComments(t *testing.T) {
+	source := "import /* dependency */ \"./dep.js\";\n" +
+		"const lazy = import(/* webpackChunkName: \"dep\" */ \"./lazy.js\");\n" +
+		"export {value} from // re-export\n\"./export.js\";\n" +
+		"// import\n\"https://outside.example/documentation.js\";\n" +
+		"const docs = \"https://outside.example/guide.js\";\n" +
+		"obj.import(\"./not-a-module.js\"); import \"bare-package\";"
+	var requested []string
+	parser := Parser{
+		SavedPageAssets: true,
+		NormalizeURL:    NormalizeURL,
+		RewriteResourceReference: func(raw string, base *url.URL, _ int, kind ReferenceContext) string {
+			resolved, blocked := NormalizeURL(raw, base, kind)
+			if blocked {
+				t.Fatalf("blocked module: %s", raw)
+			}
+			requested = append(requested, resolved)
+			return "/p/" + path.Base(resolved)
+		},
+	}
+	rewritten := parser.RewriteJavaScriptReferences(source, "https://assets.example/app.js", 0)
+	want := []string{"https://assets.example/dep.js", "https://assets.example/lazy.js", "https://assets.example/export.js"}
+	if !slices.Equal(requested, want) {
+		t.Fatalf("localized modules = %v, want %v", requested, want)
+	}
+	expected := strings.NewReplacer("./dep.js", "/p/dep.js", "./lazy.js", "/p/lazy.js", "./export.js", "/p/export.js").Replace(source)
+	if rewritten != expected {
+		t.Fatalf("script content changed unexpectedly: %s", rewritten)
+	}
+}
+
 func TestDocumentReferenceAndTrailingPunctuationHelpers(t *testing.T) {
 	rewritten := RewriteDocumentResourceReferences(`<a href="/page">go</a><img src="/image.png"><link rel="stylesheet" href="/site.css">`, func(reference string) string { return "/local" + reference })
 	for _, expected := range []string{`href="/local/page"`, `src="/local/image.png"`, `href="/local/site.css"`} {

@@ -19,6 +19,7 @@ const (
 	OperationRollback           Operation = "rollback"
 	OperationGetSiteState       Operation = "get_site_state"
 	OperationGetPageSettings    Operation = "get_page_settings"
+	OperationMovePage           Operation = "move_page"
 	OperationDeletePage         Operation = "delete_page"
 	OperationDeleteRevision     Operation = "delete_revision"
 	OperationSetRevisionActive  Operation = "set_revision_active"
@@ -51,6 +52,7 @@ type Request struct {
 	Domain            string    `json:"domain,omitempty"`
 	Operation         Operation `json:"operation"`
 	Path              string    `json:"path,omitempty"`
+	Destination       string    `json:"destination,omitempty"`
 	Title             string    `json:"title,omitempty"`
 	HTML              string    `json:"html,omitempty"`
 	FileName          string    `json:"file_name,omitempty"`
@@ -226,7 +228,7 @@ func Validate(request Request) error {
 		if request.Path != "" && cleanRequestPath(request.Path) == "" {
 			return ErrInvalidRequest
 		}
-	case OperationReadPage, OperationCreatePage, OperationUpdatePage, OperationRollback, OperationGetPageSettings, OperationDeletePage, OperationDeleteRevision, OperationSetRevisionActive, OperationSetPagePassword, OperationRemovePagePassword:
+	case OperationMovePage, OperationReadPage, OperationCreatePage, OperationUpdatePage, OperationRollback, OperationGetPageSettings, OperationDeletePage, OperationDeleteRevision, OperationSetRevisionActive, OperationSetPagePassword, OperationRemovePagePassword:
 		if cleanRequestPath(request.Path) == "" {
 			return ErrInvalidRequest
 		}
@@ -243,6 +245,9 @@ func Validate(request Request) error {
 		}
 	default:
 		return ErrUnsupportedOperation
+	}
+	if request.Operation == OperationMovePage && (cleanRequestPath(request.Destination) == "" || request.ExpectedVersion == "") {
+		return ErrInvalidRequest
 	}
 	if (request.Operation == OperationDeletePage || request.Operation == OperationDeleteRevision || request.Operation == OperationSetRevisionActive) && request.ExpectedVersion == "" {
 		return ErrInvalidRequest
