@@ -4678,7 +4678,7 @@ func TestContextMenuUsesDirectEditorProfileAndDeleteActions(t *testing.T) {
 		t.Fatalf("status = %d, body=%q", response.Code, response.Body.String())
 	}
 	body := response.Body.String()
-	for _, expectedFragment := range []string{"href='?visual'", "href='?text'", "href='/?mcp'", "data-sitebrush-action='delete'", "?delete=" + strconv.FormatInt(revisionID, 10), "data-sitebrush-action='protect_password'", "/p/static/lock.png", "Protect with password", "href='?profile'", "href='?analytics'", "/p/static/analytics.svg"} {
+	for _, expectedFragment := range []string{"href='?visual'", "href='?text'", "href='/?mcp'", "data-sitebrush-action='delete'", "data-sitebrush-action='move'", "?delete=" + strconv.FormatInt(revisionID, 10), "data-sitebrush-action='protect_password'", "/p/static/lock.png", "Protect with password", "href='?profile'", "href='?analytics'", "/p/static/analytics.svg"} {
 		if !strings.Contains(body, expectedFragment) {
 			t.Fatalf("context menu missing %q in %s", expectedFragment, body)
 		}
@@ -4704,7 +4704,7 @@ func TestContextMenuUsesDirectEditorProfileAndDeleteActions(t *testing.T) {
 			t.Fatalf("context menu still contains obsolete AI dialog fragment %q: %s", obsoleteAIFragment, body)
 		}
 	}
-	for _, expectedFragment := range []string{`window.location.href = targetHref;`, `closestSitebrushEventElement(browserEvent, "#SiteBrushMenuBox")`, `function closeSitebrushMenu()`, `z-index:2147483647`, `closeSitebrushMenu();`, `data-sitebrush-owned`, `sitebrushContextMenuShadowCSS`, `attachShadow({mode: "open"})`, `menuRoot.appendChild(menuStyleElement)`, `.SiteBrushContextMenuLink:link`, `.SiteBrushContextMenuLink:visited`, `window.addEventListener("contextmenu", onContextMenuOpen, {capture: true, passive: false})`, `installSitebrushLongPressMenu`, `document.addEventListener("pointerdown", startLongPress`, `document.addEventListener("touchstart"`, `positionSitebrushMenuBox(menuBoxElement, menuPoint)`, `max-height:calc(100vh - 16px)`, `@media (pointer: coarse), (max-width: 820px)`, `function openPasswordProtectionDialog`, `SiteBrushPasswordInput`, `buildSitebrushAdminMenuEntries(sitebrushContextMenuWasOpenedByMouse(browserEvent))`, `buildSitebrushAdminMenuEntries(false)`, `closestSitebrushEventElement(browserEvent, "[data-sitebrush-owned]")`} {
+	for _, expectedFragment := range []string{`window.location.href = targetHref;`, `closestSitebrushEventElement(browserEvent, "#SiteBrushMenuBox")`, `function closeSitebrushMenu()`, `z-index:2147483647`, `closeSitebrushMenu();`, `data-sitebrush-owned`, `sitebrushContextMenuShadowCSS`, `attachShadow({mode: "open"})`, `menuRoot.appendChild(menuStyleElement)`, `.SiteBrushContextMenuLink:link`, `.SiteBrushContextMenuLink:visited`, `window.addEventListener("contextmenu", onContextMenuOpen, {capture: true, passive: false})`, `installSitebrushLongPressMenu`, `document.addEventListener("pointerdown", startLongPress`, `document.addEventListener("touchstart"`, `positionSitebrushMenuBox(menuBoxElement, menuPoint)`, `max-height:calc(100vh - 16px)`, `@media (pointer: coarse), (max-width: 820px)`, `function openPasswordProtectionDialog`, `function openMovePageDialog`, `modalElement.action = currentPagePath + "?move"`, `csrfInput.value = mutationCSRFToken`, `SiteBrushPasswordInput`, `buildSitebrushAdminMenuEntries(sitebrushContextMenuWasOpenedByMouse(browserEvent))`, `buildSitebrushAdminMenuEntries(false)`, `closestSitebrushEventElement(browserEvent, "[data-sitebrush-owned]")`} {
 		if !strings.Contains(body, expectedFragment) {
 			t.Fatalf("context menu missing navigation guard %q in %s", expectedFragment, body)
 		}
@@ -39312,6 +39312,9 @@ process.stdout.write(JSON.stringify(responses));`)
 		if fixture.Revision {
 			expected = append(expected, "delete")
 		}
+		if !fixture.Frozen {
+			expected = append(expected, "move")
+		}
 		expected = append(expected, "?revisions")
 		if fixture.Frozen {
 			expected = append(expected, "publish", "unfreeze")
@@ -39379,9 +39382,66 @@ process.stdout.write(JSON.stringify(responses));`)
 			t.Fatal("browser menu hint behavior changed")
 		}
 	}
+	root := buildContextMenuScript(true, true, false, false, true, "/", "example.org", 7, 3, "", "menu-csrf", translationsForLanguageCode("en"))
+	if strings.Contains(root, "data-sitebrush-action='move'") {
+		t.Fatal("root page received the move action")
+	}
 	guest := buildContextMenuScript(false, false, false, false, false, "/docs/current", "example.org", 0, 0, "", "", translationsForLanguageCode("en"))
-	if strings.Contains(guest, "buildSitebrushAdminMenuEntries") || strings.Contains(guest, "data-sitebrush-action='copy_site'") {
+	if strings.Contains(guest, "buildSitebrushAdminMenuEntries") || strings.Contains(guest, "data-sitebrush-action='copy_site'") || strings.Contains(guest, "data-sitebrush-action='move'") {
 		t.Fatal("guest received administrator actions")
+	}
+}
+
+func TestMovePageDialogSubmitsDestinationAndCSRF(t *testing.T) {
+	script := buildContextMenuScript(true, true, false, false, true, "/family", "example.org", 7, 3, "", "move-csrf", translationsForLanguageCode("en"))
+	start := strings.Index(script, "function openMovePageDialog()")
+	if start < 0 {
+		t.Fatal("move dialog not found")
+	}
+	end := strings.Index(script[start:], "function randomSitebrushToken()")
+	if end < 0 {
+		t.Fatal("move dialog boundary not found")
+	}
+	command := exec.Command("node", "-e", `
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+function element(tag) {
+ return {tag, children: [], events: {}, appendChild(child) {this.children.push(child);},
+  setAttribute(name, value) {this[name] = value;}, addEventListener(name, callback) {this.events[name] = callback;},
+  remove() {this.removed = true;}, focus() {this.focused = true;}, select() {this.selected = true;}};
+}
+const body = element("body");
+const open = new Function("document", "window", "closeSitebrushMenu", "appendConfirmationIcon", "currentPagePath", "mutationCSRFToken", "confirmNoLabel", fs.readFileSync(0,"utf8") + "\nreturn openMovePageDialog;")({body,createElement:element},{setTimeout(callback){callback();}},()=>{},()=>{},"/family","move-csrf","No");
+open();
+const overlay = body.children[0];
+const [form] = overlay.children;
+const [label, destination, csrf, actions] = form.children;
+const [confirm, cancel] = actions.children;
+assert.equal(form.method, "post");
+assert.equal(form.action, "/family?move");
+assert.equal(destination.name, "destination");
+assert.equal(destination.value, "/family");
+assert.equal(csrf.name, "account_csrf");
+assert.equal(csrf.value, "move-csrf");
+assert.equal(confirm.type, "submit");
+assert.equal(confirm.disabled, true);
+assert.equal(destination.focused, true);
+let prevented = false;
+form.events.submit({preventDefault(){prevented=true;}});
+assert.equal(prevented, true);
+destination.value = "/health";
+destination.events.input();
+assert.equal(confirm.disabled, false);
+prevented = false;
+form.events.submit({preventDefault(){prevented=true;}});
+assert.equal(prevented, false);
+assert.equal(confirm.disabled, true);
+cancel.events.click();
+assert.equal(overlay.removed, true);
+`)
+	command.Stdin = strings.NewReader(script[start : start+end])
+	if output, err := command.CombinedOutput(); err != nil {
+		t.Fatalf("move dialog JavaScript: %v: %s", err, output)
 	}
 }
 
@@ -40266,7 +40326,7 @@ func TestMovePageTreePreservesHistoryProtectionAndAliases(t *testing.T) {
 	if err := db.QueryRow(`SELECT protected_page_path FROM file_access_rules WHERE domain=? AND file_name='photo.png'`, domain).Scan(&binding); err != nil || binding != current+"/natalia" {
 		t.Fatalf("file password binding = %s: %v", binding, err)
 	}
-	for _, pair := range []struct{ path, password string }{{current, "family-password"}, {current+"/natalia", "nested-password"}} {
+	for _, pair := range []struct{ path, password string }{{current, "family-password"}, {current + "/natalia", "nested-password"}} {
 		rule, found := application.pagePasswordRuleFromPrefixFile(domain, pair.path)
 		if !found || !dirprotect.Matches(rule.PasswordHash, pair.password) {
 			t.Fatalf("protection lost at %s", pair.path)
@@ -40387,7 +40447,7 @@ func TestProtectedAssetDirectUnlockAndSharedSectionCookie(t *testing.T) {
 		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		return r
 	}
-	asset := "/p/"+filename
+	asset := "/p/" + filename
 	locked := httptest.NewRecorder()
 	application.serveAssetFile(locked, request(http.MethodGet, asset, nil), domain, filename)
 	if locked.Code != 401 || !strings.Contains(locked.Body.String(), "page_password_unlock") || !strings.Contains(locked.Body.String(), `name="password"`) || strings.Contains(locked.Body.String(), "private image bytes") {
@@ -40424,7 +40484,7 @@ func TestProtectedAssetDirectUnlockAndSharedSectionCookie(t *testing.T) {
 	if !found {
 		t.Fatal("missing rule")
 	}
-	for _, target := range []string{asset, "/localhost"+asset} {
+	for _, target := range []string{asset, "/localhost" + asset} {
 		open := request(http.MethodGet, target, nil)
 		open.AddCookie(newPagePasswordTestCookie(rule, open, time.Now()))
 		opened := httptest.NewRecorder()

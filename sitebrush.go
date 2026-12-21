@@ -24361,8 +24361,8 @@ func validatePageMove(source, destination string) error {
 
 type pageMoveFileBackup struct {
 	filename string
-	content []byte
-	existed bool
+	content  []byte
+	existed  bool
 }
 
 type pageMoveProtection struct {
@@ -24633,7 +24633,7 @@ func (a *App) movePageTree(ctx context.Context, domain, source, destination stri
 		}
 		for _, relation := range relations {
 			column := relation.column
-			query := `UPDATE `+relation.table+` SET `+column+`=? || substr(`+column+`,length(?)+1) WHERE domain=? AND (`+column+`=? OR substr(`+column+`,1,length(?)+1)=? || '/')`
+			query := `UPDATE ` + relation.table + ` SET ` + column + `=? || substr(` + column + `,length(?)+1) WHERE domain=? AND (` + column + `=? OR substr(` + column + `,1,length(?)+1)=? || '/')`
 			if _, err := tx.ExecContext(ctx, query, destination, source, domain, source, source, source); err != nil {
 				return err
 			}
@@ -24761,7 +24761,7 @@ func (a *App) movePageAction(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), status)
 		return
 	}
-	httpsecurity.RedirectLocal(w, r, (&url.URL{Path:destination}).EscapedPath(), http.StatusSeeOther)
+	httpsecurity.RedirectLocal(w, r, (&url.URL{Path: destination}).EscapedPath(), http.StatusSeeOther)
 }
 
 func (a *App) savePage(w http.ResponseWriter, r *http.Request) {
@@ -51023,6 +51023,11 @@ func buildContextMenuScript(isAdmin bool, isServerManager bool, isFrozen bool, p
 		if revisionID > 0 {
 			deleteActionEntry = "<li class='SiteBrushContextMenu'><button type='button' data-sitebrush-action='delete' class='SiteBrushContextMenuLink SiteBrushContextMenuButton'><img src='/p/static/cross.png' class='SiteBrushMenuIcon' alt=''>" + deleteLabel + "</button></li>"
 		}
+		moveLabel := template.JSEscapeString(translationOrDefault(translations, "menu_move", "Move page and subpages"))
+		moveActionEntry := ""
+		if !isFrozen && pagePath != "/" {
+			moveActionEntry = "<li class='SiteBrushContextMenu'><button type='button' data-sitebrush-action='move' class='SiteBrushContextMenuLink SiteBrushContextMenuButton'><img src='/p/static/tree.png' class='SiteBrushMenuIcon' alt=''>" + moveLabel + "</button></li>"
+		}
 		freezeActionEntry := "<li class='SiteBrushContextMenu SiteBrushSeparatedMenuItem'><button type='button' data-sitebrush-action='freeze' class='SiteBrushContextMenuLink SiteBrushContextMenuButton'><img src='/p/static/freeze.png' class='SiteBrushMenuIcon' alt=''>" + freezeLabel + "</button></li>"
 		if isFrozen {
 			freezeActionEntry = "<li class='SiteBrushContextMenu SiteBrushSeparatedMenuItem'><button type='button' data-sitebrush-action='publish' class='SiteBrushContextMenuLink SiteBrushContextMenuButton'><img src='/p/static/publish.png' class='SiteBrushMenuIcon' alt=''>" + publishLabel + "</button></li>"
@@ -51262,6 +51267,80 @@ func buildContextMenuScript(isAdmin bool, isServerManager bool, isFrozen bool, p
       passwordInputElement.focus();
     }, 0);
   }
+  function openMovePageDialog() {
+    closeSitebrushMenu();
+    const overlayElement = document.createElement("div");
+    overlayElement.className = "SiteBrushConfirmOverlay";
+    const modalElement = document.createElement("form");
+    modalElement.className = "SiteBrushConfirmModal SiteBrushPasswordModal";
+    modalElement.setAttribute("data-sitebrush-owned", "true");
+    modalElement.method = "post";
+    modalElement.action = currentPagePath + "?move";
+    modalElement.setAttribute("role", "dialog");
+    modalElement.setAttribute("aria-modal", "true");
+    modalElement.setAttribute("aria-label", "` + moveLabel + `");
+    appendConfirmationIcon(modalElement, "tree");
+    const labelElement = document.createElement("p");
+    labelElement.className = "SiteBrushConfirmText";
+    labelElement.textContent = "` + template.JSEscapeString(translationOrDefault(translations, "move_page_prompt", "New address for this page and all nested pages:")) + `";
+    const destinationInput = document.createElement("input");
+    destinationInput.type = "text";
+    destinationInput.name = "destination";
+    destinationInput.value = currentPagePath;
+    destinationInput.className = "SiteBrushPasswordInput";
+    destinationInput.required = true;
+    destinationInput.autocomplete = "off";
+    destinationInput.setAttribute("aria-label", labelElement.textContent);
+    const csrfInput = document.createElement("input");
+    csrfInput.type = "hidden";
+    csrfInput.name = "account_csrf";
+    csrfInput.value = mutationCSRFToken;
+    const actionRowElement = document.createElement("div");
+    actionRowElement.className = "SiteBrushConfirmActions";
+    const confirmButtonElement = document.createElement("button");
+    confirmButtonElement.type = "submit";
+    confirmButtonElement.className = "SiteBrushConfirmButton";
+    confirmButtonElement.textContent = "` + moveLabel + `";
+    const cancelButtonElement = document.createElement("button");
+    cancelButtonElement.type = "button";
+    cancelButtonElement.className = "SiteBrushCancelButton";
+    cancelButtonElement.textContent = confirmNoLabel;
+    actionRowElement.appendChild(confirmButtonElement);
+    actionRowElement.appendChild(cancelButtonElement);
+    modalElement.appendChild(labelElement);
+    modalElement.appendChild(destinationInput);
+    modalElement.appendChild(csrfInput);
+    modalElement.appendChild(actionRowElement);
+    overlayElement.appendChild(modalElement);
+    (document.body || document.documentElement).appendChild(overlayElement);
+    function closeDialog() { overlayElement.remove(); }
+    function updateMoveDestination() {
+      const destination = destinationInput.value.trim();
+      confirmButtonElement.disabled = !destination || destination === currentPagePath;
+    }
+    updateMoveDestination();
+    destinationInput.addEventListener("input", updateMoveDestination);
+    modalElement.addEventListener("submit", function validateMoveDestination(browserEvent) {
+      updateMoveDestination();
+      if (confirmButtonElement.disabled) {
+        browserEvent.preventDefault();
+        destinationInput.focus();
+        return;
+      }
+      confirmButtonElement.disabled = true;
+    });
+    cancelButtonElement.addEventListener("click", closeDialog);
+    modalElement.addEventListener("keydown", function onMoveKeyDown(browserEvent) {
+      if (browserEvent.key === "Escape") {
+        browserEvent.preventDefault();
+        closeDialog();
+      }
+    });
+    window.setTimeout(function focusMoveInput() {
+      destinationInput.focus();
+      destinationInput.select();
+    }, 0);
+  }
   function randomSitebrushToken() {
     return Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 12);
   }
@@ -51426,19 +51505,7 @@ func buildContextMenuScript(isAdmin bool, isServerManager bool, isFrozen bool, p
       return;
     }
     if (actionName === "move") {
-      closeSitebrushMenu();
-      const destination = window.prompt("` + template.JSEscapeString(translationOrDefault(translations, "move_page_prompt", "New address for this page and all nested pages:")) + `", currentPagePath);
-      if (!destination || destination === currentPagePath) return;
-      const form = document.createElement("form");
-      form.method = "post";
-      form.action = currentPagePath + "?move";
-      for (const [name, value] of [["destination", destination], ["account_csrf", mutationCSRFToken]]) {
-        const input = document.createElement("input");
-        input.type = "hidden"; input.name = name; input.value = value;
-        form.appendChild(input);
-      }
-      document.body.appendChild(form);
-      form.submit();
+      openMovePageDialog();
       return;
     }
     if (actionName === "protect_password") {
@@ -51543,7 +51610,7 @@ func buildContextMenuScript(isAdmin bool, isServerManager bool, isFrozen bool, p
       "<li class='SiteBrushContextMenu'><a href='?text' class='SiteBrushContextMenuLink'><img src='/p/static/pencil-text.png' class='SiteBrushMenuIcon' alt=''>" + "` + textEditLabel + `" + "</a></li>",
       "<li class='SiteBrushContextMenu'><a href='/?mcp' class='SiteBrushContextMenuLink'><img src='/p/static/ai-assistant.svg' class='SiteBrushMenuIcon' alt=''>" + "` + connectAILabel + `" + "</a></li>",
       "` + deleteActionEntry + `",
-      ...(!isDomainFrozen && currentPagePath !== "/" ? ["<li class='SiteBrushContextMenu'><button type='button' data-sitebrush-action='move' class='SiteBrushContextMenuLink SiteBrushContextMenuButton'>` + template.JSEscapeString(translationOrDefault(translations, "menu_move", "Move page and subpages")) + `</button></li>"] : []),
+      "` + moveActionEntry + `",
       "<li class='SiteBrushContextMenu'><a href='?revisions' class='SiteBrushContextMenuLink'><img src='/p/static/revisions.png' class='SiteBrushMenuIcon' alt=''>" + "` + revisionsLabel + `" + "</a></li>",
       "` + freezeActionEntry + `",
       "` + passwordActionEntry + `",
