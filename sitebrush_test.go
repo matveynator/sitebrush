@@ -40423,6 +40423,167 @@ func TestMovePageTreePartitionedOwners(t *testing.T) {
 	}
 }
 
+// A rejected edit must not consume the old address, even when its tree and
+// private-file bindings are spread across content and control owners.
+func TestRenamePageSaveRollsBackTreeAndAllowsRetry(t *testing.T) {
+	for _, partitioned := range []bool{false, true} {
+		t.Run(fmt.Sprintf("partitioned=%t", partitioned), func(t *testing.T) {
+			var application *App
+			domain := "localhost"
+			if partitioned {
+				application = newPartitionedTestApplication(t)
+				domain = "rename-save.example.org"
+				if err := application.createManagedSite(context.Background(), domain, "owner@example.org", "test", 8<<20); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				application, _ = newTestApplication(t)
+			}
+			ctx := contextWithDomain(context.Background(), domain)
+			const before = `<section class="SiteBrush-Template shared"><p>Old</p></section>`
+			after := strings.Replace(before, "Old", strings.Repeat("new content ", 512), 1)
+			for _, pagePath := range []string{"/original", "/original/child", "/z-related"} {
+				if err := application.persistFinalPageSave(ctx, domain, pagePath, pagePath, pagePath, before); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := application.movePageTree(ctx, domain, "/original", "/family"); err != nil {
+				t.Fatal(err)
+			}
+			for _, pagePath := range []string{"/family", "/family/child"} {
+				if err := application.setPagePasswordRule(ctx, domain, pagePath, "secret"+pagePath); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := application.setFilePasswordAccess(ctx, domain, []string{"photo.png"}, "page_password", "/family/child"); err != nil {
+				t.Fatal(err)
+			}
+			var revisionID int
+			if err := application.db.QueryRowContext(ctx, `SELECT id FROM revisions WHERE domain=? AND page_path='/family/child'`, domain).Scan(&revisionID); err != nil {
+				t.Fatal(err)
+			}
+			originalPage, err := application.readAIPage(ctx, domain, "/family")
+			if err != nil {
+				t.Fatal(err)
+			}
+			options := pageSaveOptions{
+				prepared:        &aieditor.PreparedPage{Existed: true, PreviousHTML: originalPage.HTML, HTML: after},
+				expectedVersion: originalPage.Version, strictVersion: true,
+			}
+			save := func() error {
+				return application.persistPageSave(ctx, domain, "/family", "/health", "Health", after, options)
+			}
+			assertTree := func(current string, moved bool) {
+				t.Helper()
+				absent := "/health"
+				if moved {
+					absent = "/family"
+				}
+				for _, suffix := range []string{"", "/child"} {
+					want := before
+					if moved {
+						want = after
+					}
+					for _, table := range []string{"pages", "published_pages"} {
+						var html string
+						if err := application.db.QueryRowContext(ctx, `SELECT html FROM `+table+` WHERE domain=? AND path=?`, domain, current+suffix).Scan(&html); err != nil || html != want {
+							t.Fatalf("%s %s: content not preserved; error=%v", table, current+suffix, err)
+						}
+						if err := application.db.QueryRowContext(ctx, `SELECT html FROM `+table+` WHERE domain=? AND path=?`, domain, absent+suffix).Scan(&html); !errors.Is(err, sql.ErrNoRows) {
+							t.Fatalf("%s contains unexpected %s: %v", table, absent+suffix, err)
+						}
+					}
+					staticPath := filepath.Join(application.domainStaticDir(domain), staticRelativePathForPage(current+suffix))
+					if bytes, err := application.readFileInsideStorage(staticPath); err != nil || string(bytes) != want {
+						t.Fatalf("static content not preserved at %s: %v", current+suffix, err)
+					}
+					if application.publishedStaticPageExists(domain, absent+suffix) {
+						t.Fatalf("unexpected static page at %s", absent+suffix)
+					}
+					for _, ruleLookup := range []func(string) (PagePasswordRule, bool){
+						func(path string) (PagePasswordRule, bool) {
+							return application.pagePasswordRuleForPath(ctx, domain, path)
+						},
+						func(path string) (PagePasswordRule, bool) {
+							return application.pagePasswordRuleFromPrefixFile(domain, path)
+						},
+					} {
+						rule, found := ruleLookup(current + suffix)
+						if !found || !dirprotect.Matches(rule.PasswordHash, "secret/family"+suffix) {
+							t.Fatalf("password protection lost at %s", current+suffix)
+						}
+						if _, found := ruleLookup(absent + suffix); found {
+							t.Fatalf("unexpected password protection at %s", absent+suffix)
+						}
+					}
+					if target := application.resolvedPageRedirectPath(ctx, domain, "/original"+suffix); target != current+suffix {
+						t.Fatalf("historical alias target = %q, want %q", target, current+suffix)
+					}
+					wantAlias := ""
+					if moved {
+						wantAlias = current + suffix
+					}
+					if target := application.resolvedPageRedirectPath(ctx, domain, absent+suffix); target != wantAlias {
+						t.Fatalf("unexpected alias %s to %q", absent+suffix, target)
+					}
+					if target := application.resolvedPageRedirectPath(ctx, domain, current+suffix); target != "" {
+						t.Fatalf("live page %s redirects to %q", current+suffix, target)
+					}
+				}
+				var revisionPath, binding string
+				if err := application.db.QueryRowContext(ctx, `SELECT page_path FROM revisions WHERE domain=? AND id=?`, domain, revisionID).Scan(&revisionPath); err != nil || revisionPath != current+"/child" {
+					t.Fatalf("original revision moved incorrectly: %q, %v", revisionPath, err)
+				}
+				if err := application.db.QueryRowContext(ctx, `SELECT protected_page_path FROM file_access_rules WHERE domain=? AND file_name='photo.png'`, domainStorageName(domain)).Scan(&binding); err != nil || binding != current+"/child" {
+					t.Fatalf("file binding moved incorrectly: %q, %v", binding, err)
+				}
+				if !moved {
+					page, err := application.readAIPage(ctx, domain, current)
+					if err != nil || page.Version != originalPage.Version {
+						t.Fatalf("failed save modified the original revision: %v", err)
+					}
+				}
+			}
+			if err := application.initializeRegistrationQuota(ctx, domain, 1024); err != nil {
+				t.Fatal(err)
+			}
+			usageBefore := application.domainStorageUsage(ctx, domain)
+			if err := save(); err == nil || !strings.Contains(err.Error(), "storage limit reached") {
+				t.Fatalf("rename save must fail at the quota check: %v", err)
+			}
+			assertTree("/family", false)
+			if usage := application.storedDomainStorageUsage(ctx, domain); usage != usageBefore {
+				t.Fatalf("failed rename changed quota usage: before=%+v after=%+v", usageBefore, usage)
+			}
+			if err := application.initializeRegistrationQuota(ctx, domain, 8<<20); err != nil {
+				t.Fatal(err)
+			}
+			// The template save writes the moved page(s) before the related
+			// page. Make that last publication unreadable to exercise the
+			// second layer of filesystem rollback, after the quota check.
+			blocked := filepath.Join(application.domainStaticDir(domain), staticRelativePathForPage("/z-related"))
+			if err := application.removeInsideStorage(blocked); err != nil {
+				t.Fatal(err)
+			}
+			if err := application.mkdirAllInsideStorage(blocked, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := save(); err == nil || strings.Contains(err.Error(), "storage limit reached") {
+				t.Fatalf("rename save must fail at publication: %v", err)
+			}
+			assertTree("/family", false)
+			if err := application.removeInsideStorage(blocked); err != nil {
+				t.Fatal(err)
+			}
+			application.writePublishedStaticHTML(domain, "/z-related", before)
+			if err := save(); err != nil {
+				t.Fatalf("same rename and content should succeed after the failure is repaired: %v", err)
+			}
+			assertTree("/health", true)
+		})
+	}
+}
+
 func TestProtectedAssetDirectUnlockAndSharedSectionCookie(t *testing.T) {
 	application, db := newTestApplication(t)
 	const domain = "localhost"

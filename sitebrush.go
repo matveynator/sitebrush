@@ -24486,14 +24486,26 @@ func (a *App) writeMovePasswordPrefixes(ctx context.Context, db sqlExecutor, dom
 // The content owner changes existing rows and revision IDs, and moves their
 // static representations. Neither HTML nor the revision history is duplicated.
 func (a *App) movePageTree(ctx context.Context, domain, source, destination string, expectedVersions ...string) error {
-	if err := validatePageMove(source, destination); err != nil {
-		return err
-	}
-	ctx = contextWithDomain(ctx, domain)
 	expectedVersion := ""
 	if len(expectedVersions) != 0 {
 		expectedVersion = expectedVersions[0]
 	}
+	return a.movePageTreeWithSave(ctx, domain, source, destination, expectedVersion, nil)
+}
+
+// A rename submitted by the editor also changes the document. These synchronous
+// SQL callbacks are loaned to the same content owner as the tree move. The save
+// finish callback returns whether filesystem compensation failed.
+type pageMoveSave struct {
+	write  func(*sql.Tx) error
+	finish func(error) bool
+}
+
+func (a *App) movePageTreeWithSave(ctx context.Context, domain, source, destination, expectedVersion string, save *pageMoveSave) error {
+	if err := validatePageMove(source, destination); err != nil {
+		return err
+	}
+	ctx = contextWithDomain(ctx, domain)
 	if err := a.publicPublicationRequest("protect", domain); err != nil {
 		return err
 	}
@@ -24642,13 +24654,23 @@ func (a *App) movePageTree(ctx context.Context, domain, source, destination stri
 			return err
 		}
 		if !partitioned {
-			return finishPageMoveProtection(ctx, tx, domain, source, destination)
+			if err := finishPageMoveProtection(ctx, tx, domain, source, destination); err != nil {
+				return err
+			}
+		}
+		if save != nil {
+			return save.write(tx)
 		}
 		return nil
 	}
 	runContent := func() error {
 		return a.siteContentTransaction(ctx, moveContent, func(err error) {
 			committed = err == nil
+			// The save overwrites the moved static files. Undo those writes
+			// before restoring the original tree, still in the owner's turn.
+			if save != nil && save.finish(err) {
+				rollbackFailed = true
+			}
 			if err != nil {
 				for i := len(backups) - 1; i >= 0; i-- {
 					backup := backups[i]
@@ -24697,10 +24719,13 @@ func (a *App) movePageTree(ctx context.Context, domain, source, destination stri
 				if err := a.writeMovePasswordPrefixes(ctx, tx, domain); err != nil {
 					return err
 				}
-				if err := runContent(); err != nil {
+				// Do the fallible control SQL before the content transaction.
+				// It stays uncommitted until the content owner succeeds; the
+				// prefix file still guards both paths throughout the move.
+				if err := finishPageMoveProtection(ctx, tx, domain, source, destination); err != nil {
 					return err
 				}
-				return finishPageMoveProtection(ctx, tx, domain, source, destination)
+				return runContent()
 			})
 		}
 	} else {
@@ -24836,26 +24861,28 @@ func (a *App) persistFinalPageSave(ctx context.Context, domain, previousPath, pa
 }
 
 func (a *App) persistPageSave(ctx context.Context, domain, previousPath, pagePath, title, savedHTML string, options pageSaveOptions) error {
-	if previousPath != pagePath {
-		if err := a.movePageTree(ctx, domain, previousPath, pagePath); err != nil {
+	moving := previousPath != pagePath
+	frozenState := 0
+	if moving {
+		if err := validatePageMove(previousPath, pagePath); err != nil {
 			return err
 		}
-		previousPath = pagePath
-	}
-	frozenState := 0
-	frozenRows, freezeErr := a.db.QueryContext(ctx, `SELECT is_frozen FROM domain_states WHERE domain=?`, domain)
-	if freezeErr != nil {
-		return freezeErr
-	}
-	if frozenRows.Next() {
-		freezeErr = frozenRows.Scan(&frozenState)
-	}
-	if freezeErr == nil {
-		freezeErr = frozenRows.Err()
-	}
-	frozenRows.Close()
-	if freezeErr != nil {
-		return freezeErr
+		// The move checks the unfrozen state at the control owner boundary.
+	} else {
+		frozenRows, freezeErr := a.db.QueryContext(ctx, `SELECT is_frozen FROM domain_states WHERE domain=?`, domain)
+		if freezeErr != nil {
+			return freezeErr
+		}
+		if frozenRows.Next() {
+			freezeErr = frozenRows.Scan(&frozenState)
+		}
+		if freezeErr == nil {
+			freezeErr = frozenRows.Err()
+		}
+		frozenRows.Close()
+		if freezeErr != nil {
+			return freezeErr
+		}
 	}
 
 	a.ensureDomainStorageUsageRow(ctx, domain)
@@ -24872,7 +24899,7 @@ func (a *App) persistPageSave(ctx context.Context, domain, previousPath, pagePat
 	backups := []publishedFileBackup{}
 	createdAssets := []string{}
 	publicationChanges := []browserstats.PageChange{}
-	err := a.siteContentTransaction(ctx, func(transaction *sql.Tx) error {
+	writeSave := func(transaction *sql.Tx) error {
 		if _, err := transaction.Exec(`DELETE FROM site_hidden_assets WHERE domain=? AND tree='page' AND path=?`, domain, pagePath); err != nil {
 			return err
 		}
@@ -24890,7 +24917,7 @@ func (a *App) persistPageSave(ctx context.Context, domain, previousPath, pagePat
 				pageRows.Close()
 				return err
 			}
-			if page.path == previousPath {
+			if page.path == pagePath {
 				previousHTML = page.html
 				previousFound = true
 			}
@@ -24942,7 +24969,7 @@ func (a *App) persistPageSave(ctx context.Context, domain, previousPath, pagePat
 				}
 				for _, previousPage := range previousPages {
 					if previousPage.path == pagePath {
-						currentVersion = aiPageVersion(aiPageView{Path: pagePath, Title: previousPage.title, HTML: previousPage.html, Published: previousPage.published, PendingDelete: pendingDeletion != 0, RevisionState: revisionState}, currentVersion)
+						currentVersion = aiPageVersion(aiPageView{Path: previousPath, Title: previousPage.title, HTML: previousPage.html, Published: previousPage.published, PendingDelete: pendingDeletion != 0, RevisionState: revisionState}, currentVersion)
 						break
 					}
 				}
@@ -25094,20 +25121,24 @@ func (a *App) persistPageSave(ctx context.Context, domain, previousPath, pagePat
 			}
 		}
 		return nil
-	}, func(saveErr error) {
+	}
+	finishSave := func(saveErr error) bool {
 		if saveErr != nil {
+			rollbackFailed := false
 			for index := len(backups) - 1; index >= 0; index-- {
 				backup := backups[index]
-				if backup.existed {
-					_ = a.writeAtomicStorageFile(backup.path, backup.content)
-				} else {
-					_ = a.removeInsideStorage(backup.path)
+				if err := a.rollbackStorageFile(backup.path, backup.content, backup.existed); err != nil {
+					rollbackFailed = true
+					log.Printf("SAVE static rollback failed: %v", err)
 				}
 			}
 			for _, filename := range createdAssets {
-				_ = a.removeInsideStorage(filename)
+				if err := a.rollbackStorageFile(filename, nil, false); err != nil {
+					rollbackFailed = true
+					log.Printf("SAVE asset rollback failed: %v", err)
+				}
 			}
-			return
+			return rollbackFailed
 		}
 		if a.browserAnalytics != nil {
 			for _, change := range publicationChanges {
@@ -25118,7 +25149,14 @@ func (a *App) persistPageSave(ctx context.Context, domain, previousPath, pagePat
 				}
 			}
 		}
-	})
+		return false
+	}
+	var err error
+	if moving {
+		err = a.movePageTreeWithSave(ctx, domain, previousPath, pagePath, "", &pageMoveSave{write: writeSave, finish: finishSave})
+	} else {
+		err = a.siteContentTransaction(ctx, writeSave, func(err error) { finishSave(err) })
+	}
 	if err == nil {
 		a.reportHostingSnapshotAsync(ctx)
 	}
