@@ -20184,10 +20184,6 @@ func writeAIResult(w http.ResponseWriter, result aieditor.Result, resultErr erro
 		if strings.Contains(strings.ToLower(resultErr.Error()), "not found") {
 			status = http.StatusNotFound
 		}
-		var resourceErr pageResourceSaveError
-		if errors.As(resultErr, &resourceErr) {
-			status = http.StatusUnprocessableEntity
-		}
 		if strings.Contains(resultErr.Error(), "storage limit") {
 			status = http.StatusInsufficientStorage
 		}
@@ -24751,16 +24747,20 @@ func (a *App) movePageTreeWithSave(ctx context.Context, domain, source, destinat
 	}
 	if err != nil && prepared && !committed && !rollbackFailed {
 		// If another writer has changed a copied rule, do not erase it.
-		_ = a.accountTransaction(context.WithoutCancel(ctx), func(tx *sql.Tx) error {
+		if restoreErr := a.accountTransaction(context.WithoutCancel(ctx), func(tx *sql.Tx) error {
 			for _, rule := range plan.added {
 				if _, err := tx.Exec(`DELETE FROM page_password_rules WHERE domain=? AND path=? AND password_hash=?`, domain, rule.Path, rule.PasswordHash); err != nil {
 					return err
 				}
 			}
 			return nil
-		})
+		}); restoreErr != nil {
+			rollbackFailed = true
+			err = errors.Join(err, restoreErr)
+		}
 	}
 	if rollbackFailed {
+		err = errors.Join(err, errPageSaveRecovery)
 		if guardErr := a.accountTransaction(context.WithoutCancel(ctx), func(tx *sql.Tx) error {
 			for _, rule := range plan.added {
 				now := time.Now().UTC().Format(time.RFC3339)
@@ -24775,8 +24775,9 @@ func (a *App) movePageTreeWithSave(ctx context.Context, domain, source, destinat
 	} else {
 		if prefixErr := a.accountTransaction(context.WithoutCancel(ctx), func(tx *sql.Tx) error {
 			return a.writeMovePasswordPrefixes(context.WithoutCancel(ctx), tx, domain)
-		}); prefixErr != nil && err == nil {
-			err = prefixErr
+		}); prefixErr != nil {
+			rollbackFailed = true
+			err = errors.Join(err, errPageSaveRecovery, prefixErr)
 		}
 	}
 	return err
@@ -24843,10 +24844,6 @@ func (a *App) savePage(w http.ResponseWriter, r *http.Request) {
 		sitebrushTemplateProgress.Publish(progressToken, templatePropagationProgressEvent{Stage: "error", Domain: domain, Path: pagePath, Error: saveErr.Error(), Done: true})
 		sitebrushTemplateProgress.Finish(progressToken)
 		status := http.StatusInternalServerError
-		var resourceErr pageResourceSaveError
-		if errors.As(saveErr, &resourceErr) {
-			status = http.StatusUnprocessableEntity
-		}
 		if errors.Is(saveErr, aieditor.ErrVersionConflict) || strings.Contains(saveErr.Error(), "conflicting copies") {
 			status = http.StatusConflict
 		}
@@ -24879,6 +24876,23 @@ func (a *App) persistFinalPageSave(ctx context.Context, domain, previousPath, pa
 }
 
 func (a *App) persistPageSave(ctx context.Context, domain, previousPath, pagePath, title, savedHTML string, options pageSaveOptions) error {
+	err := a.commitPageSave(ctx, domain, previousPath, pagePath, title, savedHTML, options)
+	if !errors.Is(err, errOptionalPageAssets) || errors.Is(err, errPageSaveRecovery) || options.prepared == nil || ctx.Err() != nil {
+		return err
+	}
+	// The failed transaction restored publication and removed any installed assets.
+	// Retry with the submitted HTML and recheck the same optimistic version.
+	prepared := *options.prepared
+	prepared.HTML = savedHTML
+	prepared.Assets = nil
+	options.prepared = &prepared
+	return a.commitPageSave(ctx, domain, previousPath, pagePath, title, savedHTML, options)
+}
+
+var errOptionalPageAssets = errors.New("could not store optional page assets")
+var errPageSaveRecovery = errors.New("page save rollback incomplete")
+
+func (a *App) commitPageSave(ctx context.Context, domain, previousPath, pagePath, title, savedHTML string, options pageSaveOptions) error {
 	moving := previousPath != pagePath
 	frozenState := 0
 	if moving {
@@ -24955,7 +24969,7 @@ func (a *App) persistPageSave(ctx context.Context, domain, previousPath, pagePat
 			savedHTML = prepared.HTML
 			filesToCreate, fileDelta, err = a.newPreparedPageAssets(domain, prepared.Assets)
 			if err != nil {
-				return err
+				return fmt.Errorf("%w: %w", errOptionalPageAssets, err)
 			}
 		}
 		pageExists := false
@@ -25100,11 +25114,14 @@ func (a *App) persistPageSave(ctx context.Context, domain, previousPath, pagePat
 			return err
 		}
 		if affected != 1 {
+			if options.prepared != nil && len(options.prepared.Assets) > 0 {
+				return errOptionalPageAssets
+			}
 			return errors.New("storage limit reached: imported pages exceed site quota")
 		}
 		if options.prepared != nil && len(options.prepared.Assets) != 0 {
 			if err := a.installPreparedPageAssets(ctx, transaction, domain, pagePath, now, options.prepared.Assets, filesToCreate, &createdAssets); err != nil {
-				return err
+				return fmt.Errorf("%w: %w", errOptionalPageAssets, err)
 			}
 		}
 		for _, finalPage := range finalPages {
@@ -25175,7 +25192,11 @@ func (a *App) persistPageSave(ctx context.Context, domain, previousPath, pagePat
 	if moving {
 		err = a.movePageTreeWithSave(ctx, domain, previousPath, pagePath, "", &pageMoveSave{write: writeSave, finish: finishSave})
 	} else {
-		err = a.siteContentTransaction(ctx, writeSave, func(err error) { finishSave(err) })
+		var rollbackFailed bool
+		err = a.siteContentTransaction(ctx, writeSave, func(err error) { rollbackFailed = finishSave(err) })
+		if rollbackFailed {
+			err = errors.Join(err, errPageSaveRecovery)
+		}
 	}
 	if err == nil {
 		a.reportHostingSnapshotAsync(ctx)
@@ -29192,6 +29213,12 @@ func (spider *pageSpider) limitPersistentResourcesToImportedPages(pages []wholeS
 		if reachable[sourceURI] {
 			continue
 		}
+		if spider.externalResourcesOnly {
+			resource := spider.resources[sourceURI]
+			if resource == nil || resource.tempFilePath == "" {
+				continue
+			}
+		}
 		reachable[sourceURI] = true
 		for childURI := range spider.resourceReferences[sourceURI] {
 			queue = append(queue, childURI)
@@ -29299,14 +29326,6 @@ func rewriteImportedServiceLinks(pageHTML string, hasFavicon bool, manifestPath 
 	})
 }
 
-type pageResourceSaveError struct {
-	resource, reason string
-}
-
-func (err pageResourceSaveError) Error() string {
-	return fmt.Sprintf("could not localize external resource %s (%s)", err.resource, err.reason)
-}
-
 func (a *App) preparePageSave(r *http.Request, domain, previousPath, pagePath, source string) (*aieditor.PreparedPage, error) {
 	if pageContentKind(pagePath, source) != "html" {
 		return nil, nil
@@ -29329,7 +29348,11 @@ func (a *App) preparePageSave(r *http.Request, domain, previousPath, pagePath, s
 	}
 	spider := newPageSpider(domain, pageURL, grabResourceMaxDepth, a.grabTracker, "", grabSourceOptions{})
 	spider.currentPagePath = pagePath
-	spider.setContext(ctx)
+	// Give optional downloads one HTTP deadline for the entire page. The
+	// original request remains live for saving links after that deadline.
+	assetFetchContext, stopAssetFetch := context.WithTimeout(ctx, grabImportResourceTimeout)
+	defer stopAssetFetch()
+	spider.setContext(assetFetchContext)
 	spider.externalResourcesOnly = true
 	spider.storage = a
 	prepared.HTML = spider.grabberParser().RewriteTextReferences(source, pageURL.String(), 0)
@@ -29337,12 +29360,13 @@ func (a *App) preparePageSave(r *http.Request, domain, previousPath, pagePath, s
 		spider.cleanupStreamedFiles()
 		return nil, err
 	}
-	if spider.pageSaveResourceError != nil {
-		spider.cleanupStreamedFiles()
-		return nil, spider.pageSaveResourceError
-	}
+	spider.limitPersistentResourcesToImportedPages([]wholeSiteImportedPage{{LocalPath: pagePath}})
 	for _, resource := range spider.resources {
-		if resource == nil || !resource.persist || resource.assetPath == "" {
+		if resource == nil || resource.tempFilePath == "" {
+			continue
+		}
+		if !resource.persist {
+			_ = a.removeInsideStorage(resource.tempFilePath)
 			continue
 		}
 		prepared.Assets = append(prepared.Assets, aieditor.PageAsset{
@@ -53467,7 +53491,6 @@ type pageSpider struct {
 	selectedResourceURLs      map[string]struct{}
 	existingAssetPaths        map[string]struct{}
 	externalResourcesOnly     bool
-	pageSaveResourceError     error
 	publicAssetBasePath       string
 	documentURLRewriter       func(string) (string, bool)
 	tracker                   *grabProgressTracker
@@ -53728,9 +53751,6 @@ func (spider *pageSpider) fetchResource(rawURL string, baseURL *url.URL, depth i
 		return nil, errors.New("unsupported resource url")
 	}
 	if spider.externalResourcesOnly {
-		if spider.pageSaveResourceError != nil {
-			return nil, spider.pageSaveResourceError
-		}
 		if !spider.quotaBudgetKnown {
 			spider.quotaBudgetBytes, spider.quotaBudgetKnown = spider.storage.remainingImportResourceQuota(spider.context(), spider.domain)
 			spider.siteLimitBytes = spider.storage.storedDomainStorageUsage(spider.context(), spider.domain).LimitBytes
@@ -53791,7 +53811,10 @@ func (spider *pageSpider) fetchResource(rawURL string, baseURL *url.URL, depth i
 	defer idleTimer.Stop()
 	resetIdle := func() { idleTimer.Reset(45 * time.Second) }
 	// #nosec G704 -- RequirePublicURL validates the target; the transport pins public DNS and checks redirects.
-	request, _ := http.NewRequestWithContext(requestContext, http.MethodGet, normalizedURL, nil)
+	request, err := http.NewRequestWithContext(requestContext, http.MethodGet, normalizedURL, nil)
+	if err != nil {
+		return nil, err
+	}
 	applyGrabRequestHeaders(request, spider.sourceOptions)
 	largeResourceClient := *spider.client
 	largeResourceClient.Timeout = 0
@@ -53931,20 +53954,9 @@ func (spider *pageSpider) fetchResource(rawURL string, baseURL *url.URL, depth i
 	if spider.externalResourcesOnly && !streamBinary {
 		spider.resources[normalizedURL] = resource
 		spider.rewriteNestedResources(resource, depth+1, resourceContentType)
+		delete(spider.resources, normalizedURL)
 		resource.sizeBytes = int64(len(resource.content))
 		resource.assetPath = spider.assetPathFor(resource.content, normalizedURL, resourceContentType)
-	}
-	if err := spider.consumeImportQuota(resource); err != nil {
-		if streamBinary {
-			_ = spider.storage.removeInsideStorage(stream.Path)
-		}
-		spider.resources[normalizedURL] = &mirroredResource{url: normalizedURL, persist: persist}
-		spider.failedTotal++
-		spider.recordRetryableResource(normalizedURL, "site-quota", false)
-		spider.publishResourceProgress("error", normalizedURL, 0, 0, response.ContentLength)
-		return nil, err
-	}
-	if spider.externalResourcesOnly && !streamBinary {
 		directory, err := spider.storage.importStagingDirectory()
 		if err != nil {
 			return nil, err
@@ -53955,6 +53967,16 @@ func (spider *pageSpider) fetchResource(rawURL string, baseURL *url.URL, depth i
 		}
 		resource.tempFilePath = staged.Path
 		resource.content = nil
+	}
+	if err := spider.consumeImportQuota(resource); err != nil {
+		if resource.tempFilePath != "" {
+			_ = spider.storage.removeInsideStorage(resource.tempFilePath)
+		}
+		spider.resources[normalizedURL] = &mirroredResource{url: normalizedURL, persist: persist}
+		spider.failedTotal++
+		spider.recordRetryableResource(normalizedURL, "site-quota", false)
+		spider.publishResourceProgress("error", normalizedURL, 0, 0, response.ContentLength)
+		return nil, err
 	}
 	spider.resources[normalizedURL] = resource
 	spider.downloadedTotal++
@@ -54264,10 +54286,16 @@ func (spider *pageSpider) rewriteNestedResources(resource *mirroredResource, dep
 	}
 	rewritten := source
 	parser := spider.grabberParser()
-	if isHTML || isCSS {
-		rewritten = parser.RewriteTextReferences(source, resource.url, depth)
+	baseURL := resource.url
+	if spider.externalResourcesOnly && resource.resolvedURL != "" {
+		baseURL = resource.resolvedURL
+	}
+	if isCSS && spider.externalResourcesOnly {
+		rewritten = parser.RewriteStylesheetReferences(source, baseURL, depth)
+	} else if isHTML || isCSS {
+		rewritten = parser.RewriteTextReferences(source, baseURL, depth)
 	} else if isJS {
-		rewritten = parser.RewriteJavaScriptReferences(source, resource.url, depth)
+		rewritten = parser.RewriteJavaScriptReferences(source, baseURL, depth)
 	}
 	resource.content = []byte(rewritten)
 }
@@ -54471,7 +54499,6 @@ func (spider *pageSpider) rewriteOpenGraphReference(propertyName, rawRef string,
 		}
 		resource, fetchErr := spider.fetchResource(normalizedURL, baseURL, depth, true)
 		if fetchErr != nil || resource == nil || resource.assetPath == "" {
-			spider.notePageResourceFailure(normalizedURL, fetchErr)
 			return rawRef
 		}
 		return spider.absoluteImportedReference(crawler.NormalizeMirroredAssetReference(resource.assetPath))
@@ -54713,60 +54740,35 @@ func (spider *pageSpider) rewriteResourceReferenceForContext(rawRef string, base
 	}
 	normalizedURL, blocked := spider.normalizeURLForContext(reference, baseURL, referenceContext)
 	if blocked || normalizedURL == "" {
-		if spider.externalResourcesOnly {
-			if parsed, err := url.Parse(strings.TrimSpace(rawRef)); err == nil && parsed.Host != "" &&
-				(parsed.Scheme == "" || strings.EqualFold(parsed.Scheme, "http") || strings.EqualFold(parsed.Scheme, "https")) &&
-				!strings.EqualFold(parsed.Hostname(), spider.pageURL.Hostname()) {
-				spider.notePageResourceFailure(rawRef, errors.New("unsupported or unsafe URL"))
-			}
-		}
 		return rawRef
 	}
-	if spider.externalResourcesOnly && spider.isPageHostURL(normalizedURL) {
-		return rawRef
+	fallback := normalizedURL
+	fragment := ""
+	if spider.externalResourcesOnly {
+		if parsed, err := url.Parse(reference); err == nil && parsed.Fragment != "" {
+			fragment = "#" + parsed.EscapedFragment()
+		}
+		// A dependency inside a mirrored file still resolves against its remote
+		// origin when that dependency cannot be mirrored.
+		fallback += fragment
+		if spider.currentResourceURL == "" {
+			fallback = rawRef
+		}
+		if spider.isPageHostURL(normalizedURL) {
+			return fallback
+		}
 	}
 	if localReference, serviceDocument := spider.importedServiceReference(normalizedURL); serviceDocument {
 		return localReference
 	}
 	if !spider.shouldPersistResource(normalizedURL) {
-		return normalizedURL
+		return fallback
 	}
 	dependency, err := spider.fetchResource(normalizedURL, baseURL, depth, true)
 	if err != nil || dependency == nil || dependency.assetPath == "" {
-		spider.notePageResourceFailure(normalizedURL, err)
-		return normalizedURL
+		return fallback
 	}
-	localReference := crawler.NormalizeMirroredAssetReference(dependency.assetPath)
-	if spider.externalResourcesOnly {
-		if parsed, parseErr := url.Parse(reference); parseErr == nil && parsed.Fragment != "" {
-			localReference += "#" + parsed.EscapedFragment()
-		}
-	}
-	return localReference
-}
-
-func (spider *pageSpider) notePageResourceFailure(reference string, failure error) {
-	if !spider.externalResourcesOnly || spider.pageSaveResourceError != nil {
-		return
-	}
-	parsed, err := url.Parse(reference)
-	if err != nil {
-		return
-	}
-	reason := "download failed"
-	if failure != nil {
-		reason = crawler.ErrorReason(failure)
-		if strings.Contains(failure.Error(), "storage limit") {
-			reason = "storage limit reached"
-		} else if strings.Contains(failure.Error(), "unsupported") {
-			reason = "unsupported or unsafe URL"
-		} else if strings.Contains(failure.Error(), "cyclic external dependency") {
-			reason = "cyclic external dependency"
-		} else if reason == "error" {
-			reason = "download failed"
-		}
-	}
-	spider.pageSaveResourceError = pageResourceSaveError{resource: parsed.Hostname() + parsed.EscapedPath(), reason: reason}
+	return crawler.NormalizeMirroredAssetReference(dependency.assetPath) + fragment
 }
 
 func (spider *pageSpider) existingSavedAssetReference(rawRef string) bool {
