@@ -180,6 +180,7 @@ const sitebrushHTTPIdleTimeout = 65 * time.Second
 const sitebrushHTTPReadHeaderTimeout = 5 * time.Second
 const sitebrushHTTP10KeepAliveBufferLimit = 1024 * 1024
 const currentSiteDatabaseSchemaVersion = 17
+const siteSchema1036Version = 15
 const legacySiteDataSchemaVersion = 13
 const siteDatabaseStartupMigrationTimeout = 30 * time.Second
 const siteAliasIndexCacheTTL = 5 * time.Minute
@@ -13352,7 +13353,7 @@ func (a *App) migrate(ctx context.Context) error {
 	if !ownsDatabase {
 		return errors.New("site migrations require the database owner's exclusive SQL handle")
 	}
-	steps, err := knownSiteSchemaSteps(ctx, migrationDatabase, !baseComplete)
+	steps, err := knownSiteSchemaSteps(ctx, migrationDatabase, !baseComplete || schemaVersion < siteSchema1036Version)
 	if err != nil {
 		return err
 	}
