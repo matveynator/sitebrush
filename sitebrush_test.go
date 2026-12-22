@@ -40315,7 +40315,7 @@ func TestControlJournalArchivesReservedRecipientsOnStartup(t *testing.T) {
 	if err := application.saveControlIncidentJournal(filename, []controlIncident{reserved, temporary}); err != nil {
 		t.Fatal(err)
 	}
-	read := func() []controlIncident {
+	read := func() (controlIncident, controlIncident) {
 		stop, done := make(chan struct{}), make(chan struct{})
 		go func() {
 			defer close(done)
@@ -40327,18 +40327,22 @@ func TestControlJournalArchivesReservedRecipientsOnStartup(t *testing.T) {
 		if snapshot.Error != "" || len(snapshot.Incidents) != 2 {
 			t.Fatalf("incident journal: %+v", snapshot)
 		}
-		return snapshot.Incidents
+		reservedIndex := slices.IndexFunc(snapshot.Incidents, func(incident controlIncident) bool { return incident.ID == reserved.ID })
+		temporaryIndex := slices.IndexFunc(snapshot.Incidents, func(incident controlIncident) bool { return incident.ID == temporary.ID })
+		if reservedIndex < 0 || temporaryIndex < 0 {
+			t.Fatalf("incident journal lost records: %+v", snapshot)
+		}
+		return snapshot.Incidents[reservedIndex], snapshot.Incidents[temporaryIndex]
 	}
-	first := read()
-	archived := first[0]
+	archived, active := read()
 	if archived.Active || archived.ClosedBy != "SiteBrush" || archived.ClosedAt.IsZero() || archived.Count != reserved.Count ||
 		!archived.LastSeen.Equal(reserved.LastSeen) || !archived.ReviewedAt.Equal(reserved.ReviewedAt) || archived.ReviewedBy != reserved.ReviewedBy {
 		t.Fatalf("legacy incident: %+v", archived)
 	}
-	if !first[1].Active || !first[1].ClosedAt.IsZero() {
-		t.Fatalf("temporary DNS failure was archived: %+v", first[1])
+	if !active.Active || !active.ClosedAt.IsZero() {
+		t.Fatalf("temporary DNS failure was archived: %+v", active)
 	}
-	if afterRestart := read()[0]; !afterRestart.ClosedAt.Equal(archived.ClosedAt) {
+	if afterRestart, _ := read(); !afterRestart.ClosedAt.Equal(archived.ClosedAt) {
 		t.Fatalf("closure changed after restart: %+v", afterRestart)
 	}
 }
