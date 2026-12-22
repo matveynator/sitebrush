@@ -24882,7 +24882,7 @@ func rewriteMovedPageLinks(source, domain, old string, routes map[string]string)
 			return reference
 		}
 		resolved := base.ResolveReference(parsed)
-		if target, found := routes[cleanPath(resolved.Path)]; found {
+		if target, found := routes[path.Clean(resolved.Path)]; found {
 			if query, err := url.ParseQuery(resolved.RawQuery); err == nil {
 				for flag := range query {
 					if sitebrushControlQueryFlag(flag) {
@@ -24897,7 +24897,12 @@ func rewriteMovedPageLinks(source, domain, old string, routes map[string]string)
 		// Relative references use the original page as their base, including
 		// references to pages already in the destination tree.
 		resolved.Scheme, resolved.Host = "", ""
-		return resolved.String()
+		rewritten := resolved.String()
+		if strings.HasPrefix(rewritten, "//") {
+			// The empty path segment is part of this URL's path, not its host.
+			return "/." + rewritten
+		}
+		return rewritten
 	})
 }
 
