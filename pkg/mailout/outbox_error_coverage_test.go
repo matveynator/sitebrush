@@ -33,7 +33,7 @@ func TestMailoutOutboxErrorAndTransitionCoverage(t *testing.T) {
 	ctx := context.Background()
 	now := time.Unix(1_800_700_000, 0).UTC()
 
-	if inserted, err := Insert(ctx, db, Task{Route: "bad", Message: Message{To: "x@example.com"}}); err == nil || inserted {
+	if inserted, err := Insert(ctx, db, Task{Route: "bad", Message: Message{To: "x@fixture-com.sitebrush.com"}}); err == nil || inserted {
 		t.Fatalf("invalid route insert=%v err=%v", inserted, err)
 	}
 	if inserted, err := Insert(ctx, db, Task{Route: RouteLocal, Message: Message{}}); err == nil || inserted {
@@ -41,9 +41,9 @@ func TestMailoutOutboxErrorAndTransitionCoverage(t *testing.T) {
 	}
 
 	task := Task{
-		ID: "one",
-		Route: RouteLocal,
-		Message: Message{From: "sender@example.com", To: "user@example.com", Body: "secret", HTMLBody: "<b>secret</b>"},
+		ID:        "one",
+		Route:     RouteLocal,
+		Message:   Message{From: "sender@fixture-com.sitebrush.com", To: "user@fixture-com.sitebrush.com", Body: "secret", HTMLBody: "<b>secret</b>"},
 		CreatedAt: now,
 		ExpiresAt: now.Add(time.Hour),
 	}

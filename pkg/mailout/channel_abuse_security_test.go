@@ -70,8 +70,8 @@ func TestSecurityBoundaryDurableOutboxDeduplicatesSpamReplay(t *testing.T) {
 		Kind:           "security-code",
 		Route:          RouteRelay,
 		Message: Message{
-			From:    "sitebrush@example.com",
-			To:      "owner@example.net",
+			From:    "sitebrush@fixture-com.sitebrush.com",
+			To:      "owner@fixture-net.sitebrush.com",
 			Subject: "Security code",
 			Body:    "123456",
 		},
@@ -104,9 +104,9 @@ func TestSecurityBoundaryDurableOutboxDeduplicatesSpamReplay(t *testing.T) {
 
 func TestSecurityBoundaryMailRouteAndRecipientCannotBeSmuggledThroughChannelTask(t *testing.T) {
 	for _, task := range []Task{
-		{Route: "relay\r\nspam", Message: Message{To: "victim@example.net"}},
-		{Route: RouteRelay, Message: Message{To: "victim@example.net\r\nBcc: attacker@example.net"}},
-		{Route: RouteLocal, Message: Message{To: "a@example.net, b@example.net"}},
+		{Route: "relay\r\nspam", Message: Message{To: "victim@fixture-net.sitebrush.com"}},
+		{Route: RouteRelay, Message: Message{To: "victim@fixture-net.sitebrush.com\r\nBcc: attacker@fixture-net.sitebrush.com"}},
+		{Route: RouteLocal, Message: Message{To: "a@fixture-net.sitebrush.com, b@fixture-net.sitebrush.com"}},
 	} {
 		normalized, err := NormalizeTask(task)
 		if err == nil {
@@ -135,7 +135,7 @@ func TestSecurityBoundaryClaimAllowsOnlyOneDeliveryOwner(t *testing.T) {
 	task := Task{
 		ID:        "claim-once",
 		Route:     RouteLocal,
-		Message:   Message{To: "owner@example.net"},
+		Message:   Message{To: "owner@fixture-net.sitebrush.com"},
 		CreatedAt: now,
 		ExpiresAt: now.Add(time.Hour),
 	}

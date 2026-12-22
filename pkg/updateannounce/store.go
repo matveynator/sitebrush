@@ -172,6 +172,9 @@ func Queue(database *sql.DB, now time.Time) error {
 			if queued >= 100 {
 				break
 			}
+			if mailout.ValidateRecipient(email) != nil {
+				continue
+			}
 			var verifiedInstallations []string
 			recipientDigest := sha256.Sum256([]byte("sitebrush service mail recipient\n" + strings.ToLower(strings.TrimSpace(email))))
 			for _, id := range installations {

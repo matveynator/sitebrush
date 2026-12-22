@@ -203,7 +203,7 @@ func TestSMTPUsesConfiguredSourceIP(t *testing.T) {
 	defer cancel()
 	source := net.ParseIP("127.0.0.1")
 	sender := DirectSender{SourceIP: source}
-	_ = sender.sendToEndpoint(ctx, "localhost", listener.Addr().String(), "sender@example.org", "recipient@example.net", nil)
+	_ = sender.sendToEndpoint(ctx, "localhost", listener.Addr().String(), "sender@fixture-org.sitebrush.com", "recipient@fixture-net.sitebrush.com", nil)
 	select {
 	case address := <-sourceSeen:
 		host, _, err := net.SplitHostPort(address)

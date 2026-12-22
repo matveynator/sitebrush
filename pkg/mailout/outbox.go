@@ -166,8 +166,8 @@ func NormalizeTask(task Task) (Task, error) {
 	if task.Route != RouteLocal && task.Route != RouteRelay {
 		return Task{}, fmt.Errorf("unknown mail route %q", task.Route)
 	}
-	if strings.TrimSpace(task.Message.To) == "" {
-		return Task{}, errors.New("mail recipient is required")
+	if err := ValidateRecipient(task.Message.To); err != nil {
+		return Task{}, err
 	}
 	if task.CreatedAt.IsZero() {
 		task.CreatedAt = time.Now().UTC()
