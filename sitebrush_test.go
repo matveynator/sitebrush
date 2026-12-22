@@ -40673,7 +40673,7 @@ func TestMoveRootTreeAllowsNewHomeAndKeepsArchiveNavigation(t *testing.T) {
 	const domain = "localhost"
 	ctx := contextWithDomain(context.Background(), domain)
 	const oldHome = `<header class="SiteBrush-Template sitebrush-template-header">Old header</header><a href="/contacts?ref=home#mail">Contact</a><a href="https://elsewhere.test/contacts">External</a>`
-	const oldContacts = `<header class="SiteBrush-Template sitebrush-template-header">Old header</header><a href="/">Old home</a>`
+	const oldContacts = `<header class="SiteBrush-Template sitebrush-template-header">Old header</header><a href="/">Old home</a><a href="v2/keep?from=contacts#note">Existing archive page</a>`
 	for _, page := range []struct{ path, body string }{
 		{"/v2", "previous archive"}, {"/v2/keep", "keep"}, {"/", oldHome}, {"/contacts", oldContacts},
 	} {
@@ -40709,7 +40709,7 @@ func TestMoveRootTreeAllowsNewHomeAndKeepsArchiveNavigation(t *testing.T) {
 	}
 	for path, fragments := range map[string][]string{
 		"/": {"New header"}, "/v2": {"Old header", `href="/v2/contacts?ref=home#mail"`, `href="https://elsewhere.test/contacts"`},
-		"/v2/contacts": {"Old header", `href="/v2"`}, "/v2/keep": {"keep"},
+		"/v2/contacts": {"Old header", `href="/v2"`, `href="/v2/keep?from=contacts#note"`}, "/v2/keep": {"keep"},
 	} {
 		published, err := application.findPublishedPage(ctx, domain, path)
 		if err != nil {

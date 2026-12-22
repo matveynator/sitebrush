@@ -24891,9 +24891,11 @@ func rewriteMovedPageLinks(source, domain, old string, routes map[string]string)
 				}
 			}
 			resolved.Path, resolved.RawPath = target, ""
-		} else if !strings.HasPrefix(resolved.Path, "/p/") || strings.HasPrefix(reference, "/") || parsed.Host != "" {
+		} else if parsed.Scheme != "" || parsed.Host != "" || strings.HasPrefix(parsed.Path, "/") {
 			return reference
 		}
+		// Relative references use the original page as their base, including
+		// references to pages already in the destination tree.
 		resolved.Scheme, resolved.Host = "", ""
 		return resolved.String()
 	})
