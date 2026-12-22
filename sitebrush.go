@@ -236,6 +236,7 @@ type App struct {
 	mailRecipientDNS      mailout.RecipientResolver
 	externalMail          bool
 	mailLoopbackRelay     string
+	mailLoopbackTLSRoots  *x509.CertPool
 	workspace             *sitefreeze.Gate
 	publicProxy           bool
 	publicStreamer        *publicsite.Streamer
@@ -43934,7 +43935,10 @@ func (a *App) postServiceMailRelayPayload(ctx context.Context, relayURL string, 
 	client := http.DefaultClient
 	if !a.externalMail {
 		// Loopback fixtures must remain local even when a proxy or redirect is configured.
-		transport := &http.Transport{}
+		transport := &http.Transport{
+			ForceAttemptHTTP2: true,
+			TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: a.mailLoopbackTLSRoots},
+		}
 		defer transport.CloseIdleConnections()
 		client = &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse

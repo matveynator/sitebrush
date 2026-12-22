@@ -34382,15 +34382,14 @@ func TestHTTPSFallbackLogReportsHTTPProtocolWithoutMailContent(t *testing.T) {
 	server.EnableHTTP2 = true
 	server.StartTLS()
 	defer server.Close()
-	previousClient := http.DefaultClient
-	http.DefaultClient = server.Client()
-	defer func() { http.DefaultClient = previousClient }()
+	roots := x509.NewCertPool()
+	roots.AddCert(server.Certificate())
 	previousLogOutput := log.Writer()
 	var captured bytes.Buffer
 	log.SetOutput(&captured)
 	defer log.SetOutput(previousLogOutput)
 	plainPayload := []byte(`{"message_id":"fallback-id","code_kind":"mail_monitor_sync","secret_value":"PRIVATE-MAIL-TOKEN","body":"PRIVATE-MAIL-CONTENT"}`)
-	fixture := &App{mailLoopbackRelay: server.Listener.Addr().String()}
+	fixture := &App{mailLoopbackRelay: server.Listener.Addr().String(), mailLoopbackTLSRoots: roots}
 	if err := fixture.postServiceMailRelayPayload(context.Background(), server.URL, []byte(`{"ciphertext":"opaque"}`), plainPayload, true); err != nil {
 		t.Fatal(err)
 	}
