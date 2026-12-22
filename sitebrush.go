@@ -179,7 +179,7 @@ const sitebrushHTTPWriteTimeout = 0
 const sitebrushHTTPIdleTimeout = 65 * time.Second
 const sitebrushHTTPReadHeaderTimeout = 5 * time.Second
 const sitebrushHTTP10KeepAliveBufferLimit = 1024 * 1024
-const currentSiteDatabaseSchemaVersion = 16
+const currentSiteDatabaseSchemaVersion = 17
 const legacySiteDataSchemaVersion = 13
 const siteDatabaseStartupMigrationTimeout = 30 * time.Second
 const siteAliasIndexCacheTTL = 5 * time.Minute
@@ -13340,7 +13340,7 @@ func (a *App) migrate(ctx context.Context) error {
 		}
 	}
 	a.removeLegacyAIProviderMasterKeyFile()
-	schemaComplete, schemaErr := siteDatabaseSchemaComplete(ctx, a.db)
+	baseComplete, schemaErr := siteDatabaseBaseSchemaComplete(ctx, a.db)
 	if schemaErr != nil {
 		return siteMigrationStepError{step: "verify schema", err: schemaErr}
 	}
@@ -13348,10 +13348,13 @@ func (a *App) migrate(ctx context.Context) error {
 	if legacyErr != nil {
 		return legacyErr
 	}
-	steps := siteSchemaSteps(ctx, !schemaComplete || schemaVersion < currentSiteDatabaseSchemaVersion)
 	migrationDatabase, ownsDatabase := a.db.(*sql.DB)
 	if !ownsDatabase {
 		return errors.New("site migrations require the database owner's exclusive SQL handle")
+	}
+	steps, err := knownSiteSchemaSteps(ctx, migrationDatabase, !baseComplete)
+	if err != nil {
+		return err
 	}
 	if err := migrations.Run(migrationDatabase, "site-schema-v12", steps); err != nil {
 		return err
@@ -13379,6 +13382,13 @@ func (a *App) migrate(ctx context.Context) error {
 		}
 		return a.migrateLegacySiteData(ctx)
 	}}}); err != nil {
+		return err
+	}
+	pageTreeComplete, err := sitePageTreeSchemaComplete(ctx, migrationDatabase)
+	if err != nil {
+		return err
+	}
+	if err := migrations.Run(migrationDatabase, "site-page-tree-v16", sitePageTreeSchemaSteps(ctx, !pageTreeComplete)); err != nil {
 		return err
 	}
 	if err := crawler.RecoverImportFrontiers(ctx, a.db); err != nil {
@@ -13548,9 +13558,6 @@ func siteSchemaSteps(ctx context.Context, repair bool) []migrations.Step {
 	deletions := migrations.SQL("page-pending-deletions", `CREATE TABLE IF NOT EXISTS page_pending_deletions(domain TEXT NOT NULL,path TEXT NOT NULL,PRIMARY KEY(domain,path))`)
 	deletions.Ensure = repair
 	steps = append(steps, deletions)
-	scopes := migrations.SQL("page-template-scopes", `CREATE TABLE IF NOT EXISTS page_template_scopes(domain TEXT NOT NULL,path TEXT NOT NULL,PRIMARY KEY(domain,path))`)
-	scopes.Ensure = repair
-	steps = append(steps, scopes)
 	steps = append(steps, migrations.Step{ID: "whole-site-import-draft-mode", Revision: "1", Ensure: repair, Apply: func(transaction *sql.Tx) error {
 		found, err := siteDatabaseColumnExists(ctx, transaction, "whole_site_imports", "draft_only")
 		if err != nil || found {
@@ -13586,8 +13593,6 @@ func siteSchemaSteps(ctx context.Context, repair bool) []migrations.Step {
 		query string
 	}{
 		{"revision-page-history-index", `CREATE INDEX IF NOT EXISTS idx_revisions_domain_page_id ON revisions(domain,page_path,id)`},
-		{"revision-history-order-index", `CREATE INDEX IF NOT EXISTS idx_revisions_history_order ON revisions(domain,page_path,COALESCE(NULLIF(history_order,0),id))`},
-		{"revision-active-order-index", `CREATE INDEX IF NOT EXISTS idx_revisions_active_order ON revisions(domain,page_path,is_active,COALESCE(NULLIF(history_order,0),id))`},
 		{"revision-page-active-index", `CREATE INDEX IF NOT EXISTS idx_revisions_domain_page_active_id ON revisions(domain,page_path,is_active,id)`},
 	} {
 		step := migrations.SQL(definition.name, definition.query)
@@ -13595,6 +13600,61 @@ func siteSchemaSteps(ctx context.Context, repair bool) []migrations.Step {
 		steps = append(steps, step)
 	}
 	return steps
+}
+
+func sitePageTreeSchemaSteps(ctx context.Context, repair bool) []migrations.Step {
+	steps := []migrations.Step{
+		{ID: "column-revisions-history_order", Revision: "INTEGER NOT NULL DEFAULT 0", Apply: func(transaction *sql.Tx) error {
+			found, err := siteDatabaseColumnExists(ctx, transaction, "revisions", "history_order")
+			if err != nil || found {
+				return err
+			}
+			_, err = transaction.Exec(`ALTER TABLE revisions ADD COLUMN history_order INTEGER NOT NULL DEFAULT 0`)
+			return err
+		}},
+		migrations.SQL("page-template-scopes", `CREATE TABLE IF NOT EXISTS page_template_scopes(domain TEXT NOT NULL,path TEXT NOT NULL,PRIMARY KEY(domain,path))`),
+		migrations.SQL("revision-history-order-index", `CREATE INDEX IF NOT EXISTS idx_revisions_history_order ON revisions(domain,page_path,COALESCE(NULLIF(history_order,0),id))`),
+		migrations.SQL("revision-active-order-index", `CREATE INDEX IF NOT EXISTS idx_revisions_active_order ON revisions(domain,page_path,is_active,COALESCE(NULLIF(history_order,0),id))`),
+	}
+	for index := range steps {
+		steps[index].Ensure = repair
+	}
+	return steps
+}
+
+// Release 1037 inserted four steps into the existing journal. Only databases
+// with that exact recorded sequence may continue on its displaced history.
+func siteSchema1037Steps(base, pageTree []migrations.Step) []migrations.Step {
+	steps := make([]migrations.Step, 0, len(base)+len(pageTree))
+	for _, step := range base {
+		switch step.ID {
+		case "column-domain_aliases-verification_token":
+			steps = append(steps, pageTree[0])
+		case "whole-site-import-draft-mode":
+			steps = append(steps, pageTree[1])
+		case "revision-page-active-index":
+			steps = append(steps, pageTree[2:]...)
+		}
+		steps = append(steps, step)
+	}
+	return steps
+}
+
+func knownSiteSchemaSteps(ctx context.Context, database *sql.DB, repair bool) ([]migrations.Step, error) {
+	base := siteSchemaSteps(ctx, repair)
+	found, err := siteDatabaseColumnExists(ctx, database, "application_migration_steps", "step_id")
+	if err != nil || !found {
+		return base, err
+	}
+	_, baseErr := migrations.Check(database, "site-schema-v12", base)
+	if baseErr == nil {
+		return base, nil
+	}
+	released1037 := siteSchema1037Steps(base, sitePageTreeSchemaSteps(ctx, repair))
+	if _, err := migrations.Check(database, "site-schema-v12", released1037); err != nil {
+		return nil, baseErr
+	}
+	return released1037, nil
 }
 
 func siteFreezeProtectionSteps(repair bool) []migrations.Step {
@@ -13661,7 +13721,6 @@ func requiredSiteDatabaseColumns() []siteDatabaseColumnRequirement {
 		{tableName: "pages", columnName: "domain", definition: "TEXT"},
 		{tableName: "revisions", columnName: "domain", definition: "TEXT"},
 		{tableName: "revisions", columnName: "is_active", definition: "INTEGER DEFAULT 1"},
-		{tableName: "revisions", columnName: "history_order", definition: "INTEGER NOT NULL DEFAULT 0"},
 		{tableName: "domain_aliases", columnName: "verification_token", definition: "TEXT"},
 		{tableName: "domain_aliases", columnName: "is_verified", definition: "INTEGER DEFAULT 0"},
 		{tableName: "domain_aliases", columnName: "dns_a_ok", definition: "INTEGER DEFAULT 0"},
@@ -13727,6 +13786,22 @@ func requiredSiteDatabaseColumns() []siteDatabaseColumnRequirement {
 }
 
 func siteDatabaseSchemaComplete(ctx context.Context, database sqlExecutor) (bool, error) {
+	complete, err := siteDatabaseBaseSchemaComplete(ctx, database)
+	if err != nil || !complete {
+		return complete, err
+	}
+	return sitePageTreeSchemaComplete(ctx, database)
+}
+
+func sitePageTreeSchemaComplete(ctx context.Context, database sqlExecutor) (bool, error) {
+	found, err := siteDatabaseColumnExists(ctx, database, "revisions", "history_order")
+	if err != nil || !found {
+		return found, err
+	}
+	return siteDatabaseColumnExists(ctx, database, "page_template_scopes", "path")
+}
+
+func siteDatabaseBaseSchemaComplete(ctx context.Context, database sqlExecutor) (bool, error) {
 	complete, err := siteDatabaseLegacySchemaComplete(ctx, database)
 	if err != nil || !complete {
 		return complete, err
@@ -13737,7 +13812,7 @@ func siteDatabaseSchemaComplete(ctx context.Context, database sqlExecutor) (bool
 			return false, err
 		}
 	}
-	return siteDatabaseColumnExists(ctx, database, "page_template_scopes", "path")
+	return true, nil
 }
 
 func siteDatabaseLegacySchemaComplete(ctx context.Context, database sqlExecutor) (bool, error) {
@@ -63216,11 +63291,17 @@ func inspectUpdateDatabases(storagePath, databasePath string, migrate, requireMi
 }
 
 func checkSiteMigrationCompletion(database *sql.DB) error {
+	ctx := context.Background()
+	steps, err := knownSiteSchemaSteps(ctx, database, false)
+	if err != nil {
+		return err
+	}
 	components := []struct {
 		name  string
 		steps []migrations.Step
 	}{
-		{"site-schema-v12", siteSchemaSteps(context.Background(), false)},
+		{"site-schema-v12", steps},
+		{"site-page-tree-v16", sitePageTreeSchemaSteps(ctx, false)},
 		{"mail-account-events-v1", siteMailAccountEventSteps()},
 		{"owner-mail-preferences-v1", siteMailPreferenceSteps()},
 		{"site-data-v12", []migrations.Step{{ID: "legacy-data-through-12", Revision: "1"}}},
@@ -63279,7 +63360,10 @@ func checkSiteMigrationSource(ctx context.Context, database *sql.DB) error {
 	if err != nil || !found {
 		return err
 	}
-	if _, err = migrations.Check(database, "site-schema-v12", siteSchemaSteps(ctx, false)); err != nil {
+	if _, err = knownSiteSchemaSteps(ctx, database, false); err != nil {
+		return err
+	}
+	if _, err = migrations.Check(database, "site-page-tree-v16", sitePageTreeSchemaSteps(ctx, false)); err != nil {
 		return err
 	}
 	if _, err = migrations.Check(database, "mail-account-events-v1", siteMailAccountEventSteps()); err != nil {
