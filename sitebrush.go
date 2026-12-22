@@ -235,6 +235,7 @@ type App struct {
 	controlIncidents      chan controlIncidentRequest
 	mailRecipientDNS      mailout.RecipientResolver
 	externalMail          bool
+	mailLoopbackRelay     string
 	workspace             *sitefreeze.Gate
 	publicProxy           bool
 	publicStreamer        *publicsite.Streamer
@@ -40375,7 +40376,7 @@ func (a *App) serviceMailRoute(ctx context.Context, domain, languageCode string)
 		return serviceMailRoute{Reason: "local mail mode is configured"}
 	}
 	configuredRelay := strings.TrimSpace(os.Getenv("SITEBRUSH_SERVICE_MAIL_RELAY_URL"))
-	if !a.externalMail && !mailLoopbackURL(configuredRelay) {
+	if !a.mailRelayURLAllowed(configuredRelay) {
 		return serviceMailRoute{Reason: "external mail is disabled for this runtime"}
 	}
 	if !a.serviceMailRelayEnabled(ctx) {
@@ -42362,7 +42363,7 @@ func (a *App) reportHostingSnapshotNetChan(ctx context.Context, snapshot *hostin
 		deliveries = startHostingSnapshotNetChanDeliveryWorker(ctx.Done(), a.centralNetChanIdentity)
 	}
 	for _, address := range addresses {
-		if !a.externalMail && !mailLoopbackAddress(address) {
+		if !a.mailRelayAddressAllowed(address) {
 			lastErr = errExternalMailDisabled
 			continue
 		}
@@ -43523,7 +43524,7 @@ func (a *App) sendServiceMailThroughRelay(ctx context.Context, relayURL string, 
 	if strings.TrimSpace(relayURL) == "" {
 		return errors.New("relay url is empty")
 	}
-	if !a.externalMail && !mailLoopbackURL(relayURL) {
+	if !a.mailRelayURLAllowed(relayURL) {
 		return errExternalMailDisabled
 	}
 	if request.Recipient != "" {
@@ -43616,7 +43617,7 @@ func (a *App) sendServiceMailNetChanRequest(ctx context.Context, request *servic
 	if address == "" {
 		address = net.JoinHostPort("sitebrush.com", hostingSnapshotNetChanPort)
 	}
-	if !a.externalMail && !mailLoopbackAddress(address) {
+	if !a.mailRelayAddressAllowed(address) {
 		return sitebrushNetChanResponse{}, errExternalMailDisabled
 	}
 	if request.Recipient != "" {
@@ -43909,22 +43910,29 @@ func (a *App) signServiceMailRequest(ctx context.Context, request *serviceMailRe
 
 var errExternalMailDisabled = errors.New("external mail is disabled for this runtime")
 
-func mailLoopbackAddress(address string) bool {
-	host, _, err := net.SplitHostPort(address)
-	return err == nil && net.ParseIP(host).IsLoopback()
+// Only a fixture registered for this runtime may receive local relay traffic.
+func (a *App) mailRelayAddressAllowed(address string) bool {
+	if a.externalMail {
+		return true
+	}
+	host, port, err := net.SplitHostPort(address)
+	return err == nil && port != "" && address == a.mailLoopbackRelay && net.ParseIP(host).IsLoopback()
 }
 
-func mailLoopbackURL(rawURL string) bool {
+func (a *App) mailRelayURLAllowed(rawURL string) bool {
+	if a.externalMail {
+		return true
+	}
 	parsed, err := url.Parse(rawURL)
-	return err == nil && (parsed.Scheme == "http" || parsed.Scheme == "https") && net.ParseIP(parsed.Hostname()).IsLoopback()
+	return err == nil && (parsed.Scheme == "http" || parsed.Scheme == "https") && a.mailRelayAddressAllowed(parsed.Host)
 }
 
 func (a *App) postServiceMailRelayPayload(ctx context.Context, relayURL string, payload, plainPayload []byte, fallback bool, reports ...chan<- string) (deliveryErr error) {
+	if !a.mailRelayURLAllowed(relayURL) {
+		return errExternalMailDisabled
+	}
 	client := http.DefaultClient
 	if !a.externalMail {
-		if !mailLoopbackURL(relayURL) {
-			return errExternalMailDisabled
-		}
 		// Loopback fixtures must remain local even when a proxy or redirect is configured.
 		transport := &http.Transport{}
 		defer transport.CloseIdleConnections()
@@ -44310,6 +44318,9 @@ func (a *App) handleServiceMailRelayRequest(ctx context.Context, r *http.Request
 		request.MailMetadata.RelayTransport = mailmonitor.SafeTransport(request.MailMetadata.RelayTransport)
 	}
 	if !serviceMailKindIsInstallationRegistration(request.CodeKind) {
+		if recipientDomain == "" {
+			return "recipient is invalid", http.StatusBadRequest
+		}
 		if err := mailout.ValidateRecipient(request.Recipient); err != nil {
 			return err.Error(), http.StatusUnprocessableEntity
 		}

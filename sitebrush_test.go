@@ -7884,6 +7884,7 @@ func TestRecoverPageShowsEmailFormAfterSPFSetup(t *testing.T) {
 func TestRecoverPageSkipsSiteDNSForRelayDelivery(t *testing.T) {
 	t.Setenv("SITEBRUSH_SERVICE_MAIL_RELAY_URL", "http://127.0.0.1:1/?service_mail_relay")
 	application, _ := newTestApplication(t)
+	application.mailLoopbackRelay = "127.0.0.1:1"
 	request := httptest.NewRequest(http.MethodGet, "https://kavtrans.sitebrush.ru/?recover", nil)
 	request.Header.Set("Accept-Language", "ru")
 	response := httptest.NewRecorder()
@@ -9639,6 +9640,7 @@ func TestProfileEmailConfirmationWaitsForRelayRecipientVerification(t *testing.T
 		http.Error(writer, "verification unavailable", http.StatusBadGateway)
 	}))
 	t.Cleanup(relay.Close)
+	application.mailLoopbackRelay = relay.Listener.Addr().String()
 	t.Setenv("SITEBRUSH_SERVICE_MAIL_RELAY_URL", relay.URL+serviceMailRelayPath)
 
 	request := httptest.NewRequest(http.MethodPost, "http://localhost:8080/?email_confirm=new-email-token", nil)
@@ -20648,6 +20650,7 @@ func TestHostingSnapshotHTTPFallbackRegistersUnrecognizedInstallation(t *testing
 	boundary, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	request := serviceMailRequest{CodeKind: "hosting_snapshot", HostingSnapshot: &hostingandsupport.HostingSnapshot{}}
+	application.mailLoopbackRelay = server.Listener.Addr().String()
 	if err := application.sendHostingSnapshotWithRegistration(boundary, server.URL+hostingSnapshotPath, request); err != nil {
 		t.Fatal(err)
 	}
@@ -27160,6 +27163,7 @@ func TestSecurityGlobalSyncPullsAtStartupAndWake(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = listener.Close() })
+	application.mailLoopbackRelay = listener.Address
 	t.Setenv("SITEBRUSH_SERVICE_MAIL_NETCHAN_ADDRESS", listener.Address)
 	now := time.Now().UTC()
 	payload, err := json.Marshal([]securitysync.Entry{{IP: "192.0.2.21", Reason: "repository", Confirmations: 3, LastEvent: now, ExpiresAt: now.Add(time.Hour)}})
@@ -33624,6 +33628,29 @@ func TestMailNetworkIsolatedWithoutServerConfiguration(t *testing.T) {
 	if _, err := application.sendServiceMailNetChanRequest(boundary, &request); !errors.Is(err, errExternalMailDisabled) {
 		t.Fatalf("public NetChan relay returned %v", err)
 	}
+	t.Setenv("SITEBRUSH_SERVICE_MAIL_RELAY_URL", "http://127.0.0.1:1/?service_mail_relay")
+	t.Setenv("SITEBRUSH_SERVICE_MAIL_NETCHAN_ADDRESS", "127.0.0.1:1")
+	if route := application.serviceMailRoute(boundary, "fixture.sitebrush.com", "en"); route.UseRelay {
+		t.Fatalf("test runtime inherited an unregistered local relay: %+v", route)
+	}
+	if _, err := application.sendServiceMailNetChanRequest(boundary, &request); !errors.Is(err, errExternalMailDisabled) {
+		t.Fatalf("unregistered local relay returned %v", err)
+	}
+
+	relay := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.URL.Path != "/redirect" {
+			t.Error("mail fixture followed a redirect")
+			writer.WriteHeader(http.StatusNoContent)
+			return
+		}
+		http.Redirect(writer, request, "/unexpected", http.StatusTemporaryRedirect)
+	}))
+	defer relay.Close()
+	localRelay := &App{mailLoopbackRelay: relay.Listener.Addr().String()}
+	var refusal serviceMailRelayRejection
+	if err := localRelay.postServiceMailRelayPayload(boundary, relay.URL+"/redirect", nil, nil, false); !errors.As(err, &refusal) || refusal.StatusCode != http.StatusTemporaryRedirect {
+		t.Fatalf("local relay redirect returned %v", err)
+	}
 
 	delivered := make(chan mailout.Message, 1)
 	fixture := &App{sendEmail: func(_ context.Context, message mailout.Message) error {
@@ -34289,6 +34316,7 @@ func TestMailMonitorStoresActualNetChanTransport(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer listener.Close()
+	application.mailLoopbackRelay = listener.Address
 	t.Setenv("SITEBRUSH_SERVICE_MAIL_NETCHAN_ADDRESS", listener.Address)
 	serverFinished := make(chan struct{})
 	serverRelease := make(chan struct{})
@@ -34362,7 +34390,8 @@ func TestHTTPSFallbackLogReportsHTTPProtocolWithoutMailContent(t *testing.T) {
 	log.SetOutput(&captured)
 	defer log.SetOutput(previousLogOutput)
 	plainPayload := []byte(`{"message_id":"fallback-id","code_kind":"mail_monitor_sync","secret_value":"PRIVATE-MAIL-TOKEN","body":"PRIVATE-MAIL-CONTENT"}`)
-	if err := (&App{}).postServiceMailRelayPayload(context.Background(), server.URL, []byte(`{"ciphertext":"opaque"}`), plainPayload, true); err != nil {
+	fixture := &App{mailLoopbackRelay: server.Listener.Addr().String()}
+	if err := fixture.postServiceMailRelayPayload(context.Background(), server.URL, []byte(`{"ciphertext":"opaque"}`), plainPayload, true); err != nil {
 		t.Fatal(err)
 	}
 	for _, fragment := range []string{"id=fallback-id", "kind=mail_monitor_sync", "transport=https", "netchan_sender=" + netchantransport.LibraryVersion(), "netchan_receiver=v2.0.7", "fallback=true", "protocol=" + <-actualProtocol} {
