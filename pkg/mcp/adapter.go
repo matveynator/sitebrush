@@ -36,6 +36,7 @@ type Arguments struct {
 	JobID             string     `json:"job_id,omitempty"`
 	Path              string     `json:"path,omitempty"`
 	Destination       string     `json:"destination,omitempty"`
+	MergeExisting     bool       `json:"merge_existing,omitempty"`
 	Title             string     `json:"title,omitempty"`
 	HTML              string     `json:"html,omitempty"`
 	ExpectedVersion   string     `json:"expected_version,omitempty"`
@@ -54,7 +55,7 @@ type Arguments struct {
 }
 
 func (arguments Arguments) EditorRequest() aieditor.Request {
-	return aieditor.Request{Active: arguments.Active, AccessMode: arguments.AccessMode, ProtectedPagePath: arguments.ProtectedPagePath, Password: arguments.Password, Path: arguments.Path, Destination: arguments.Destination, Title: arguments.Title, HTML: arguments.HTML, ExpectedVersion: arguments.ExpectedVersion, RevisionID: arguments.RevisionID, FileName: arguments.FileName, FileContent: arguments.FileContent, ImageFull: arguments.ImageFull, ImageWidth: arguments.ImageWidth, ImageHeight: arguments.ImageHeight, ImageFit: arguments.ImageFit}
+	return aieditor.Request{Active: arguments.Active, AccessMode: arguments.AccessMode, ProtectedPagePath: arguments.ProtectedPagePath, Password: arguments.Password, Path: arguments.Path, Destination: arguments.Destination, MergeExisting: arguments.MergeExisting, Title: arguments.Title, HTML: arguments.HTML, ExpectedVersion: arguments.ExpectedVersion, RevisionID: arguments.RevisionID, FileName: arguments.FileName, FileContent: arguments.FileContent, ImageFull: arguments.ImageFull, ImageWidth: arguments.ImageWidth, ImageHeight: arguments.ImageHeight, ImageFit: arguments.ImageFit}
 }
 
 type Invocation struct {
@@ -295,7 +296,7 @@ func toolDescriptor(operation string) *sdk.Tool {
 		"set_file_access":       "Immediately make a managed file public or bind it to an existing section password using access_mode=page_password and protected_page_path. Site-wide write required.",
 		"get_site_state":        "Read publication state and pending changes without exposing credentials.",
 		"get_page_settings":     "Read page title, version, pending deletion and inherited password protection without exposing passwords.",
-		"move_page":             "Immediately move a page tree to a new address, including revisions and password/file protection. Former addresses return 301 redirects. Requires site-wide write and publish access, a current expected_version, and an unfrozen site.",
+		"move_page":             "Immediately move a page tree to a new address, including revisions and password/file protection. Set merge_existing to use moved content at matching addresses and retain both revision histories. Moving / includes the site tree outside the destination. Former addresses return 301 redirects. Requires site-wide write and publish access, a current expected_version, and an unfrozen site.",
 		"delete_page":           "Mark a page for deletion as a draft using expected_version. Publication removes the public page; revisions are retained for restoration.",
 		"delete_revision":       "Disable a chosen active revision using expected_version. Restore the newest remaining active revision as a draft; if none remain, mark the ENTIRE PAGE for deletion, so a later publish removes the public page and static file. Does not publish. Tell the owner when this queues page deletion.",
 		"set_page_password":     "Immediately protect a page AND its descendants using the normal password protection mechanism. Requires site-wide write access. Never repeat passwords in your response.",
@@ -360,6 +361,7 @@ func toolDescriptor(operation string) *sdk.Tool {
 			add(name, "string")
 		}
 		required = []string{"path", "destination", "expected_version"}
+		add("merge_existing", "boolean")
 	case "delete_page":
 		add("path", "string")
 		add("expected_version", "string")

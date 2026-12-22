@@ -53,6 +53,7 @@ type Request struct {
 	Operation         Operation `json:"operation"`
 	Path              string    `json:"path,omitempty"`
 	Destination       string    `json:"destination,omitempty"`
+	MergeExisting     bool      `json:"merge_existing,omitempty"`
 	Title             string    `json:"title,omitempty"`
 	HTML              string    `json:"html,omitempty"`
 	FileName          string    `json:"file_name,omitempty"`

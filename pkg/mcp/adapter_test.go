@@ -121,6 +121,21 @@ func TestAdapterRealSDKDiscoveryCallsAndSiteBinding(t *testing.T) {
 				t.Fatalf("invalid operation counted as successful: %s", operation)
 			default:
 			}
+			result, err = session.CallTool(boundary, &sdk.CallToolParams{Name: "sitebrush_move_page", Arguments: map[string]any{
+				"path": "/", "destination": "/v2", "expected_version": "test-version", "merge_existing": true,
+			}})
+			if err != nil || result.IsError {
+				t.Fatal("move page", err, result)
+			}
+			select {
+			case invocation := <-calls:
+				request := invocation.Arguments.EditorRequest()
+				if invocation.Operation != "move_page" || request.Path != "/" || request.Destination != "/v2" || !request.MergeExisting {
+					t.Fatalf("wrong move operation binding: %+v", request)
+				}
+			case <-boundary.Done():
+				t.Fatal("move operation not invoked")
+			}
 		})
 	}
 }

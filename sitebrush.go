@@ -35,6 +35,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"maps"
 	"math"
 	"math/big"
 	"mime"
@@ -178,7 +179,7 @@ const sitebrushHTTPWriteTimeout = 0
 const sitebrushHTTPIdleTimeout = 65 * time.Second
 const sitebrushHTTPReadHeaderTimeout = 5 * time.Second
 const sitebrushHTTP10KeepAliveBufferLimit = 1024 * 1024
-const currentSiteDatabaseSchemaVersion = 15
+const currentSiteDatabaseSchemaVersion = 16
 const legacySiteDataSchemaVersion = 13
 const siteDatabaseStartupMigrationTimeout = 30 * time.Second
 const siteAliasIndexCacheTTL = 5 * time.Minute
@@ -2582,7 +2583,7 @@ func (router *perSiteDBRouter) relocateSiteContent(root, domain string, database
 
 func siteTableSubsystem(table string) string {
 	switch table {
-	case "pages", "published_pages", "page_redirects", "domain_storage_usage", "revisions", "file_metadata", "page_pending_deletions", "site_freeze_points", "site_freeze_state", "site_hidden_assets", "resource_origins", "resource_page_uses", "resource_public_paths", "site_indexing_state", "page_import_sources":
+	case "pages", "published_pages", "page_redirects", "page_template_scopes", "domain_storage_usage", "revisions", "file_metadata", "page_pending_deletions", "site_freeze_points", "site_freeze_state", "site_hidden_assets", "resource_origins", "resource_page_uses", "resource_public_paths", "site_indexing_state", "page_import_sources":
 		return "content"
 	case "analytics_events", "analytics_reports", "analytics_configuration":
 		return "analytics"
@@ -2601,7 +2602,7 @@ func siteQuerySubsystem(query string) string {
 	for _, word := range words {
 		owner := ""
 		switch word {
-		case "pages", "published_pages", "page_redirects", "domain_storage_usage", "revisions", "file_metadata", "page_pending_deletions", "site_freeze_points", "site_freeze_state", "site_hidden_assets", "resource_origins", "resource_page_uses", "resource_public_paths", "site_indexing_state", "page_import_sources":
+		case "pages", "published_pages", "page_redirects", "page_template_scopes", "domain_storage_usage", "revisions", "file_metadata", "page_pending_deletions", "site_freeze_points", "site_freeze_state", "site_hidden_assets", "resource_origins", "resource_page_uses", "resource_public_paths", "site_indexing_state", "page_import_sources":
 			owner = "content"
 		case "analytics_events", "analytics_reports", "analytics_configuration", "checkpoints":
 			owner = "analytics"
@@ -13547,6 +13548,9 @@ func siteSchemaSteps(ctx context.Context, repair bool) []migrations.Step {
 	deletions := migrations.SQL("page-pending-deletions", `CREATE TABLE IF NOT EXISTS page_pending_deletions(domain TEXT NOT NULL,path TEXT NOT NULL,PRIMARY KEY(domain,path))`)
 	deletions.Ensure = repair
 	steps = append(steps, deletions)
+	scopes := migrations.SQL("page-template-scopes", `CREATE TABLE IF NOT EXISTS page_template_scopes(domain TEXT NOT NULL,path TEXT NOT NULL,PRIMARY KEY(domain,path))`)
+	scopes.Ensure = repair
+	steps = append(steps, scopes)
 	steps = append(steps, migrations.Step{ID: "whole-site-import-draft-mode", Revision: "1", Ensure: repair, Apply: func(transaction *sql.Tx) error {
 		found, err := siteDatabaseColumnExists(ctx, transaction, "whole_site_imports", "draft_only")
 		if err != nil || found {
@@ -13582,6 +13586,8 @@ func siteSchemaSteps(ctx context.Context, repair bool) []migrations.Step {
 		query string
 	}{
 		{"revision-page-history-index", `CREATE INDEX IF NOT EXISTS idx_revisions_domain_page_id ON revisions(domain,page_path,id)`},
+		{"revision-history-order-index", `CREATE INDEX IF NOT EXISTS idx_revisions_history_order ON revisions(domain,page_path,COALESCE(NULLIF(history_order,0),id))`},
+		{"revision-active-order-index", `CREATE INDEX IF NOT EXISTS idx_revisions_active_order ON revisions(domain,page_path,is_active,COALESCE(NULLIF(history_order,0),id))`},
 		{"revision-page-active-index", `CREATE INDEX IF NOT EXISTS idx_revisions_domain_page_active_id ON revisions(domain,page_path,is_active,id)`},
 	} {
 		step := migrations.SQL(definition.name, definition.query)
@@ -13655,6 +13661,7 @@ func requiredSiteDatabaseColumns() []siteDatabaseColumnRequirement {
 		{tableName: "pages", columnName: "domain", definition: "TEXT"},
 		{tableName: "revisions", columnName: "domain", definition: "TEXT"},
 		{tableName: "revisions", columnName: "is_active", definition: "INTEGER DEFAULT 1"},
+		{tableName: "revisions", columnName: "history_order", definition: "INTEGER NOT NULL DEFAULT 0"},
 		{tableName: "domain_aliases", columnName: "verification_token", definition: "TEXT"},
 		{tableName: "domain_aliases", columnName: "is_verified", definition: "INTEGER DEFAULT 0"},
 		{tableName: "domain_aliases", columnName: "dns_a_ok", definition: "INTEGER DEFAULT 0"},
@@ -13730,7 +13737,7 @@ func siteDatabaseSchemaComplete(ctx context.Context, database sqlExecutor) (bool
 			return false, err
 		}
 	}
-	return true, nil
+	return siteDatabaseColumnExists(ctx, database, "page_template_scopes", "path")
 }
 
 func siteDatabaseLegacySchemaComplete(ctx context.Context, database sqlExecutor) (bool, error) {
@@ -15689,7 +15696,7 @@ func (store *appAIStore) Execute(request aieditor.Request, done <-chan struct{})
 		return aieditor.Result{Operation: request.Operation, Err: errors.New("AI editor application is unavailable")}
 	}
 	if request.Operation != aieditor.OperationFreezeSite && request.Operation != aieditor.OperationPublish && request.Operation != aieditor.OperationListPages && request.Operation != aieditor.OperationReadPage {
-		lease, leaseErr := store.application.workspace.Enter(request.Domain, request.WorkspaceEpoch, false, done)
+		lease, leaseErr := store.application.workspace.Enter(request.Domain, request.WorkspaceEpoch, request.Operation == aieditor.OperationMovePage, done)
 		if leaseErr != nil {
 			return aieditor.Result{Operation: request.Operation, Err: leaseErr}
 		}
@@ -15788,7 +15795,7 @@ type aiPageView struct {
 
 func (a *App) readAIPage(ctx context.Context, domain, pagePath string) (aiPageView, error) {
 	var page aiPageView
-	err := a.db.QueryRowContext(ctx, `SELECT path,title,html,published,EXISTS(SELECT 1 FROM page_pending_deletions WHERE domain=pages.domain AND path=pages.path),COALESCE((SELECT MAX(id) FROM revisions WHERE domain=pages.domain AND page_path=pages.path),0) FROM pages WHERE domain=? AND path=?`, domain, pagePath).Scan(&page.Path, &page.Title, &page.HTML, &page.Published, &page.PendingDelete, &page.Version)
+	err := a.db.QueryRowContext(ctx, `SELECT path,title,html,published,EXISTS(SELECT 1 FROM page_pending_deletions WHERE domain=pages.domain AND path=pages.path),COALESCE((SELECT id FROM revisions WHERE domain=pages.domain AND page_path=pages.path ORDER BY COALESCE(NULLIF(history_order,0),id) DESC LIMIT 1),0) FROM pages WHERE domain=? AND path=?`, domain, pagePath).Scan(&page.Path, &page.Title, &page.HTML, &page.Published, &page.PendingDelete, &page.Version)
 	if err == nil {
 		page.RevisionState, err = aiRevisionState(ctx, a.db, domain, pagePath)
 		page.Version = aiPageVersion(page, page.Version)
@@ -15808,7 +15815,7 @@ func aiPageVersion(page aiPageView, revision string) string {
 
 // Revision flags are part of optimistic concurrency, even when HTML is unchanged.
 func aiRevisionState(ctx context.Context, database sqlExecutor, domain, pagePath string) (string, error) {
-	rows, err := database.QueryContext(ctx, `SELECT id,is_active FROM revisions WHERE domain=? AND page_path=? ORDER BY id`, domain, pagePath)
+	rows, err := database.QueryContext(ctx, `SELECT id,is_active FROM revisions WHERE domain=? AND page_path=? ORDER BY COALESCE(NULLIF(history_order,0),id)`, domain, pagePath)
 	if err != nil {
 		return "", err
 	}
@@ -15825,7 +15832,7 @@ func aiRevisionState(ctx context.Context, database sqlExecutor, domain, pagePath
 }
 
 func (a *App) listAIPages(ctx context.Context, domain string) ([]aiPageView, error) {
-	revisionRows, err := a.db.QueryContext(ctx, `SELECT page_path,id,is_active FROM revisions WHERE domain=? ORDER BY id`, domain)
+	revisionRows, err := a.db.QueryContext(ctx, `SELECT page_path,id,is_active FROM revisions WHERE domain=? ORDER BY page_path,COALESCE(NULLIF(history_order,0),id)`, domain)
 	if err != nil {
 		return nil, err
 	}
@@ -15848,7 +15855,7 @@ func (a *App) listAIPages(ctx context.Context, domain string) ([]aiPageView, err
 	if err != nil {
 		return nil, err
 	}
-	rows, err := a.db.QueryContext(ctx, `SELECT path,title,html,published,EXISTS(SELECT 1 FROM page_pending_deletions WHERE domain=pages.domain AND path=pages.path),COALESCE((SELECT MAX(id) FROM revisions WHERE domain=pages.domain AND page_path=pages.path),0) FROM pages WHERE domain=? ORDER BY path ASC`, domain)
+	rows, err := a.db.QueryContext(ctx, `SELECT path,title,html,published,EXISTS(SELECT 1 FROM page_pending_deletions WHERE domain=pages.domain AND path=pages.path),COALESCE((SELECT id FROM revisions WHERE domain=pages.domain AND page_path=pages.path ORDER BY COALESCE(NULLIF(history_order,0),id) DESC LIMIT 1),0) FROM pages WHERE domain=? ORDER BY path ASC`, domain)
 	if err != nil {
 		return nil, err
 	}
@@ -16159,7 +16166,7 @@ func (a *App) executeAISiteOperation(ctx context.Context, domain string, request
 		}
 		result.Payload = map[string]bool{"rule_removed": result.Err == nil}
 	case aieditor.OperationMovePage:
-		result.Err = a.movePageTree(ctx, domain, request.Path, request.Destination, request.ExpectedVersion)
+		result.Err = a.movePageTreeWithSave(ctx, domain, request.Path, request.Destination, request.ExpectedVersion, nil, request.MergeExisting)
 		if result.Err == nil {
 			result.Path = request.Destination
 			result.Payload = map[string]any{"path": request.Destination, "previous_path": request.Path, "redirect_status": 301}
@@ -16195,7 +16202,7 @@ func (a *App) stageAIPageDeletion(ctx context.Context, domain string, request ai
 	}
 	return a.siteContentTransaction(ctx, func(transaction *sql.Tx) error {
 		var page aiPageView
-		err := transaction.QueryRowContext(ctx, `SELECT path,title,html,published,EXISTS(SELECT 1 FROM page_pending_deletions WHERE domain=pages.domain AND path=pages.path),COALESCE((SELECT MAX(id) FROM revisions WHERE domain=pages.domain AND page_path=pages.path),0) FROM pages WHERE domain=? AND path=?`, domain, cleanPath(request.Path)).Scan(&page.Path, &page.Title, &page.HTML, &page.Published, &page.PendingDelete, &page.Version)
+		err := transaction.QueryRowContext(ctx, `SELECT path,title,html,published,EXISTS(SELECT 1 FROM page_pending_deletions WHERE domain=pages.domain AND path=pages.path),COALESCE((SELECT id FROM revisions WHERE domain=pages.domain AND page_path=pages.path ORDER BY COALESCE(NULLIF(history_order,0),id) DESC LIMIT 1),0) FROM pages WHERE domain=? AND path=?`, domain, cleanPath(request.Path)).Scan(&page.Path, &page.Title, &page.HTML, &page.Published, &page.PendingDelete, &page.Version)
 		if errors.Is(err, sql.ErrNoRows) {
 			return errors.New("page not found")
 		}
@@ -16441,7 +16448,7 @@ func sameRevisionContent(pagePath, first, second string) bool {
 }
 
 func matchingPageRevision(ctx context.Context, database sqlExecutor, domain, pagePath, content string) (int64, error) {
-	rows, err := database.QueryContext(ctx, `SELECT id,html FROM revisions WHERE domain=? AND page_path=? ORDER BY id DESC`, domain, pagePath)
+	rows, err := database.QueryContext(ctx, `SELECT id,html FROM revisions WHERE domain=? AND page_path=? ORDER BY COALESCE(NULLIF(history_order,0),id) DESC`, domain, pagePath)
 	if err != nil {
 		return 0, err
 	}
@@ -16475,7 +16482,7 @@ func ensurePageRevision(ctx context.Context, database sqlExecutor, domain, pageP
 		return 0, err
 	}
 	if revisionID > 0 {
-		if _, err := database.ExecContext(ctx, `UPDATE revisions SET is_active=0 WHERE domain=? AND page_path=? AND id>? AND is_active=1`, domain, pagePath, revisionID); err != nil {
+		if _, err := database.ExecContext(ctx, `UPDATE revisions SET is_active=0 WHERE domain=? AND page_path=? AND COALESCE(NULLIF(history_order,0),id)>(SELECT COALESCE(NULLIF(history_order,0),id) FROM revisions WHERE id=?) AND is_active=1`, domain, pagePath, revisionID); err != nil {
 			return 0, err
 		}
 		_, err := database.ExecContext(ctx, `UPDATE revisions SET is_active=1 WHERE domain=? AND page_path=? AND id=?`, domain, pagePath, revisionID)
@@ -17157,7 +17164,7 @@ func (a *App) publishPageCandidate(ctx context.Context, domain string, candidate
 			return err
 		}
 		var activeHTML string
-		err := transaction.QueryRowContext(ctx, `SELECT html FROM revisions WHERE domain=? AND page_path=? AND is_active=1 ORDER BY id DESC LIMIT 1`, domain, candidate.Path).Scan(&activeHTML)
+		err := transaction.QueryRowContext(ctx, `SELECT html FROM revisions WHERE domain=? AND page_path=? AND is_active=1 ORDER BY COALESCE(NULLIF(history_order,0),id) DESC LIMIT 1`, domain, candidate.Path).Scan(&activeHTML)
 		if err == nil {
 			current = activeHTML
 		} else if !errors.Is(err, sql.ErrNoRows) && !isMissingPublishRevisionStoreError(err) {
@@ -19993,7 +20000,7 @@ func (a *App) serveAuthorizedAIContent(w http.ResponseWriter, r *http.Request, d
 			}
 			revisionPath = cleanPath(r.URL.Query().Get("path"))
 		}
-		revisionRows, queryErr := a.db.QueryContext(r.Context(), `SELECT id,page_path,html,created_at,is_active FROM revisions WHERE domain=? AND page_path=? ORDER BY id DESC`, domain, revisionPath)
+		revisionRows, queryErr := a.db.QueryContext(r.Context(), `SELECT id,page_path,html,created_at,is_active FROM revisions WHERE domain=? AND page_path=? ORDER BY COALESCE(NULLIF(history_order,0),id) DESC`, domain, revisionPath)
 		if queryErr != nil {
 			http.Error(w, queryErr.Error(), http.StatusInternalServerError)
 			return
@@ -23125,12 +23132,17 @@ func (a *App) replaceDemoContent(ctx context.Context, domain string, staged *App
 		{name: "published_pages", columns: "domain,path,title,html"},
 		{name: "revisions", columns: "domain,page_path,html,created_at,is_active"},
 		{name: "page_redirects", columns: "domain,old_path,new_path,created_at"},
+		{name: "page_template_scopes", columns: "domain,path"},
 		{name: "file_metadata", columns: "domain,file_name,page_path,size,mime_type,created_at,updated_at,source,download_count"},
 		{name: "file_access_rules", columns: "domain,file_name,access_mode,token,expires_at,single_use_left,token_use_count,protected_page_path"},
 	}
 	for tableIndex := range tables {
 		table := &tables[tableIndex]
-		rows, err := staged.db.QueryContext(ctx, "SELECT "+table.columns+" FROM "+table.name+" WHERE domain=?", domain)
+		query := "SELECT " + table.columns + " FROM " + table.name + " WHERE domain=?"
+		if table.name == "revisions" {
+			query += " ORDER BY page_path,COALESCE(NULLIF(history_order,0),id)"
+		}
+		rows, err := staged.db.QueryContext(ctx, query, domain)
 		if strings.HasPrefix(table.name, "file_") {
 			if rows != nil {
 				rows.Close()
@@ -23777,6 +23789,7 @@ func (a *App) clearDemoSiteContent(ctx context.Context, domain string) error {
 	}
 	for _, statement := range []string{
 		`DELETE FROM pages WHERE domain=?`,
+		`DELETE FROM page_template_scopes WHERE domain=?`,
 		`DELETE FROM published_pages WHERE domain=?`,
 		`DELETE FROM revisions WHERE domain=?`,
 		`DELETE FROM page_redirects WHERE domain=?`,
@@ -24352,35 +24365,65 @@ func (a *App) saveEndpoint(w http.ResponseWriter, r *http.Request) {
 	a.route(w, r)
 }
 
-// Match complete path components, not textual prefixes such as /family-photo.
-func pageMovePath(value, source, destination string) string {
-	if value == source || strings.HasPrefix(value, source+"/") {
-		return destination + strings.TrimPrefix(value, source)
+type pageTreeMove struct {
+	source, destination string
+	mergeExisting       bool
+	rewriteLinks        bool
+}
+
+func (move pageTreeMove) includes(pagePath string) bool {
+	return pagePath != "" && dirprotect.HasProtectedPrefix(pagePath, move.source) &&
+		!dirprotect.HasProtectedPrefix(pagePath, move.destination)
+}
+
+func (move pageTreeMove) target(pagePath string) string {
+	suffix := strings.TrimPrefix(pagePath, move.source)
+	if suffix == "" {
+		return move.destination
 	}
-	return value
+	return move.destination + "/" + strings.TrimPrefix(suffix, "/")
 }
 
 func validatePageMove(source, destination string) error {
 	for _, value := range []string{source, destination} {
-		if value == "/" || value != cleanPath(value) || !strings.HasPrefix(value, "/") ||
+		if value != cleanPath(value) || !strings.HasPrefix(value, "/") ||
 			strings.ContainsAny(value, "?#%\\\x00\r\n") || value == "/p" || strings.HasPrefix(value, "/p/") {
 			return aieditor.ErrInvalidRequest
 		}
 	}
-	if dirprotect.HasProtectedPrefix(source, destination) || dirprotect.HasProtectedPrefix(destination, source) {
+	if destination == "/" || source != "/" && (dirprotect.HasProtectedPrefix(source, destination) || dirprotect.HasProtectedPrefix(destination, source)) {
 		return aieditor.ErrInvalidRequest
 	}
 	return nil
 }
 
+type pageMoveFiles struct {
+	directory string
+	backups   []pageMoveFileBackup
+}
+
 type pageMoveFileBackup struct {
-	filename string
-	content  []byte
-	existed  bool
+	filename, saved string
+}
+
+func (a *App) backupPageMoveFile(files *pageMoveFiles, filename string, exists bool) error {
+	backup := pageMoveFileBackup{filename: filename}
+	if exists {
+		if err := a.mkdirAllInsideStorage(files.directory, 0700); err != nil {
+			return err
+		}
+		backup.saved = filepath.Join(files.directory, strconv.Itoa(len(files.backups)))
+		if err := a.renameInsideStorage(filename, backup.saved); err != nil {
+			return err
+		}
+	}
+	files.backups = append(files.backups, backup)
+	return nil
 }
 
 type pageMoveProtection struct {
 	before, added []PagePasswordRule
+	mounts        []string
 }
 
 func readMovePasswordRules(ctx context.Context, db sqlExecutor, domain string) ([]PagePasswordRule, error) {
@@ -24413,7 +24456,8 @@ func checkPageMoveFrozen(ctx context.Context, tx *sql.Tx, domain string) error {
 
 // First install destination guards, leaving the original rules in place. The
 // partitioned control and content owners cannot share a SQL transaction.
-func preparePageMoveProtection(ctx context.Context, tx *sql.Tx, domain, source, destination string) (pageMoveProtection, error) {
+func preparePageMoveProtection(ctx context.Context, tx *sql.Tx, domain string, move pageTreeMove) (pageMoveProtection, error) {
+	source, destination := move.source, move.destination
 	var plan pageMoveProtection
 	if err := checkPageMoveFrozen(ctx, tx, domain); err != nil {
 		return plan, err
@@ -24423,42 +24467,37 @@ func preparePageMoveProtection(ctx context.Context, tx *sql.Tx, domain, source, 
 	if err != nil {
 		return plan, err
 	}
-	locations, err := tx.QueryContext(ctx, `SELECT url_path FROM domain_chroot_locations WHERE domain=?`, domain)
+	plan.mounts, err = readPageMovePaths(ctx, tx, "domain_chroot_locations", "url_path", domain, "")
 	if err != nil {
 		return plan, err
 	}
-	for locations.Next() {
-		var location string
-		if err = locations.Scan(&location); err != nil {
-			locations.Close()
-			return plan, err
-		}
-		if dirprotect.HasProtectedPrefix(location, destination) || dirprotect.HasProtectedPrefix(destination, location) || dirprotect.HasProtectedPrefix(location, source) || dirprotect.HasProtectedPrefix(source, location) {
-			locations.Close()
+	for _, location := range plan.mounts {
+		if dirprotect.HasProtectedPrefix(location, destination) || dirprotect.HasProtectedPrefix(destination, location) ||
+			source != "/" && (dirprotect.HasProtectedPrefix(location, source) || dirprotect.HasProtectedPrefix(source, location)) {
 			return plan, fmt.Errorf("%w: move intersects a mounted directory", aieditor.ErrVersionConflict)
 		}
 	}
-	err = locations.Err()
-	locations.Close()
-	if err != nil {
-		return plan, err
-	}
-	var inherited PagePasswordRule
-	hasRoot := false
+	rulesByPath := make(map[string]PagePasswordRule, len(plan.before))
 	for _, rule := range plan.before {
-		if dirprotect.HasProtectedPrefix(rule.Path, destination) ||
-			(dirprotect.HasProtectedPrefix(destination, rule.Path) && !dirprotect.HasProtectedPrefix(source, rule.Path)) {
+		rulesByPath[rule.Path] = rule
+		if !move.mergeExisting && (dirprotect.HasProtectedPrefix(rule.Path, destination) ||
+			(dirprotect.HasProtectedPrefix(destination, rule.Path) && !dirprotect.HasProtectedPrefix(source, rule.Path))) {
 			return plan, fmt.Errorf("%w: destination contains independent password rules", aieditor.ErrVersionConflict)
 		}
-		if dirprotect.HasProtectedPrefix(rule.Path, source) {
-			hasRoot = hasRoot || rule.Path == source
-			rule.Path = pageMovePath(rule.Path, source, destination)
+	}
+	for _, rule := range plan.before {
+		// The root rule also governs the new homepage and all other addresses.
+		if rule.Path == "/" || !move.includes(rule.Path) {
+			continue
+		}
+		rule.Path = move.target(rule.Path)
+		if _, exists := rulesByPath[rule.Path]; !exists {
 			plan.added = append(plan.added, rule)
-		} else if dirprotect.HasProtectedPrefix(source, rule.Path) && len(rule.Path) > len(inherited.Path) {
-			inherited = rule
 		}
 	}
-	if inherited.Path != "" && !hasRoot && !dirprotect.HasProtectedPrefix(destination, inherited.Path) {
+	inherited, sourceProtected := dirprotect.FindBestRule(domain, source, plan.before)
+	_, destinationProtected := dirprotect.FindBestRule(domain, destination, plan.before)
+	if sourceProtected && inherited.Path != source && !destinationProtected {
 		inherited.Path = destination
 		plan.added = append(plan.added, inherited)
 	}
@@ -24471,13 +24510,55 @@ func preparePageMoveProtection(ctx context.Context, tx *sql.Tx, domain, source, 
 	return plan, nil
 }
 
-func finishPageMoveProtection(ctx context.Context, tx *sql.Tx, domain, source, destination string) error {
-	if _, err := tx.ExecContext(ctx, `UPDATE file_access_rules SET protected_page_path=? || substr(protected_page_path,length(?)+1) WHERE domain=? AND access_mode='page_password' AND (protected_page_path=? OR substr(protected_page_path,1,length(?)+1)=? || '/')`, destination, source, domainStorageName(domain), source, source, source); err != nil {
+func finishPageMoveProtection(ctx context.Context, tx *sql.Tx, domain string, move pageTreeMove, rules []PagePasswordRule) error {
+	paths, err := readPageMovePaths(ctx, tx, "file_access_rules", "protected_page_path", domainStorageName(domain), " AND access_mode='page_password'")
+	if err != nil {
 		return err
 	}
-	for _, table := range []string{"page_password_sessions", "page_password_rules"} {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE domain=? AND (path=? OR substr(path,1,length(?)+1)=? || '/')`, domain, source, source, source); err != nil {
+	for _, old := range paths {
+		if !move.includes(old) {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE file_access_rules SET protected_page_path=? WHERE domain=? AND access_mode='page_password' AND protected_page_path=?`, move.target(old), domainStorageName(domain), old); err != nil {
 			return err
+		}
+	}
+	for _, rule := range rules {
+		if rule.Path == "/" || !move.includes(rule.Path) {
+			continue
+		}
+		for _, table := range []string{"page_password_sessions", "page_password_rules"} {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE domain=? AND path=?`, domain, rule.Path); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (plan pageMoveProtection) validateRules(ctx context.Context, tx *sql.Tx, domain string, move pageTreeMove, recovering bool) error {
+	rules, err := readMovePasswordRules(ctx, tx, domain)
+	if err != nil {
+		return err
+	}
+	expected := make(map[string]string, len(plan.before)+len(plan.added))
+	for _, rule := range plan.before {
+		expected[rule.Path] = rule.PasswordHash
+	}
+	for _, rule := range plan.added {
+		expected[rule.Path] = rule.PasswordHash
+	}
+	for _, rule := range rules {
+		if hash, found := expected[rule.Path]; !found || hash != rule.PasswordHash {
+			return aieditor.ErrVersionConflict
+		}
+		delete(expected, rule.Path)
+	}
+	for old := range expected {
+		// If the first commit succeeded but returned an error, the old rules
+		// have already been removed. Destination rules must still match.
+		if !recovering || old == "/" || !move.includes(old) {
+			return aieditor.ErrVersionConflict
 		}
 	}
 	return nil
@@ -24497,14 +24578,13 @@ func (a *App) writeMovePasswordPrefixes(ctx context.Context, db sqlExecutor, dom
 	return a.renameInsideStorage(temporary, filename)
 }
 
-// The content owner changes existing rows and revision IDs, and moves their
-// static representations. Neither HTML nor the revision history is duplicated.
+// A move keeps revision identities and uses the content owner to relocate the static files.
 func (a *App) movePageTree(ctx context.Context, domain, source, destination string, expectedVersions ...string) error {
 	expectedVersion := ""
 	if len(expectedVersions) != 0 {
 		expectedVersion = expectedVersions[0]
 	}
-	return a.movePageTreeWithSave(ctx, domain, source, destination, expectedVersion, nil)
+	return a.movePageTreeWithSave(ctx, domain, source, destination, expectedVersion, nil, false)
 }
 
 // A rename submitted by the editor also changes the document. These synchronous
@@ -24515,34 +24595,35 @@ type pageMoveSave struct {
 	finish func(error) bool
 }
 
-func (a *App) movePageTreeWithSave(ctx context.Context, domain, source, destination, expectedVersion string, save *pageMoveSave) error {
+func (a *App) movePageTreeWithSave(ctx context.Context, domain, source, destination, expectedVersion string, save *pageMoveSave, mergeExisting bool) (resultErr error) {
+	move := pageTreeMove{source: source, destination: destination, mergeExisting: mergeExisting, rewriteLinks: save == nil}
 	if err := validatePageMove(source, destination); err != nil {
 		return err
 	}
 	ctx = contextWithDomain(ctx, domain)
+	a.ensureDomainStorageUsageRow(ctx, domain)
 	if err := a.publicPublicationRequest("protect", domain); err != nil {
 		return err
 	}
 	var rollbackFailed bool
 	defer func() {
 		if !rollbackFailed {
-			_ = a.publicPublicationRequest("unprotect", domain)
+			resultErr = errors.Join(resultErr, a.publicPublicationRequest("unprotect", domain))
 		}
 	}()
 	partitioned := a.siteDatabaseRouter != nil && a.siteDatabaseRouter.partitioned
-	var backups []pageMoveFileBackup
+	files := pageMoveFiles{directory: filepath.Join(a.storageRootDir(), ".page-move-"+randomAccessToken())}
+	defer func() {
+		if !rollbackFailed && len(files.backups) != 0 {
+			_ = a.removeAllInsideStorage(files.directory)
+		}
+	}()
 	var plan pageMoveProtection
 	var prepared, committed bool
-	relations := []struct{ table, column string }{
-		{"pages", "path"}, {"published_pages", "path"}, {"revisions", "page_path"},
-		{"page_pending_deletions", "path"}, {"resource_page_uses", "page_path"},
-		{"page_import_sources", "page_path"}, {"file_metadata", "page_path"},
-		{"resource_public_paths", "public_path"},
-	}
 	moveContent := func(tx *sql.Tx) error {
 		if expectedVersion != "" {
 			var page aiPageView
-			err := tx.QueryRowContext(ctx, `SELECT path,title,html,published,EXISTS(SELECT 1 FROM page_pending_deletions WHERE domain=pages.domain AND path=pages.path),COALESCE((SELECT MAX(id) FROM revisions WHERE domain=pages.domain AND page_path=pages.path),0) FROM pages WHERE domain=? AND path=?`, domain, source).Scan(&page.Path, &page.Title, &page.HTML, &page.Published, &page.PendingDelete, &page.Version)
+			err := tx.QueryRowContext(ctx, `SELECT path,title,html,published,EXISTS(SELECT 1 FROM page_pending_deletions WHERE domain=pages.domain AND path=pages.path),COALESCE((SELECT id FROM revisions WHERE domain=pages.domain AND page_path=pages.path ORDER BY COALESCE(NULLIF(history_order,0),id) DESC LIMIT 1),0) FROM pages WHERE domain=? AND path=?`, domain, source).Scan(&page.Path, &page.Title, &page.HTML, &page.Published, &page.PendingDelete, &page.Version)
 			if err != nil {
 				return fmt.Errorf("%w: source page changed", aieditor.ErrVersionConflict)
 			}
@@ -24554,49 +24635,13 @@ func (a *App) movePageTreeWithSave(ctx context.Context, domain, source, destinat
 				return aieditor.ErrVersionConflict
 			}
 		}
-		paths := map[string]bool{}
-		hasPage := false
-		for _, relation := range relations {
-			rows, err := tx.QueryContext(ctx, `SELECT DISTINCT `+relation.column+` FROM `+relation.table+` WHERE domain=?`, domain)
-			if err != nil {
-				return err
-			}
-			for rows.Next() {
-				var value string
-				if err = rows.Scan(&value); err != nil {
-					rows.Close()
-					return err
-				}
-				if value == "" {
-					continue
-				}
-				if dirprotect.HasProtectedPrefix(value, destination) {
-					rows.Close()
-					return fmt.Errorf("%w: destination already contains content", aieditor.ErrVersionConflict)
-				}
-				if dirprotect.HasProtectedPrefix(value, source) {
-					if relation.table == "pages" || relation.table == "published_pages" {
-						paths[value] = true
-						hasPage = true
-					} else if relation.table == "resource_public_paths" {
-						if _, exists := paths[value]; !exists {
-							paths[value] = false
-						}
-					}
-				}
-			}
-			err = rows.Err()
-			rows.Close()
-			if err != nil {
-				return err
-			}
-		}
-		if !hasPage {
-			return errors.New("source page tree not found")
+		content, err := readPageMoveContent(ctx, tx, domain, move)
+		if err != nil {
+			return err
 		}
 		if !partitioned {
 			var err error
-			plan, err = preparePageMoveProtection(ctx, tx, domain, source, destination)
+			plan, err = preparePageMoveProtection(ctx, tx, domain, move)
 			if err != nil {
 				return err
 			}
@@ -24604,71 +24649,11 @@ func (a *App) movePageTreeWithSave(ctx context.Context, domain, source, destinat
 				return err
 			}
 		}
-		now := time.Now().UTC().Format(time.RFC3339)
-		for old, isPage := range paths {
-			target := pageMovePath(old, source, destination)
-			if _, err := tx.ExecContext(ctx, `DELETE FROM page_redirects WHERE domain=? AND old_path=? AND new_path=?`, domain, target, old); err != nil {
-				return err
-			}
-			var occupied int
-			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM page_redirects WHERE domain=? AND old_path=?`, domain, target).Scan(&occupied); err != nil {
-				return err
-			}
-			if occupied != 0 {
-				return fmt.Errorf("%w: destination is an existing redirect", aieditor.ErrVersionConflict)
-			}
-			if _, err := tx.ExecContext(ctx, `UPDATE page_redirects SET new_path=?,created_at=? WHERE domain=? AND new_path=?`, target, now, domain, old); err != nil {
-				return err
-			}
-			if err := updateOrInsertPageRedirect(ctx, tx, domain, old, target, now); err != nil {
-				return err
-			}
-			if !isPage {
-				continue
-			}
-			oldFile := filepath.Join(a.domainStaticDir(domain), staticRelativePathForPage(old))
-			newFile := filepath.Join(a.domainStaticDir(domain), staticRelativePathForPage(target))
-			if _, err := a.statInsideStorage(newFile); err == nil || !errors.Is(err, os.ErrNotExist) {
-				return fmt.Errorf("%w: destination static file exists or is inaccessible", aieditor.ErrVersionConflict)
-			}
-			previous, err := a.readFileInsideStorage(oldFile)
-			existed := err == nil
-			if errors.Is(err, os.ErrNotExist) {
-				var published string
-				err = tx.QueryRowContext(ctx, `SELECT html FROM published_pages WHERE domain=? AND path=?`, domain, old).Scan(&published)
-				if errors.Is(err, sql.ErrNoRows) {
-					continue
-				}
-				previous = []byte(published)
-			}
-			if err != nil {
-				return err
-			}
-			backups = append(backups, pageMoveFileBackup{filename: newFile})
-			if existed {
-				backups = append(backups, pageMoveFileBackup{oldFile, previous, true})
-			}
-			if err := a.writeAtomicStorageFile(newFile, previous); err != nil {
-				return err
-			}
-			if existed {
-				if err := a.removeInsideStorage(oldFile); err != nil {
-					return err
-				}
-			}
-		}
-		for _, relation := range relations {
-			column := relation.column
-			query := `UPDATE ` + relation.table + ` SET ` + column + `=? || substr(` + column + `,length(?)+1) WHERE domain=? AND (` + column + `=? OR substr(` + column + `,1,length(?)+1)=? || '/')`
-			if _, err := tx.ExecContext(ctx, query, destination, source, domain, source, source, source); err != nil {
-				return err
-			}
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE site_hidden_assets SET path=? || substr(path,length(?)+1) WHERE domain=? AND tree='page' AND (path=? OR substr(path,1,length(?)+1)=? || '/')`, destination, source, domain, source, source, source); err != nil {
+		if err := a.applyPageMoveContent(ctx, tx, domain, move, content, plan.mounts, &files); err != nil {
 			return err
 		}
 		if !partitioned {
-			if err := finishPageMoveProtection(ctx, tx, domain, source, destination); err != nil {
+			if err := finishPageMoveProtection(ctx, tx, domain, move, plan.before); err != nil {
 				return err
 			}
 		}
@@ -24686,9 +24671,15 @@ func (a *App) movePageTreeWithSave(ctx context.Context, domain, source, destinat
 				rollbackFailed = true
 			}
 			if err != nil {
-				for i := len(backups) - 1; i >= 0; i-- {
-					backup := backups[i]
-					if restoreErr := a.rollbackStorageFile(backup.filename, backup.content, backup.existed); restoreErr != nil {
+				for i := len(files.backups) - 1; i >= 0; i-- {
+					backup := files.backups[i]
+					var restoreErr error
+					if backup.saved != "" {
+						restoreErr = a.renameInsideStorage(backup.saved, backup.filename)
+					} else {
+						restoreErr = a.removeInsideStorage(backup.filename)
+					}
+					if restoreErr != nil && (backup.saved != "" || !errors.Is(restoreErr, os.ErrNotExist)) {
 						rollbackFailed = true
 						log.Printf("MOVE static rollback failed: %v", restoreErr)
 					}
@@ -24700,35 +24691,26 @@ func (a *App) movePageTreeWithSave(ctx context.Context, domain, source, destinat
 	if partitioned {
 		err = a.accountTransaction(ctx, func(tx *sql.Tx) error {
 			var prepareErr error
-			plan, prepareErr = preparePageMoveProtection(ctx, tx, domain, source, destination)
+			plan, prepareErr = preparePageMoveProtection(ctx, tx, domain, move)
 			return prepareErr
 		})
 		if err == nil {
 			prepared = true
-			err = a.accountTransaction(ctx, func(tx *sql.Tx) error {
+			err = a.accountTransaction(context.WithoutCancel(ctx), func(tx *sql.Tx) error {
 				// Revalidate the whole rule set inside its owner, and hold
 				// that owner until the content turn returns.
 				if err := checkPageMoveFrozen(ctx, tx, domain); err != nil {
 					return err
 				}
-				rules, err := readMovePasswordRules(ctx, tx, domain)
+				if err := plan.validateRules(ctx, tx, domain, move, false); err != nil {
+					return err
+				}
+				mounts, err := readPageMovePaths(ctx, tx, "domain_chroot_locations", "url_path", domain, "")
 				if err != nil {
 					return err
 				}
-				expected := make(map[string]string)
-				for _, rule := range plan.before {
-					expected[rule.Path] = rule.PasswordHash
-				}
-				for _, rule := range plan.added {
-					expected[rule.Path] = rule.PasswordHash
-				}
-				if len(rules) != len(expected) {
+				if !slices.Equal(mounts, plan.mounts) {
 					return aieditor.ErrVersionConflict
-				}
-				for _, rule := range rules {
-					if expected[rule.Path] != rule.PasswordHash {
-						return aieditor.ErrVersionConflict
-					}
 				}
 				if err := a.writeMovePasswordPrefixes(ctx, tx, domain); err != nil {
 					return err
@@ -24736,7 +24718,7 @@ func (a *App) movePageTreeWithSave(ctx context.Context, domain, source, destinat
 				// Do the fallible control SQL before the content transaction.
 				// It stays uncommitted until the content owner succeeds; the
 				// prefix file still guards both paths throughout the move.
-				if err := finishPageMoveProtection(ctx, tx, domain, source, destination); err != nil {
+				if err := finishPageMoveProtection(ctx, tx, domain, move, plan.before); err != nil {
 					return err
 				}
 				return runContent()
@@ -24744,6 +24726,23 @@ func (a *App) movePageTreeWithSave(ctx context.Context, domain, source, destinat
 		}
 	} else {
 		err = runContent()
+	}
+	if err != nil && committed {
+		// Content is already installed. Retry only the idempotent control
+		// updates while the destination is still protected from public reads.
+		boundary := context.WithoutCancel(ctx)
+		recoveryErr := a.accountTransaction(boundary, func(tx *sql.Tx) error {
+			if err := plan.validateRules(boundary, tx, domain, move, true); err != nil {
+				return err
+			}
+			return finishPageMoveProtection(boundary, tx, domain, move, plan.before)
+		})
+		rollbackFailed = recoveryErr != nil
+		if rollbackFailed {
+			err = errors.Join(err, recoveryErr)
+		} else {
+			err = nil
+		}
 	}
 	if err != nil && prepared && !committed && !rollbackFailed {
 		// If another writer has changed a copied rule, do not erase it.
@@ -24783,6 +24782,409 @@ func (a *App) movePageTreeWithSave(ctx context.Context, domain, source, destinat
 	return err
 }
 
+type pageMoveRelation struct {
+	table, column, filter string
+	paths                 []string
+}
+
+type pageMoveContent struct {
+	routes       map[string]string
+	pages        map[string]bool
+	staticOwners map[string]string
+	relations    []pageMoveRelation
+}
+
+func readPageMovePaths(ctx context.Context, tx *sql.Tx, table, column, domain, filter string) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT `+column+` FROM `+table+` WHERE domain=? AND `+column+`<>''`+filter+` ORDER BY `+column, domain)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var paths []string
+	for rows.Next() {
+		var pagePath string
+		if err := rows.Scan(&pagePath); err != nil {
+			return nil, err
+		}
+		paths = append(paths, pagePath)
+	}
+	return paths, rows.Err()
+}
+
+func readPageMoveContent(ctx context.Context, tx *sql.Tx, domain string, move pageTreeMove) (pageMoveContent, error) {
+	content := pageMoveContent{
+		routes:       make(map[string]string),
+		pages:        make(map[string]bool),
+		staticOwners: make(map[string]string),
+		relations: []pageMoveRelation{
+			{table: "pages", column: "path"},
+			{table: "published_pages", column: "path"},
+			{table: "revisions", column: "page_path"},
+			{table: "page_pending_deletions", column: "path"},
+			{table: "resource_page_uses", column: "page_path"},
+			{table: "page_import_sources", column: "page_path"},
+			{table: "file_metadata", column: "page_path"},
+			{table: "resource_public_paths", column: "public_path"},
+			{table: "site_hidden_assets", column: "path", filter: " AND tree='page'"},
+			{table: "page_template_scopes", column: "path"},
+		},
+	}
+	hasSourcePage := false
+	for index := range content.relations {
+		relation := &content.relations[index]
+		paths, err := readPageMovePaths(ctx, tx, relation.table, relation.column, domain, relation.filter)
+		if err != nil {
+			return content, err
+		}
+		isPage := relation.table == "pages" || relation.table == "published_pages"
+		for _, pagePath := range paths {
+			if !move.mergeExisting && dirprotect.HasProtectedPrefix(pagePath, move.destination) {
+				return content, fmt.Errorf("%w: destination already contains content", aieditor.ErrVersionConflict)
+			}
+			if isPage {
+				content.pages[pagePath] = true
+				staticPath := staticRelativePathForPage(pagePath)
+				if previous := content.staticOwners[staticPath]; previous != "" && previous != pagePath {
+					content.staticOwners[staticPath] = "\x00" // An ambiguous filename cannot be replaced.
+				} else {
+					content.staticOwners[staticPath] = pagePath
+				}
+			}
+			if !move.includes(pagePath) {
+				continue
+			}
+			if cleanPath(pagePath) != pagePath {
+				return content, fmt.Errorf("%w: source contains a noncanonical path", aieditor.ErrVersionConflict)
+			}
+			relation.paths = append(relation.paths, pagePath)
+			if isPage || relation.table == "resource_public_paths" {
+				content.routes[pagePath] = move.target(pagePath)
+			}
+			hasSourcePage = hasSourcePage || isPage
+		}
+	}
+	if !hasSourcePage {
+		return content, errors.New("source page tree not found")
+	}
+	return content, nil
+}
+
+func rewriteMovedPageLinks(source, domain, old string, routes map[string]string) string {
+	if len(routes) == 0 || pageContentKind(old, source) != "html" {
+		return source
+	}
+	base := &url.URL{Scheme: "https", Host: domain, Path: old}
+	return crawler.RewriteDocumentResourceReferences(source, func(reference string) string {
+		parsed, err := url.Parse(strings.TrimSpace(reference))
+		if err != nil || parsed.Path == "" || parsed.Opaque != "" || parsed.User != nil ||
+			parsed.Scheme != "" && parsed.Scheme != "http" && parsed.Scheme != "https" ||
+			parsed.Host != "" && !sameStaticExportHost(parsed.Host, domain) {
+			return reference
+		}
+		resolved := base.ResolveReference(parsed)
+		if target, found := routes[cleanPath(resolved.Path)]; found {
+			if query, err := url.ParseQuery(resolved.RawQuery); err == nil {
+				for flag := range query {
+					if sitebrushControlQueryFlag(flag) {
+						return reference
+					}
+				}
+			}
+			resolved.Path, resolved.RawPath = target, ""
+		} else if !strings.HasPrefix(resolved.Path, "/p/") || strings.HasPrefix(reference, "/") || parsed.Host != "" {
+			return reference
+		}
+		resolved.Scheme, resolved.Host = "", ""
+		return resolved.String()
+	})
+}
+
+func pageTemplateScope(pagePath string, scopes []string) string {
+	scope := "/"
+	for _, candidate := range scopes {
+		if len(candidate) > len(scope) && dirprotect.HasProtectedPrefix(pagePath, candidate) {
+			scope = candidate
+		}
+	}
+	return scope
+}
+
+func movePageRevisionHistory(ctx context.Context, tx *sql.Tx, domain, old, target string, routes map[string]string, revisionDelta *int64) error {
+	rows, err := tx.QueryContext(ctx, `SELECT id,page_path FROM revisions WHERE domain=? AND (page_path=? OR page_path=?) ORDER BY CASE WHEN page_path=? THEN 0 ELSE 1 END,COALESCE(NULLIF(history_order,0),id)`, domain, target, old, target)
+	if err != nil {
+		return err
+	}
+	type moveRevision struct {
+		id    int64
+		moved bool
+	}
+	var revisions []moveRevision
+	var hasDestination bool
+	for rows.Next() {
+		var revision moveRevision
+		var pagePath string
+		if err := rows.Scan(&revision.id, &pagePath); err != nil {
+			rows.Close()
+			return err
+		}
+		revision.moved = pagePath == old
+		hasDestination = hasDestination || !revision.moved
+		revisions = append(revisions, revision)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return err
+	}
+	// The ordering key fits below the next automatically allocated ID, so a
+	// later save naturally appends to the merged history.
+	for index, revision := range revisions {
+		if hasDestination {
+			if _, err := tx.ExecContext(ctx, `UPDATE revisions SET history_order=? WHERE id=?`, index+1, revision.id); err != nil {
+				return err
+			}
+		}
+		if !revision.moved || len(routes) == 0 {
+			continue
+		}
+		var source string
+		if err := tx.QueryRowContext(ctx, `SELECT html FROM revisions WHERE id=?`, revision.id).Scan(&source); err != nil {
+			return err
+		}
+		if rewritten := rewriteMovedPageLinks(source, domain, old, routes); rewritten != source {
+			*revisionDelta += int64(len(rewritten) - len(source))
+			if _, err := tx.ExecContext(ctx, `UPDATE revisions SET html=? WHERE id=?`, rewritten, revision.id); err != nil {
+				return err
+			}
+		}
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE revisions SET page_path=? WHERE domain=? AND page_path=?`, target, domain, old)
+	return err
+}
+
+func (a *App) applyPageMoveContent(ctx context.Context, tx *sql.Tx, domain string, move pageTreeMove, content pageMoveContent, mounts []string, files *pageMoveFiles) error {
+	now := time.Now().UTC().Format(time.RFC3339)
+	targetFiles := make(map[string]string)
+	var delta domainStorageUsage
+	var links map[string]string
+	if move.rewriteLinks {
+		links = content.routes
+	}
+	for _, old := range slices.Sorted(maps.Keys(content.routes)) {
+		target := content.routes[old]
+		for _, mount := range mounts {
+			if dirprotect.HasProtectedPrefix(old, mount) || dirprotect.HasProtectedPrefix(target, mount) {
+				return fmt.Errorf("%w: move intersects a mounted directory", aieditor.ErrVersionConflict)
+			}
+		}
+		if err := movePageRedirects(ctx, tx, domain, old, target, now, move.mergeExisting); err != nil {
+			return err
+		}
+		if !content.pages[old] {
+			continue
+		}
+		sourceFile, targetFile := staticRelativePathForPage(old), staticRelativePathForPage(target)
+		if content.staticOwners[sourceFile] != old || content.staticOwners[targetFile] != "" && content.staticOwners[targetFile] != target ||
+			targetFiles[targetFile] != "" {
+			return fmt.Errorf("%w: pages share a static filename", aieditor.ErrVersionConflict)
+		}
+		targetFiles[targetFile] = target
+		if err := a.movePageStaticFile(ctx, tx, domain, old, target, move.mergeExisting && content.pages[target], links, files, &delta.PublishedStaticBytes); err != nil {
+			return err
+		}
+		if move.mergeExisting {
+			for _, table := range []string{"pages", "published_pages", "page_pending_deletions", "site_hidden_assets"} {
+				filter := ""
+				if table == "site_hidden_assets" {
+					filter = " AND tree='page'"
+				}
+				if table == "pages" || table == "published_pages" {
+					var html string
+					err := tx.QueryRowContext(ctx, `SELECT COALESCE(html,'') FROM `+table+` WHERE domain=? AND path=?`, domain, target).Scan(&html)
+					if err != nil && !errors.Is(err, sql.ErrNoRows) {
+						return err
+					}
+					if table == "pages" {
+						delta.PageBytes -= int64(len(html))
+					} else {
+						delta.PublishedPageBytes -= int64(len(html))
+					}
+				}
+				if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE domain=? AND path=?`+filter, domain, target); err != nil {
+					return err
+				}
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM resource_public_paths WHERE domain=? AND public_path=?`, domain, target); err != nil {
+				return err
+			}
+		}
+	}
+	for _, relation := range content.relations {
+		for _, old := range relation.paths {
+			if err := movePageRelation(ctx, tx, domain, move, relation, old, links, content.pages, &delta); err != nil {
+				return err
+			}
+		}
+	}
+	if err := updatePageMoveStorage(ctx, tx, domain, delta); err != nil {
+		return err
+	}
+	if move.source == "/" {
+		_, err := tx.ExecContext(ctx, `INSERT INTO page_template_scopes(domain,path) VALUES(?,?) ON CONFLICT(domain,path) DO NOTHING`, domain, move.destination)
+		return err
+	}
+	return nil
+}
+
+func updatePageMoveStorage(ctx context.Context, tx *sql.Tx, domain string, delta domainStorageUsage) error {
+	if delta.PageBytes == 0 && delta.PublishedPageBytes == 0 && delta.RevisionBytes == 0 && delta.PublishedStaticBytes == 0 {
+		return nil
+	}
+	var current domainStorageUsage
+	if err := tx.QueryRowContext(ctx, `SELECT page_bytes,published_page_bytes,revision_bytes,published_static_bytes FROM domain_storage_usage WHERE domain=?`, domain).
+		Scan(&current.PageBytes, &current.PublishedPageBytes, &current.RevisionBytes, &current.PublishedStaticBytes); err != nil {
+		return err
+	}
+	pageBytes := max(0, current.PageBytes+delta.PageBytes)
+	publishedBytes := max(0, current.PublishedPageBytes+delta.PublishedPageBytes)
+	revisionBytes := max(0, current.RevisionBytes+delta.RevisionBytes)
+	staticBytes := max(0, current.PublishedStaticBytes+delta.PublishedStaticBytes)
+	totalDelta := pageBytes + publishedBytes + revisionBytes + staticBytes -
+		current.PageBytes - current.PublishedPageBytes - current.RevisionBytes - current.PublishedStaticBytes
+	result, err := tx.ExecContext(ctx, `UPDATE domain_storage_usage
+SET page_bytes=?,published_page_bytes=?,revision_bytes=?,published_static_bytes=?,updated_at=?
+WHERE domain=? AND (?<=0 OR page_bytes+published_page_bytes+revision_bytes+file_bytes+published_static_bytes+COALESCE(import_queue_bytes,0)+COALESCE(analytics_bytes,0)+COALESCE(analytics_reserved_bytes,0)+?<=limit_bytes)`,
+		pageBytes, publishedBytes, revisionBytes, staticBytes, time.Now().UTC().Format(time.RFC3339), domain, totalDelta, totalDelta)
+	if err != nil {
+		return err
+	}
+	updated, err := result.RowsAffected()
+	if err == nil && updated == 0 {
+		return errors.New("storage limit reached while moving pages")
+	}
+	return err
+}
+
+func movePageRedirects(ctx context.Context, tx *sql.Tx, domain, old, target, now string, merge bool) error {
+	query := `DELETE FROM page_redirects WHERE domain=? AND old_path=? AND new_path=?`
+	arguments := []any{domain, target, old}
+	if merge {
+		query = `DELETE FROM page_redirects WHERE domain=? AND old_path=?`
+		arguments = arguments[:2]
+	}
+	if _, err := tx.ExecContext(ctx, query, arguments...); err != nil {
+		return err
+	}
+	var occupied int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM page_redirects WHERE domain=? AND old_path=?`, domain, target).Scan(&occupied); err != nil {
+		return err
+	}
+	if occupied != 0 {
+		return fmt.Errorf("%w: destination is an existing redirect", aieditor.ErrVersionConflict)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE page_redirects SET new_path=?,created_at=? WHERE domain=? AND new_path=?`, target, now, domain, old); err != nil {
+		return err
+	}
+	return updateOrInsertPageRedirect(ctx, tx, domain, old, target, now)
+}
+
+func (a *App) movePageStaticFile(ctx context.Context, tx *sql.Tx, domain, old, target string, replace bool, routes map[string]string, files *pageMoveFiles, staticDelta *int64) error {
+	oldFile := filepath.Join(a.domainStaticDir(domain), staticRelativePathForPage(old))
+	newFile := filepath.Join(a.domainStaticDir(domain), staticRelativePathForPage(target))
+	targetInfo, err := a.statInsideStorage(newFile)
+	targetExists := err == nil
+	if err != nil && !errors.Is(err, os.ErrNotExist) || targetExists && (!replace || !targetInfo.Mode().IsRegular()) {
+		return fmt.Errorf("%w: destination static file exists or is inaccessible", aieditor.ErrVersionConflict)
+	}
+	previous, err := a.readFileInsideStorage(oldFile)
+	sourceExists := err == nil
+	if errors.Is(err, os.ErrNotExist) {
+		var published string
+		err = tx.QueryRowContext(ctx, `SELECT html FROM published_pages WHERE domain=? AND path=?`, domain, old).Scan(&published)
+		previous = []byte(published)
+	}
+	published := err == nil
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if targetExists {
+		*staticDelta -= targetInfo.Size()
+	}
+	if sourceExists {
+		*staticDelta -= int64(len(previous))
+	}
+	if targetExists || published {
+		if err := a.backupPageMoveFile(files, newFile, targetExists); err != nil {
+			return err
+		}
+		if published {
+			rewritten := rewriteMovedPageLinks(string(previous), domain, old, routes)
+			*staticDelta += int64(len(rewritten))
+			if err := a.writeAtomicStorageFile(newFile, []byte(rewritten)); err != nil {
+				return err
+			}
+		}
+	}
+	if sourceExists {
+		return a.backupPageMoveFile(files, oldFile, true)
+	}
+	return nil
+}
+
+func movePageRelation(ctx context.Context, tx *sql.Tx, domain string, move pageTreeMove, relation pageMoveRelation, old string, links map[string]string, pages map[string]bool, delta *domainStorageUsage) error {
+	target := move.target(old)
+	switch relation.table {
+	case "revisions":
+		return movePageRevisionHistory(ctx, tx, domain, old, target, links, &delta.RevisionBytes)
+	case "pages", "published_pages":
+		var source string
+		if err := tx.QueryRowContext(ctx, `SELECT html FROM `+relation.table+` WHERE domain=? AND path=?`, domain, old).Scan(&source); err != nil {
+			return err
+		}
+		rewritten := rewriteMovedPageLinks(source, domain, old, links)
+		if relation.table == "pages" {
+			delta.PageBytes += int64(len(rewritten) - len(source))
+		} else {
+			delta.PublishedPageBytes += int64(len(rewritten) - len(source))
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE `+relation.table+` SET path=?,html=? WHERE domain=? AND path=?`, target, rewritten, domain, old)
+		return err
+	case "resource_public_paths":
+		if pages[target] && !pages[old] {
+			return fmt.Errorf("%w: destination page occupies a resource URL", aieditor.ErrVersionConflict)
+		}
+		if move.mergeExisting {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM resource_public_paths WHERE domain=? AND public_path=?`, domain, target); err != nil {
+				return err
+			}
+		}
+	}
+	if move.mergeExisting {
+		// Copy composite-key associations as a set, then remove the source keys.
+		var columns, projection string
+		switch relation.table {
+		case "resource_page_uses":
+			columns, projection = "domain,file_name,original_uri,page_path", "domain,file_name,original_uri,?"
+		case "page_import_sources":
+			columns, projection = "domain,page_path,original_uri", "domain,?,original_uri"
+		case "page_pending_deletions", "page_template_scopes":
+			columns, projection = "domain,path", "domain,?"
+		case "site_hidden_assets":
+			columns, projection = "domain,tree,path", "domain,tree,?"
+		}
+		if columns != "" {
+			where := ` WHERE domain=? AND ` + relation.column + `=?` + relation.filter
+			if _, err := tx.ExecContext(ctx, `INSERT INTO `+relation.table+`(`+columns+`) SELECT `+projection+` FROM `+relation.table+where+` ON CONFLICT DO NOTHING`, target, domain, old); err != nil {
+				return err
+			}
+			_, err := tx.ExecContext(ctx, `DELETE FROM `+relation.table+where, domain, old)
+			return err
+		}
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE `+relation.table+` SET `+relation.column+`=? WHERE domain=? AND `+relation.column+`=?`+relation.filter, target, domain, old)
+	return err
+}
+
 func (a *App) movePageAction(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -24792,15 +25194,29 @@ func (a *App) movePageAction(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
+	domain := a.siteDomain(r.Context(), r)
+	lease, err := a.workspace.Enter(domain, 0, true, r.Context().Done())
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+	defer lease.Close(false)
+	if err := a.freezeWorkspaceEditable(r.Context(), domain); err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
 	source := cleanPath(r.URL.Path)
 	destination := strings.TrimSpace(r.FormValue("destination"))
-	if err := a.movePageTree(r.Context(), a.siteDomain(r.Context(), r), source, destination); err != nil {
+	if err := a.movePageTreeWithSave(r.Context(), domain, source, destination, "", nil, r.FormValue("merge_existing") == "1"); err != nil {
 		status := http.StatusInternalServerError
 		if errors.Is(err, aieditor.ErrInvalidRequest) {
 			status = http.StatusBadRequest
 		}
 		if errors.Is(err, aieditor.ErrVersionConflict) {
 			status = http.StatusConflict
+		}
+		if strings.Contains(err.Error(), "storage limit") {
+			status = http.StatusInsufficientStorage
 		}
 		http.Error(w, err.Error(), status)
 		return
@@ -24896,6 +25312,9 @@ func (a *App) commitPageSave(ctx context.Context, domain, previousPath, pagePath
 	moving := previousPath != pagePath
 	frozenState := 0
 	if moving {
+		if previousPath == "/" {
+			return aieditor.ErrInvalidRequest
+		}
 		if err := validatePageMove(previousPath, pagePath); err != nil {
 			return err
 		}
@@ -24990,7 +25409,7 @@ func (a *App) commitPageSave(ctx context.Context, domain, previousPath, pagePath
 		}
 		if options.expectedVersion != "" {
 			var currentRevision int
-			if err := transaction.QueryRowContext(ctx, `SELECT COALESCE(MAX(id),0) FROM revisions WHERE domain=? AND page_path=?`, domain, pagePath).Scan(&currentRevision); err != nil {
+			if err := transaction.QueryRowContext(ctx, `SELECT COALESCE((SELECT id FROM revisions WHERE domain=? AND page_path=? ORDER BY COALESCE(NULLIF(history_order,0),id) DESC LIMIT 1),0)`, domain, pagePath).Scan(&currentRevision); err != nil {
 				return err
 			}
 			currentVersion := strconv.Itoa(currentRevision)
@@ -25021,7 +25440,7 @@ func (a *App) commitPageSave(ctx context.Context, domain, previousPath, pagePath
 			if _, err := transaction.ExecContext(ctx, `UPDATE revisions SET is_active=? WHERE domain=? AND page_path=? AND id=?`, *options.revisionActive, domain, pagePath, options.revisionID); err != nil {
 				return err
 			}
-			err := transaction.QueryRowContext(ctx, `SELECT html FROM revisions WHERE domain=? AND page_path=? AND is_active=1 ORDER BY id DESC LIMIT 1`, domain, pagePath).Scan(&savedHTML)
+			err := transaction.QueryRowContext(ctx, `SELECT html FROM revisions WHERE domain=? AND page_path=? AND is_active=1 ORDER BY COALESCE(NULLIF(history_order,0),id) DESC LIMIT 1`, domain, pagePath).Scan(&savedHTML)
 			if errors.Is(err, sql.ErrNoRows) {
 				if pendingDeletion != 0 {
 					return nil
@@ -25066,12 +25485,20 @@ func (a *App) commitPageSave(ctx context.Context, domain, previousPath, pagePath
 		finalPages := []savedPage{}
 		targetFound := false
 		pageDelta, publishedDelta, revisionDelta, staticDelta := int64(0), int64(0), int64(0), int64(0)
+		var templateScopes []string
+		if !options.pageOnly && (len(changedBlocks) != 0 || !classActions.IsEmpty()) {
+			templateScopes, err = readPageMovePaths(ctx, transaction, "page_template_scopes", "path", domain, "")
+			if err != nil {
+				return err
+			}
+		}
+		sourceScope := pageTemplateScope(pagePath, templateScopes)
 		for _, previousPage := range previousPages {
 			nextPage := previousPage
 			if previousPage.path == pagePath {
 				targetFound = true
 				nextPage.title, nextPage.html, nextPage.published = title, savedHTML, true
-			} else if !options.pageOnly && pageContentKind(previousPage.path, previousPage.html) == "html" {
+			} else if !options.pageOnly && pageTemplateScope(previousPage.path, templateScopes) == sourceScope && pageContentKind(previousPage.path, previousPage.html) == "html" {
 				nextPage.html, _ = sitebrushtemplate.SynchronizeClasses(nextPage.html, classActions)
 				nextPage.html, _ = sitebrushtemplate.ReplaceBlocks(nextPage.html, changedBlocks)
 			}
@@ -25190,7 +25617,7 @@ func (a *App) commitPageSave(ctx context.Context, domain, previousPath, pagePath
 	}
 	var err error
 	if moving {
-		err = a.movePageTreeWithSave(ctx, domain, previousPath, pagePath, "", &pageMoveSave{write: writeSave, finish: finishSave})
+		err = a.movePageTreeWithSave(ctx, domain, previousPath, pagePath, "", &pageMoveSave{write: writeSave, finish: finishSave}, false)
 	} else {
 		var rollbackFailed bool
 		err = a.siteContentTransaction(ctx, writeSave, func(err error) { rollbackFailed = finishSave(err) })
@@ -30682,7 +31109,7 @@ func (a *App) revisionsPage(w http.ResponseWriter, r *http.Request) {
 	}
 	domain := a.siteDomain(r.Context(), r)
 	// The list shows only a short excerpt; full HTML is loaded by the preview route.
-	revisionRows, err := a.db.QueryContext(r.Context(), `SELECT id,page_path,SUBSTRING(html,1,120),created_at,is_active FROM revisions WHERE domain=? AND page_path=? ORDER BY id DESC`, domain, pagePath)
+	revisionRows, err := a.db.QueryContext(r.Context(), `SELECT id,page_path,SUBSTRING(html,1,120),created_at,is_active FROM revisions WHERE domain=? AND page_path=? ORDER BY COALESCE(NULLIF(history_order,0),id) DESC`, domain, pagePath)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -36422,7 +36849,7 @@ func (a *App) updateInvoiceStatusFromForm(r *http.Request, status string) string
 
 func (a *App) applyLatestActiveRevision(ctx context.Context, domain string, pagePath string) {
 	var latestActiveHTML string
-	err := a.db.QueryRowContext(ctx, `SELECT html FROM revisions WHERE domain=? AND page_path=? AND is_active=1 ORDER BY id DESC LIMIT 1`, domain, pagePath).Scan(&latestActiveHTML)
+	err := a.db.QueryRowContext(ctx, `SELECT html FROM revisions WHERE domain=? AND page_path=? AND is_active=1 ORDER BY COALESCE(NULLIF(history_order,0),id) DESC LIMIT 1`, domain, pagePath).Scan(&latestActiveHTML)
 	if err != nil {
 		a.removeManagedPage(ctx, domain, pagePath)
 		return
@@ -36504,7 +36931,7 @@ func (a *App) restoreRevision(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	err = a.siteContentTransaction(r.Context(), func(transaction *sql.Tx) error {
-		if _, err := transaction.ExecContext(r.Context(), `UPDATE revisions SET is_active=0 WHERE domain=? AND page_path=? AND id>? AND is_active=1`, domain, pagePath, revisionID); err != nil {
+		if _, err := transaction.ExecContext(r.Context(), `UPDATE revisions SET is_active=0 WHERE domain=? AND page_path=? AND COALESCE(NULLIF(history_order,0),id)>(SELECT COALESCE(NULLIF(history_order,0),id) FROM revisions WHERE id=?) AND is_active=1`, domain, pagePath, revisionID); err != nil {
 			return err
 		}
 		_, err := transaction.ExecContext(r.Context(), `UPDATE revisions SET is_active=1 WHERE domain=? AND page_path=? AND id=?`, domain, pagePath, revisionID)
@@ -50742,7 +51169,7 @@ func formatRetryCountdownSeconds(totalSeconds int) string {
 
 func (a *App) revisionMenuSummary(ctx context.Context, domain string, pagePath string) (int, int) {
 	var revisionID, revisionCount int
-	_ = a.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(CASE WHEN is_active=1 THEN id END),0),COUNT(1) FROM revisions WHERE domain=? AND page_path=?`, domain, pagePath).Scan(&revisionID, &revisionCount)
+	_ = a.db.QueryRowContext(ctx, `SELECT COALESCE((SELECT id FROM revisions WHERE domain=? AND page_path=? AND is_active=1 ORDER BY COALESCE(NULLIF(history_order,0),id) DESC LIMIT 1),0),COUNT(1) FROM revisions WHERE domain=? AND page_path=?`, domain, pagePath, domain, pagePath).Scan(&revisionID, &revisionCount)
 	return revisionID, revisionCount
 }
 
@@ -50784,7 +51211,7 @@ func (a *App) renderMissingPage(w http.ResponseWriter, r *http.Request, pagePath
 	if isAdmin {
 		domain := a.siteDomain(r.Context(), r)
 		translations := translationsForRequest(r)
-		rows, err := a.db.QueryContext(r.Context(), `SELECT id,created_at,is_active FROM revisions WHERE domain=? AND page_path=? ORDER BY id DESC LIMIT 12`, domain, cleanPath(pagePath))
+		rows, err := a.db.QueryContext(r.Context(), `SELECT id,created_at,is_active FROM revisions WHERE domain=? AND page_path=? ORDER BY COALESCE(NULLIF(history_order,0),id) DESC LIMIT 12`, domain, cleanPath(pagePath))
 		if err == nil {
 			revisions := make([]Revision, 0, 12)
 			for rows.Next() {
@@ -51126,7 +51553,7 @@ func buildContextMenuScript(isAdmin bool, isServerManager bool, isFrozen bool, p
 		}
 		moveLabel := template.JSEscapeString(translationOrDefault(translations, "menu_move", "Move"))
 		moveActionEntry := ""
-		if !isFrozen && pagePath != "/" {
+		if !isFrozen {
 			moveActionEntry = "<li class='SiteBrushContextMenu'><button type='button' data-sitebrush-action='move' class='SiteBrushContextMenuLink SiteBrushContextMenuButton'><img src='/p/static/tree.png' class='SiteBrushMenuIcon' alt=''>" + moveLabel + "</button></li>"
 		}
 		freezeActionEntry := "<li class='SiteBrushContextMenu SiteBrushSeparatedMenuItem'><button type='button' data-sitebrush-action='freeze' class='SiteBrushContextMenuLink SiteBrushContextMenuButton'><img src='/p/static/freeze.png' class='SiteBrushMenuIcon' alt=''>" + freezeLabel + "</button></li>"
@@ -51443,6 +51870,17 @@ func buildContextMenuScript(isAdmin bool, isServerManager bool, isFrozen bool, p
     modalElement.appendChild(csrfInput);
     modalElement.appendChild(actionRowElement);
     modalElement.appendChild(hintElement);
+    const mergeLabel = document.createElement("label");
+    mergeLabel.className = "SiteBrushMoveLabel";
+    const mergeInput = document.createElement("input");
+    mergeInput.type = "checkbox";
+    mergeInput.name = "merge_existing";
+    mergeInput.value = "1";
+    mergeLabel.appendChild(mergeInput);
+    const mergeText = document.createElement("span");
+    mergeText.textContent = " ` + template.JSEscapeString(translationOrDefault(translations, "move_page_merge", "Merge with existing pages. Use the moved content and keep both revision histories.")) + `";
+    mergeLabel.appendChild(mergeText);
+    modalElement.appendChild(mergeLabel);
     overlayElement.appendChild(modalElement);
     (document.body || document.documentElement).appendChild(overlayElement);
     function closeDialog() { overlayElement.remove(); }
@@ -59191,6 +59629,7 @@ func (a *App) checkpointPropertyDefinitions(control bool) []sitefreeze.Property 
 	}
 	return []sitefreeze.Property{
 		{Table: "page_redirects", Columns: []string{"old_path", "new_path", "created_at"}},
+		{Table: "page_template_scopes", Columns: []string{"path"}},
 		{Table: "file_metadata", Columns: []string{"file_name", "page_path", "size", "mime_type", "created_at", "updated_at", "source"}},
 		{Table: "resource_origins", Columns: []string{"file_name", "original_uri", "resolved_uri"}},
 		{Table: "resource_page_uses", Columns: []string{"file_name", "original_uri", "page_path"}},
@@ -60252,7 +60691,7 @@ func (a *App) countPublishChanges(ctx context.Context, domain string) (int, int,
 }
 
 func (a *App) collectPublishPageCandidates(ctx context.Context, domain string) ([]publishPageCandidate, error) {
-	revisionRows, err := a.db.QueryContext(ctx, `SELECT page_path,html FROM revisions WHERE domain=? AND is_active=1 ORDER BY page_path ASC, id DESC`, domain)
+	revisionRows, err := a.db.QueryContext(ctx, `SELECT page_path,html FROM revisions WHERE domain=? AND is_active=1 ORDER BY page_path ASC, COALESCE(NULLIF(history_order,0),id) DESC`, domain)
 	if err != nil && !isMissingPublishRevisionStoreError(err) {
 		return nil, err
 	}
@@ -60755,7 +61194,7 @@ func (a *App) collectDomainBackup(ctx context.Context, domain string) (domainBac
 		Redirects:       make([]backupRedirect, 0, 64),
 	}
 	latestRevisionHTMLByPath := make(map[string]string)
-	revisionRows, revisionErr := a.db.QueryContext(ctx, `SELECT page_path,html FROM revisions WHERE domain=? AND is_active=1 ORDER BY page_path ASC, id DESC`, domain)
+	revisionRows, revisionErr := a.db.QueryContext(ctx, `SELECT page_path,html FROM revisions WHERE domain=? AND is_active=1 ORDER BY page_path ASC, COALESCE(NULLIF(history_order,0),id) DESC`, domain)
 	if revisionErr == nil {
 		for revisionRows.Next() {
 			var pagePath string
