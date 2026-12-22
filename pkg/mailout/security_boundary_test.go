@@ -78,13 +78,13 @@ func TestDirectSenderSendValidationLookupAndFailoverBranches(t *testing.T) {
 	ctx := context.Background()
 	sender := DirectSender{}
 
-	if err := sender.Send(ctx, Message{From: "bad\r\nBcc:x", To: "to@example.com"}); err == nil {
+	if err := sender.Send(ctx, Message{From: "bad\r\nBcc:x", To: "to@fixture-com.sitebrush.com"}); err == nil {
 		t.Fatal("SECURITY: invalid sender address was accepted")
 	}
-	if err := sender.Send(ctx, Message{From: "from@example.com", To: "bad\r\nBcc:x"}); err == nil {
+	if err := sender.Send(ctx, Message{From: "from@fixture-com.sitebrush.com", To: "bad\r\nBcc:x"}); err == nil {
 		t.Fatal("SECURITY: invalid recipient address was accepted")
 	}
-	if err := sender.Send(ctx, Message{From: "from@example.com", To: "localuser"}); err == nil {
+	if err := sender.Send(ctx, Message{From: "from@fixture-com.sitebrush.com", To: "localuser"}); err == nil {
 		t.Fatal("recipient without domain was accepted")
 	}
 
@@ -92,26 +92,26 @@ func TestDirectSenderSendValidationLookupAndFailoverBranches(t *testing.T) {
 	sender.lookupHosts = func(context.Context, string) ([]string, error) {
 		return nil, sentinel
 	}
-	if err := sender.Send(ctx, Message{From: "from@example.com", To: "to@example.net"}); !errors.Is(err, sentinel) {
+	if err := sender.Send(ctx, Message{From: "from@fixture-com.sitebrush.com", To: "to@fixture-net.sitebrush.com"}); !errors.Is(err, sentinel) {
 		t.Fatalf("lookup error = %v, want sentinel", err)
 	}
 
 	sender.lookupHosts = func(context.Context, string) ([]string, error) {
 		return nil, nil
 	}
-	if err := sender.Send(ctx, Message{From: "from@example.com", To: "to@example.net"}); err == nil || !strings.Contains(err.Error(), "no mail hosts") {
+	if err := sender.Send(ctx, Message{From: "from@fixture-com.sitebrush.com", To: "to@fixture-net.sitebrush.com"}); err == nil || !strings.Contains(err.Error(), "no mail hosts") {
 		t.Fatalf("empty MX list error = %v", err)
 	}
 
 	var endpoints []string
 	sender.lookupHosts = func(context.Context, string) ([]string, error) {
-		return []string{"mx1.example.net", "mx2.example.net"}, nil
+		return []string{"mx1.fixture-net.sitebrush.com", "mx2.fixture-net.sitebrush.com"}, nil
 	}
 	sender.dialContext = func(_ context.Context, _, endpoint string) (net.Conn, error) {
 		endpoints = append(endpoints, endpoint)
 		return nil, errors.New("dial failed")
 	}
-	err := sender.Send(ctx, Message{From: "from@example.com", To: "to@example.net", Subject: "subject", Body: "body"})
+	err := sender.Send(ctx, Message{From: "from@fixture-com.sitebrush.com", To: "to@fixture-net.sitebrush.com", Subject: "subject", Body: "body"})
 	if err == nil || len(endpoints) != 2 {
 		t.Fatalf("MX failover attempts = %#v err=%v", endpoints, err)
 	}

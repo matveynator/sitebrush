@@ -234,6 +234,9 @@ var sitebrushComNetChanTLSPublicKey = ""
 type App struct {
 	controlIncidents      chan controlIncidentRequest
 	mailRecipientDNS      mailout.RecipientResolver
+	externalMail          bool
+	mailLoopbackRelay     string
+	mailLoopbackTLSRoots  *x509.CertPool
 	workspace             *sitefreeze.Gate
 	publicProxy           bool
 	publicStreamer        *publicsite.Streamer
@@ -5018,8 +5021,8 @@ func (a *App) runControlIncidentJournal(stop <-chan struct{}, requests <-chan co
 			records = nil
 		}
 	}
-	if migrated, changed := migrateSMTPSourceIncidents(records); changed {
-		records = migrated
+	records, smtpIncidentsMigrated := migrateSMTPSourceIncidents(records)
+	if closeReservedRecipientIncidents(records, time.Now().UTC()) || smtpIncidentsMigrated {
 		if err := a.saveControlIncidentJournal(filename, records); err != nil {
 			log.Printf("CONTROL incident journal migration failed: %v", err)
 		}
@@ -5124,6 +5127,24 @@ func (a *App) runControlIncidentJournal(stop <-chan struct{}, requests <-chan co
 			request.reply <- response
 		}
 	}
+}
+
+func closeReservedRecipientIncidents(records []controlIncident, now time.Time) bool {
+	changed := false
+	for index := range records {
+		incident := &records[index]
+		if incident.Event != "mail-recipient" || !incident.ClosedAt.IsZero() {
+			continue
+		}
+		domain, found := strings.CutPrefix(incident.ID, "mail-recipient-")
+		if !found || incident.Detail != domain+" · "+mailout.RecipientDomainInvalid || mailout.ValidateRecipient("recipient@"+domain) == nil {
+			continue
+		}
+		incident.Active = false
+		incident.ClosedBy, incident.ClosedAt = "SiteBrush", now
+		changed = true
+	}
+	return changed
 }
 
 func (a *App) saveControlIncidentJournal(filename string, records []controlIncident) error {
@@ -11154,6 +11175,7 @@ type serverRunConfig struct {
 	UpdateProbation      bool
 	UpdateChild          bool
 	PublicProxy          bool
+	ExternalMail         bool
 }
 
 func startProcessProfiler(config serverRunConfig, role string, stop <-chan struct{}) (*goprofile.Session, error) {
@@ -11668,6 +11690,7 @@ func main() {
 		AllowStorageFallback: !storagePathWasProvided && !dbPathWasProvided, PortWasProvided: flagWasProvided("port"),
 		DesktopMode: desktopMode, Debug: *debugMode, RequestTimings: *requestTimings, Profiler: *profiler, ProfilerLogOutput: profilerLogOutput,
 		UpdateProbation: *updateProbation, UpdateChild: *serverChild, PublicProxy: *publicProxy,
+		ExternalMail: true,
 	}
 	if *serviceWorker {
 		serverConfig.InheritedHTTP, serverConfig.InheritedHTTPS, err = servicepriv.InheritedListeners(parsedPorts.HTTPPort, parsedPorts.TLSEnabled)
@@ -11854,7 +11877,7 @@ func runSitebrushServer(ctx context.Context, config serverRunConfig) error {
 	}
 	var siteDatabaseRouter *perSiteDBRouter
 	aiCapabilityStatePath := filepath.Join(storageRealRoot, "security", "ai-capabilities.json")
-	application := &App{storagePath: effectiveStoragePath, storageRealRoot: storageRealRoot, dbPath: effectiveDBPath, debug: config.Debug, desktopMode: config.DesktopMode, nativeFileDialog: desktop.NativeFileDialogSupported(), grabTracker: newGrabProgressTracker(), grabCancels: newGrabCancelTracker(), trialPreviews: newPublicTrialPreviewStore(), paidTrialSlots: make(chan struct{}, 2), publishTracker: newPublishProgressTracker(), analyticsEvents: make(chan siteAnalyticsEvent, 1024), analyticsLosses: make(chan string, 64), browserAnalyticsLosses: make(chan string, 64), browserAnalytics: make(chan browserAnalyticsEnvelope, 512), analyticsConnections: make(chan struct{}, publicsite.VisitorAnalyticsLimit), analyticsHTTPConnections: make(chan struct{}, publicsite.VisitorAnalyticsLimit), aiCapabilities: nil}
+	application := &App{externalMail: config.ExternalMail, storagePath: effectiveStoragePath, storageRealRoot: storageRealRoot, dbPath: effectiveDBPath, debug: config.Debug, desktopMode: config.DesktopMode, nativeFileDialog: desktop.NativeFileDialogSupported(), grabTracker: newGrabProgressTracker(), grabCancels: newGrabCancelTracker(), trialPreviews: newPublicTrialPreviewStore(), paidTrialSlots: make(chan struct{}, 2), publishTracker: newPublishProgressTracker(), analyticsEvents: make(chan siteAnalyticsEvent, 1024), analyticsLosses: make(chan string, 64), browserAnalyticsLosses: make(chan string, 64), browserAnalytics: make(chan browserAnalyticsEnvelope, 512), analyticsConnections: make(chan struct{}, publicsite.VisitorAnalyticsLimit), analyticsHTTPConnections: make(chan struct{}, publicsite.VisitorAnalyticsLimit), aiCapabilities: nil}
 	application.requestTimings = startRequestTimingCounters(config.RequestTimings || config.Profiler, config.RequestTimings, ctx.Done(), "application")
 	application.profiler = profilerSession
 	profilerSession.SetTimings(application.requestTimings)
@@ -12006,7 +12029,9 @@ func runSitebrushServer(ctx context.Context, config serverRunConfig) error {
 			}
 		}
 	}()
-	application.mailRecipientDNS = net.DefaultResolver
+	if config.ExternalMail {
+		application.mailRecipientDNS = net.DefaultResolver
+	}
 	application.centralNetChanIdentity = application.startCentralNetChanIdentity(ctx.Done())
 	startBackground := func() {
 		application.startAnnouncementSubsystems(config.UpdateChild, ctx.Done())
@@ -39280,6 +39305,9 @@ func (a *App) enqueueServiceEmailContent(ctx context.Context, r *http.Request, c
 	if !route.UseRelay {
 		return a.enqueueEmail(ctx, message)
 	}
+	if err := a.validateMailRecipient(ctx, message); err != nil {
+		return err
+	}
 	request := serviceMailRequest{
 		RequestIP:        requestIP,
 		RequestedAt:      requestedAt,
@@ -39345,6 +39373,9 @@ func (a *App) sendServiceEmailNow(ctx context.Context, r *http.Request, codeKind
 	route := a.serviceMailRoute(ctx, domain, languageCode)
 	if !route.UseRelay {
 		return a.sendEmailNow(ctx, message)
+	}
+	if err := a.validateMailRecipient(ctx, message); err != nil {
+		return emailDeliveryResult{Message: message, Err: err}
 	}
 	sendCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
@@ -39463,6 +39494,9 @@ func recoveryConfirmationURL(r *http.Request, token string) string {
 }
 
 func (a *App) enqueueEmail(ctx context.Context, message mailout.Message) error {
+	if err := a.validateMailRecipient(ctx, message); err != nil {
+		return err
+	}
 	if a.durableMailTasks != nil {
 		route := a.currentSystemMailRoute(ctx)
 		message.From = route.from
@@ -39483,6 +39517,9 @@ func (a *App) enqueueEmail(ctx context.Context, message mailout.Message) error {
 }
 
 func (a *App) sendEmailNow(ctx context.Context, message mailout.Message) emailDeliveryResult {
+	if err := a.validateMailRecipient(ctx, message); err != nil {
+		return emailDeliveryResult{Message: message, Err: err}
+	}
 	if a.durableMailTasks != nil {
 		route := a.currentSystemMailRoute(ctx)
 		message.From = route.from
@@ -39925,6 +39962,12 @@ func (a *App) runDurableMailProcess(stop <-chan struct{}, tasks <-chan mailout.T
 }
 
 func (a *App) checkMailRecipient(stop <-chan struct{}, message mailout.Message, newMail bool) error {
+	if err := mailout.ValidateRecipient(message.To); err != nil {
+		if newMail {
+			a.recordMailRecipientRejection(context.Background(), message, err)
+		}
+		return err
+	}
 	if a.mailRecipientDNS == nil {
 		return nil
 	}
@@ -39939,19 +39982,32 @@ func (a *App) checkMailRecipient(stop <-chan struct{}, message mailout.Message, 
 	}()
 	_, err := mailout.ResolveRecipient(dnsContext, a.mailRecipientDNS, message.To)
 	failure := mailDeliveryFailure(err)
-	// An address rejected locally has no bearing on the server's mail health.
-	if failure != mailout.RecipientDomainInvalid && (dnsContext.Err() == nil || errors.Is(dnsContext.Err(), context.DeadlineExceeded)) {
+	// Permanent recipient failures belong to the message. A DNS outage affects delivery health.
+	if dnsContext.Err() == nil || errors.Is(dnsContext.Err(), context.DeadlineExceeded) {
 		domain := emailAddressDomain(message.To)
 		if domain != "" {
-			a.recordMailHealth("mail-recipient-"+domain, "mail-recipient", domain+" · "+failure, err != nil)
+			a.recordMailHealth("mail-recipient-"+domain, "mail-recipient", domain+" · "+failure, err != nil && !mailout.IsPermanentFailure(err))
 		}
 	}
 	if err != nil && newMail && mailout.IsPermanentFailure(err) {
-		a.recordMailMonitorEvent(dnsContext, mailmonitor.Event{
-			FlowID: message.MonitorFlowID, Kind: message.Kind, Stage: "failed",
-			Domain: mailMonitorDomainForMessage(message), Recipient: message.To,
-			Detail: (mailmonitor.Diagnostic{Sender: mailmonitor.JournalMailbox(message.From), Failure: failure}).String(),
-		})
+		a.recordMailRecipientRejection(dnsContext, message, err)
+	}
+	return err
+}
+
+func (a *App) recordMailRecipientRejection(ctx context.Context, message mailout.Message, err error) {
+	a.recordMailMonitorEvent(ctx, mailmonitor.Event{
+		FlowID: message.MonitorFlowID, Kind: message.Kind, Stage: "failed",
+		Domain: mailMonitorDomainForMessage(message), Recipient: message.To,
+		ClientIP: message.MonitorClientIP,
+		Detail:   (mailmonitor.Diagnostic{Sender: mailmonitor.JournalMailbox(message.From), Failure: mailDeliveryFailure(err)}).String(),
+	})
+}
+
+func (a *App) validateMailRecipient(ctx context.Context, message mailout.Message) error {
+	err := mailout.ValidateRecipient(message.To)
+	if err != nil {
+		a.recordMailRecipientRejection(ctx, message, err)
 	}
 	return err
 }
@@ -40320,10 +40376,14 @@ func (a *App) serviceMailRoute(ctx context.Context, domain, languageCode string)
 	if strings.EqualFold(strings.TrimSpace(os.Getenv("SITEBRUSH_SERVICE_MAIL_MODE")), "local") {
 		return serviceMailRoute{Reason: "local mail mode is configured"}
 	}
+	configuredRelay := strings.TrimSpace(os.Getenv("SITEBRUSH_SERVICE_MAIL_RELAY_URL"))
+	if !a.mailRelayURLAllowed(configuredRelay) {
+		return serviceMailRoute{Reason: "external mail is disabled for this runtime"}
+	}
 	if !a.serviceMailRelayEnabled(ctx) {
 		return serviceMailRoute{Reason: "service mail relay is disabled"}
 	}
-	if configuredRelay := strings.TrimSpace(os.Getenv("SITEBRUSH_SERVICE_MAIL_RELAY_URL")); configuredRelay != "" {
+	if configuredRelay != "" {
 		return serviceMailRoute{UseRelay: true, RelayURLs: []string{configuredRelay}, Reason: "configured relay"}
 	}
 	relayDomains := []string{"sitebrush.com", "sitebrush.ru"}
@@ -41159,6 +41219,11 @@ func firstNonEmpty(values ...string) string {
 }
 
 func (a *App) sendServiceMailThroughRelayChain(ctx context.Context, route serviceMailRoute, request *serviceMailRequest) (string, error) {
+	if request.Recipient != "" {
+		if err := mailout.ValidateRecipient(request.Recipient); err != nil {
+			return "", err
+		}
+	}
 	if len(route.RelayURLs) == 0 {
 		return "", errors.New("relay url is empty")
 	}
@@ -41605,7 +41670,7 @@ func (a *App) sendHostingSnapshotWithRegistration(ctx context.Context, snapshotU
 		if err != nil {
 			return err
 		}
-		return postServiceMailRelayPayload(ctx, snapshotURL, encrypted, payload, true)
+		return a.postServiceMailRelayPayload(ctx, snapshotURL, encrypted, payload, true)
 	}
 	err := a.sendSignedRequestCompatible(ctx, request, deliver)
 	var rejection serviceMailRelayRejection
@@ -41673,7 +41738,7 @@ func (a *App) reportHostingSnapshot(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
-			return postServiceMailRelayPayload(ctx, snapshotURL, encrypted, payload, true)
+			return a.postServiceMailRelayPayload(ctx, snapshotURL, encrypted, payload, true)
 		})
 		return nil
 	}
@@ -42299,6 +42364,10 @@ func (a *App) reportHostingSnapshotNetChan(ctx context.Context, snapshot *hostin
 		deliveries = startHostingSnapshotNetChanDeliveryWorker(ctx.Done(), a.centralNetChanIdentity)
 	}
 	for _, address := range addresses {
+		if !a.mailRelayAddressAllowed(address) {
+			lastErr = errExternalMailDisabled
+			continue
+		}
 		attempt, cancel := context.WithTimeout(ctx, 9*time.Second)
 		deliver := func(payload []byte) error {
 			return sendHostingSnapshotNetChanPayload(attempt, deliveries, address, payload)
@@ -42373,7 +42442,7 @@ func (a *App) startCentralNetChanIdentity(stop <-chan struct{}) *centralNetChanI
 		results := make(chan centralNetChanIdentityResponse, 1)
 		fetching := false
 		startFetch := func() {
-			if fetching || !errors.Is(current.err, errCentralNetChanIdentityMissing) {
+			if fetching || !a.externalMail || !errors.Is(current.err, errCentralNetChanIdentityMissing) {
 				return
 			}
 			fetching = true
@@ -43456,6 +43525,14 @@ func (a *App) sendServiceMailThroughRelay(ctx context.Context, relayURL string, 
 	if strings.TrimSpace(relayURL) == "" {
 		return errors.New("relay url is empty")
 	}
+	if !a.mailRelayURLAllowed(relayURL) {
+		return errExternalMailDisabled
+	}
+	if request.Recipient != "" {
+		if err := mailout.ValidateRecipient(request.Recipient); err != nil {
+			return err
+		}
+	}
 	relayRequest := *request
 	snapshotRequired := relayRequest.HostingSnapshot != nil
 	if err := a.attachHostingSnapshotToServiceMailRequest(ctx, relayURL, &relayRequest); err != nil {
@@ -43471,7 +43548,7 @@ func (a *App) sendServiceMailThroughRelay(ctx context.Context, relayURL string, 
 			return err
 		}
 		reports := make(chan string, 1)
-		deliveryErr := postServiceMailRelayPayload(ctx, relayURL, encrypted, payload, false, reports)
+		deliveryErr := a.postServiceMailRelayPayload(ctx, relayURL, encrypted, payload, false, reports)
 		select {
 		case details := <-reports:
 			stage := "transport_sent"
@@ -43537,6 +43614,18 @@ func (a *App) sendMailoutTaskThroughNetChan(ctx context.Context, record mailout.
 }
 
 func (a *App) sendServiceMailNetChanRequest(ctx context.Context, request *serviceMailRequest, transportReports ...chan<- string) (response sitebrushNetChanResponse, deliveryErr error) {
+	address := strings.TrimSpace(os.Getenv("SITEBRUSH_SERVICE_MAIL_NETCHAN_ADDRESS"))
+	if address == "" {
+		address = net.JoinHostPort("sitebrush.com", hostingSnapshotNetChanPort)
+	}
+	if !a.mailRelayAddressAllowed(address) {
+		return sitebrushNetChanResponse{}, errExternalMailDisabled
+	}
+	if request.Recipient != "" {
+		if err := mailout.ValidateRecipient(request.Recipient); err != nil {
+			return sitebrushNetChanResponse{}, err
+		}
+	}
 	protocolReports := make(chan netchantransport.ConnectionReport, 2)
 	protocol := "not_connected"
 	port := 0
@@ -43585,10 +43674,6 @@ func (a *App) sendServiceMailNetChanRequest(ctx context.Context, request *servic
 	}
 	if int64(len(payload)) > hostingSnapshotNetChanPayloadLimitBytes {
 		return sitebrushNetChanResponse{}, mailout.PermanentError{Err: errors.New("mail relay payload exceeds 256 KiB")}
-	}
-	address := strings.TrimSpace(os.Getenv("SITEBRUSH_SERVICE_MAIL_NETCHAN_ADDRESS"))
-	if address == "" {
-		address = net.JoinHostPort("sitebrush.com", hostingSnapshotNetChanPort)
 	}
 	publicKey, err := centralNetChanPublicKey(a.centralNetChanIdentity, ctx.Done())
 	if err != nil {
@@ -43824,7 +43909,41 @@ func (a *App) signServiceMailRequest(ctx context.Context, request *serviceMailRe
 	return nil
 }
 
-func postServiceMailRelayPayload(ctx context.Context, relayURL string, payload, plainPayload []byte, fallback bool, reports ...chan<- string) (deliveryErr error) {
+var errExternalMailDisabled = errors.New("external mail is disabled for this runtime")
+
+// Only a fixture registered for this runtime may receive local relay traffic.
+func (a *App) mailRelayAddressAllowed(address string) bool {
+	if a.externalMail {
+		return true
+	}
+	host, port, err := net.SplitHostPort(address)
+	return err == nil && port != "" && address == a.mailLoopbackRelay && net.ParseIP(host).IsLoopback()
+}
+
+func (a *App) mailRelayURLAllowed(rawURL string) bool {
+	if a.externalMail {
+		return true
+	}
+	parsed, err := url.Parse(rawURL)
+	return err == nil && (parsed.Scheme == "http" || parsed.Scheme == "https") && a.mailRelayAddressAllowed(parsed.Host)
+}
+
+func (a *App) postServiceMailRelayPayload(ctx context.Context, relayURL string, payload, plainPayload []byte, fallback bool, reports ...chan<- string) (deliveryErr error) {
+	if !a.mailRelayURLAllowed(relayURL) {
+		return errExternalMailDisabled
+	}
+	client := http.DefaultClient
+	if !a.externalMail {
+		// Loopback fixtures must remain local even when a proxy or redirect is configured.
+		transport := &http.Transport{
+			ForceAttemptHTTP2: true,
+			TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: a.mailLoopbackTLSRoots},
+		}
+		defer transport.CloseIdleConnections()
+		client = &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}}
+	}
 	connections := make(chan netchantransport.ConnectionReport, 2)
 	protocol := "not_connected"
 	status := 0
@@ -43868,7 +43987,7 @@ func postServiceMailRelayPayload(ctx context.Context, relayURL string, payload, 
 	}}
 	httpRequest = httpRequest.WithContext(httptrace.WithClientTrace(httpRequest.Context(), trace))
 	httpRequest.Header.Set("Content-Type", "application/json")
-	httpResponse, err := http.DefaultClient.Do(httpRequest)
+	httpResponse, err := client.Do(httpRequest)
 	if err != nil {
 		return err
 	}
@@ -44203,8 +44322,11 @@ func (a *App) handleServiceMailRelayRequest(ctx context.Context, r *http.Request
 		request.MailMetadata.RelayTransport = mailmonitor.SafeTransport(request.MailMetadata.RelayTransport)
 	}
 	if !serviceMailKindIsInstallationRegistration(request.CodeKind) {
-		if _, err := stdmail.ParseAddress(strings.TrimSpace(request.Recipient)); err != nil {
+		if recipientDomain == "" {
 			return "recipient is invalid", http.StatusBadRequest
+		}
+		if err := mailout.ValidateRecipient(request.Recipient); err != nil {
+			return err.Error(), http.StatusUnprocessableEntity
 		}
 	}
 	responseMessage := ""
@@ -45184,6 +45306,9 @@ func (a *App) deleteRegistrationConfirmation(ctx context.Context, token string) 
 
 func (a *App) defaultEmailSender(transportReports ...chan<- string) mailout.Sender {
 	sender := a.sendEmail
+	if sender == nil && !a.externalMail {
+		sender = func(context.Context, mailout.Message) error { return errExternalMailDisabled }
+	}
 	if sender == nil {
 		hostName := strings.TrimSpace(os.Getenv("SITEBRUSH_SMTP_HOSTNAME"))
 		if hostName == "" {

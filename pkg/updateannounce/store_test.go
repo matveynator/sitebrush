@@ -98,7 +98,7 @@ func TestCampaignJournalDomainSurvivesOutboxReload(t *testing.T) {
 		t.Fatalf("campaign journal: %+v, %v", events, err)
 	}
 	for _, event := range events {
-		if event.Domain != "sitebrush.com" || event.Recipient != "owner@example.com" || event.MessageID != record.ID {
+		if event.Domain != "sitebrush.com" || event.Recipient != "owner@fixture-com.sitebrush.com" || event.MessageID != record.ID {
 			t.Fatalf("campaign lost monitoring metadata: %+v", event)
 		}
 	}
@@ -110,13 +110,13 @@ func TestUpdateCampaignCancellationExpiryAndOneMailForSeveralInstallations(t *te
 	for _, query := range []string{
 		`INSERT INTO service_mail_installations(installation_id,public_key,blocked) VALUES('installation-2','key-2',0)`,
 		`INSERT INTO client_hostings(installation_id,installation_kind,server_domain) VALUES('installation-2','server','second.example')`,
-		`INSERT INTO registry_installation_roles(installation_id,email,role,scope,domain) VALUES('installation-2','owner@example.com','superadmin','installation','')`,
+		`INSERT INTO registry_installation_roles(installation_id,email,role,scope,domain) VALUES('installation-2','owner@fixture-com.sitebrush.com','superadmin','installation','')`,
 	} {
 		if _, err := database.Exec(query); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := (hostingandsupport.Store{DB: database}).UpsertServiceMailRecipient(context.Background(), "installation-2", "owner@example.com", "verified", "confirmed"); err != nil {
+	if err := (hostingandsupport.Store{DB: database}).UpsertServiceMailRecipient(context.Background(), "installation-2", "owner@fixture-com.sitebrush.com", "verified", "confirmed"); err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC()
@@ -126,7 +126,7 @@ func TestUpdateCampaignCancellationExpiryAndOneMailForSeveralInstallations(t *te
 	if err := updateannounce.Queue(database, now); err != nil {
 		t.Fatal(err)
 	}
-	_, installations, err := updateannounce.Delivery(database, "21", "owner@example.com", now)
+	_, installations, err := updateannounce.Delivery(database, "21", "owner@fixture-com.sitebrush.com", now)
 	if err != nil || len(installations) != 2 {
 		t.Fatal("owner's installations were not grouped", len(installations), err)
 	}
@@ -134,13 +134,13 @@ func TestUpdateCampaignCancellationExpiryAndOneMailForSeveralInstallations(t *te
 	if err := database.QueryRow(`SELECT COUNT(1) FROM mail_outbox`).Scan(&count); err != nil || count != 1 {
 		t.Fatal("several installations generated multiple emails", count, err)
 	}
-	if _, _, err := updateannounce.Delivery(database, "21", "owner@example.com", now.Add(8*24*time.Hour)); err == nil {
+	if _, _, err := updateannounce.Delivery(database, "21", "owner@fixture-com.sitebrush.com", now.Add(8*24*time.Hour)); err == nil {
 		t.Fatal("expired campaign remained deliverable")
 	}
 	if err := updateannounce.Cancel(database, "21"); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := updateannounce.Delivery(database, "21", "owner@example.com", now); err == nil {
+	if _, _, err := updateannounce.Delivery(database, "21", "owner@fixture-com.sitebrush.com", now); err == nil {
 		t.Fatal("canceled campaign remained deliverable")
 	}
 }
@@ -150,14 +150,14 @@ func seedAnnouncementOwner(t *testing.T, database *sql.DB) {
 	queries := []string{
 		`INSERT INTO service_mail_installations(installation_id,public_key,blocked) VALUES('installation-1','test-key',0)`,
 		`INSERT INTO client_hostings(installation_id,installation_kind,sitebrush_version,server_domain) VALUES('installation-1','server','1','server.example')`,
-		`INSERT INTO registry_installation_roles(installation_id,email,role,scope,domain) VALUES('installation-1','owner@example.com','superadmin','installation','')`,
+		`INSERT INTO registry_installation_roles(installation_id,email,role,scope,domain) VALUES('installation-1','owner@fixture-com.sitebrush.com','superadmin','installation','')`,
 	}
 	for _, query := range queries {
 		if _, err := database.Exec(query); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := (hostingandsupport.Store{DB: database}).UpsertServiceMailRecipient(context.Background(), "installation-1", "owner@example.com", "verified", "confirmed"); err != nil {
+	if err := (hostingandsupport.Store{DB: database}).UpsertServiceMailRecipient(context.Background(), "installation-1", "owner@fixture-com.sitebrush.com", "verified", "confirmed"); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -248,7 +248,7 @@ func TestCampaignValidationAndLiveAuthorizationChanges(t *testing.T) {
 	if err := updateannounce.Queue(database, now); err != nil {
 		t.Fatal(err)
 	}
-	campaign, installations, err := updateannounce.Delivery(database, "21", "owner@example.com", now)
+	campaign, installations, err := updateannounce.Delivery(database, "21", "owner@fixture-com.sitebrush.com", now)
 	if err != nil || len(installations) != 1 || campaign.Reason != "security" {
 		t.Fatal(campaign, installations, err)
 	}
@@ -260,18 +260,18 @@ func TestCampaignValidationAndLiveAuthorizationChanges(t *testing.T) {
 		if _, err := database.Exec(queries[0]); err != nil {
 			t.Fatal(err)
 		}
-		if _, installations, err := updateannounce.Delivery(database, "21", "owner@example.com", now); err != nil || len(installations) != 0 {
+		if _, installations, err := updateannounce.Delivery(database, "21", "owner@fixture-com.sitebrush.com", now); err != nil || len(installations) != 0 {
 			t.Fatal("revoked authorization retained", installations, err)
 		}
 		if _, err := database.Exec(queries[1]); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := updateannounce.Mark(database, "21", "owner@example.com", "unrecognized"); err == nil {
+	if err := updateannounce.Mark(database, "21", "owner@fixture-com.sitebrush.com", "unrecognized"); err == nil {
 		t.Fatal("invalid delivery state accepted")
 	}
 	for _, status := range []string{"sent", "skipped", "failed"} {
-		if err := updateannounce.Mark(database, "21", "owner@example.com", status); err != nil {
+		if err := updateannounce.Mark(database, "21", "owner@fixture-com.sitebrush.com", status); err != nil {
 			t.Fatal(err)
 		}
 		campaigns, err := updateannounce.Campaigns(database)
@@ -312,7 +312,7 @@ func TestCanceledCampaignSettlesAndCorruptRecordsFailClosed(t *testing.T) {
 	if _, err := database.Exec(`UPDATE release_campaign_deliveries SET installations='invalid JSON'`); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := updateannounce.Delivery(database, "21", "owner@example.com", now); err == nil {
+	if _, _, err := updateannounce.Delivery(database, "21", "owner@fixture-com.sitebrush.com", now); err == nil {
 		t.Fatal("corrupt recipient contact accepted")
 	}
 	if err := updateannounce.Cancel(database, "21"); err != nil {
@@ -331,7 +331,7 @@ func TestCanceledCampaignSettlesAndCorruptRecordsFailClosed(t *testing.T) {
 	if err := updateannounce.Queue(database, now); err == nil {
 		t.Fatal("corrupt expiry accepted")
 	}
-	if _, _, err := updateannounce.Delivery(database, "21", "owner@example.com", now); err == nil {
+	if _, _, err := updateannounce.Delivery(database, "21", "owner@fixture-com.sitebrush.com", now); err == nil {
 		t.Fatal("corrupt delivery expiry accepted")
 	}
 	if _, err := database.Exec(`DROP TABLE release_campaigns`); err != nil {

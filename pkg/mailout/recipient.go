@@ -30,20 +30,46 @@ const (
 	RecipientConnectionRefused = "Recipient SMTP server refused the connection"
 )
 
+// ValidateRecipient checks whether an address is eligible for delivery without consulting DNS.
+func ValidateRecipient(recipient string) error {
+	address, err := parseSingleAddress(recipient)
+	if err != nil {
+		return invalidRecipient()
+	}
+	_, err = validateRecipientDomain(addressDomain(address))
+	return err
+}
+
+func invalidRecipient() error {
+	return PermanentError{Err: RecipientRouteError{Reason: RecipientDomainInvalid}}
+}
+
+func validateRecipientDomain(domain string) (string, error) {
+	domain, err := idna.Lookup.ToASCII(domain)
+	domain = strings.TrimSuffix(strings.ToLower(domain), ".")
+	if err != nil || !strings.Contains(domain, ".") || net.ParseIP(domain) != nil {
+		return "", invalidRecipient()
+	}
+	for _, reserved := range [...]string{"example", "example.com", "example.net", "example.org", "invalid", "test", "localhost"} {
+		if domain == reserved || strings.HasSuffix(domain, "."+reserved) {
+			return "", invalidRecipient()
+		}
+	}
+	return domain, nil
+}
+
 func ResolveRecipient(ctx context.Context, resolver RecipientResolver, recipient string) ([]string, error) {
 	address, err := parseSingleAddress(recipient)
 	if err != nil {
-		return nil, PermanentError{Err: RecipientRouteError{Reason: RecipientDomainInvalid}}
+		return nil, invalidRecipient()
 	}
 	return resolveRecipientDomain(ctx, resolver, addressDomain(address))
 }
 
 func resolveRecipientDomain(ctx context.Context, resolver RecipientResolver, domain string) ([]string, error) {
-	domain, err := idna.Lookup.ToASCII(domain)
-	if err != nil || !strings.Contains(domain, ".") || net.ParseIP(domain) != nil ||
-		strings.HasSuffix(domain, ".example") || strings.HasSuffix(domain, ".invalid") ||
-		strings.HasSuffix(domain, ".test") || strings.HasSuffix(domain, ".localhost") {
-		return nil, PermanentError{Err: RecipientRouteError{Reason: RecipientDomainInvalid}}
+	domain, err := validateRecipientDomain(domain)
+	if err != nil {
+		return nil, err
 	}
 	fail := func(reason string) ([]string, error) {
 		return nil, PermanentError{Err: RecipientRouteError{Reason: reason}}

@@ -76,11 +76,11 @@ func (sender DirectSender) Send(ctx context.Context, message Message) error {
 	}
 	toAddress, err := parseSingleAddress(message.To)
 	if err != nil {
-		return fmt.Errorf("recipient address: %w", err)
+		return fmt.Errorf("recipient address: %w", invalidRecipient())
 	}
-	recipientDomain := addressDomain(toAddress)
-	if recipientDomain == "" {
-		return errors.New("recipient address has no domain")
+	recipientDomain, err := validateRecipientDomain(addressDomain(toAddress))
+	if err != nil {
+		return err
 	}
 	lookupHosts := sender.lookupHosts
 	if lookupHosts == nil {

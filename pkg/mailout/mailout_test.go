@@ -36,14 +36,14 @@ func TestBuildMessagePayloadIncludesMessageID(t *testing.T) {
 
 func TestDirectSenderValidatesAddressesBeforeDNSAndHonorsCancellation(t *testing.T) {
 	sender := DirectSender{}
-	if err := sender.Send(context.Background(), Message{From: "invalid", To: "recipient@example.com"}); err == nil {
+	if err := sender.Send(context.Background(), Message{From: "invalid", To: "recipient@fixture-com.sitebrush.com"}); err == nil {
 		t.Fatal("invalid sender address accepted")
 	}
-	if err := sender.Send(context.Background(), Message{From: "sender@example.com", To: "invalid"}); err == nil {
+	if err := sender.Send(context.Background(), Message{From: "sender@fixture-com.sitebrush.com", To: "invalid"}); err == nil {
 		t.Fatal("invalid recipient address accepted")
 	}
-	fromAddress, err := parseSingleAddress(" Sender <sender@example.com> ")
-	if err != nil || addressDomain(fromAddress) != "example.com" {
+	fromAddress, err := parseSingleAddress(" Sender <sender@fixture-com.sitebrush.com> ")
+	if err != nil || addressDomain(fromAddress) != "fixture-com.sitebrush.com" {
 		t.Fatalf("parsed sender=%v err=%v", fromAddress, err)
 	}
 	if addressDomain(nil) != "" || addressDomain(&mail.Address{Address: "invalid"}) != "" {
@@ -51,12 +51,12 @@ func TestDirectSenderValidatesAddressesBeforeDNSAndHonorsCancellation(t *testing
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := sender.sendToHost(ctx, "mx.example.com", "sender@example.com", "recipient@example.com", []byte("body")); !errors.Is(err, context.Canceled) {
+	if err := sender.sendToHost(ctx, "mx.fixture-com.sitebrush.com", "sender@fixture-com.sitebrush.com", "recipient@fixture-com.sitebrush.com", []byte("body")); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled send error=%v", err)
 	}
 	lookupContext, lookupCancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 	defer lookupCancel()
-	if _, err := lookupMailHosts(lookupContext, "example.com"); err == nil {
+	if _, err := lookupMailHosts(lookupContext, "fixture-com.sitebrush.com"); err == nil {
 		t.Fatal("MX lookup ignored expired context")
 	}
 }
@@ -99,7 +99,7 @@ func TestOutboxPersistsDeduplicatesAndRecoversDelivery(t *testing.T) {
 		ID:        "stable-message-id",
 		Kind:      "invoice",
 		Route:     RouteRelay,
-		Message:   Message{From: "SiteBrush <sitebrush@sitebrush.com>", To: "owner@example.net", Subject: "Invoice", Body: "Body"},
+		Message:   Message{From: "SiteBrush <sitebrush@sitebrush.com>", To: "owner@fixture-net.sitebrush.com", Subject: "Invoice", Body: "Body"},
 		CreatedAt: now,
 		ExpiresAt: now.Add(DefaultRetention),
 	}
@@ -169,28 +169,28 @@ func TestOutboxTaskValidationStateTransitionsAndRetention(t *testing.T) {
 	if len(NewDeliveryID()) != 32 {
 		t.Fatal("delivery ID has an unexpected size")
 	}
-	defaultTask := NewTask(" invoice ", RouteLocal, Message{To: "user@example.com"}, time.Time{}, nil)
+	defaultTask := NewTask(" invoice ", RouteLocal, Message{To: "user@fixture-com.sitebrush.com"}, time.Time{}, nil)
 	if defaultTask.Kind != "invoice" || defaultTask.Message.MessageID != defaultTask.ID || !defaultTask.ExpiresAt.After(defaultTask.CreatedAt) {
 		t.Fatalf("new task = %#v", defaultTask)
 	}
 	for _, task := range []Task{
-		{Route: "unknown", Message: Message{To: "user@example.com"}},
+		{Route: "unknown", Message: Message{To: "user@fixture-com.sitebrush.com"}},
 		{Route: RouteLocal, Message: Message{}},
-		{ID: "bad-expiry", Route: RouteLocal, Message: Message{To: "user@example.com"}, CreatedAt: now, ExpiresAt: now},
+		{ID: "bad-expiry", Route: RouteLocal, Message: Message{To: "user@fixture-com.sitebrush.com"}, CreatedAt: now, ExpiresAt: now},
 	} {
 		if _, err := NormalizeTask(task); err == nil {
 			t.Errorf("invalid task was normalized: %#v", task)
 		}
 	}
-	task, err := NormalizeTask(Task{ID: " stable ", InstallationID: " host ", Route: RouteRelay, Message: Message{To: " user@example.com "}, CreatedAt: now})
+	task, err := NormalizeTask(Task{ID: " stable ", InstallationID: " host ", Route: RouteRelay, Message: Message{To: " user@fixture-com.sitebrush.com "}, CreatedAt: now})
 	if err != nil || task.ID != "stable" || task.InstallationID != "host" || task.Message.MessageID != "stable" || task.Kind != "system" {
 		t.Fatalf("normalized task = %#v, %v", task, err)
 	}
-	inserted, err := Insert(ctx, database, Task{ID: "stable", InstallationID: "host", Kind: "system", Route: RouteLocal, Message: Message{From: "from@example.com", To: "user@example.com", Subject: "Hi", Body: "plain", HTMLBody: "<p>hi</p>"}, CreatedAt: now, ExpiresAt: now.Add(time.Hour)})
+	inserted, err := Insert(ctx, database, Task{ID: "stable", InstallationID: "host", Kind: "system", Route: RouteLocal, Message: Message{From: "from@fixture-com.sitebrush.com", To: "user@fixture-com.sitebrush.com", Subject: "Hi", Body: "plain", HTMLBody: "<p>hi</p>"}, CreatedAt: now, ExpiresAt: now.Add(time.Hour)})
 	if err != nil || !inserted {
 		t.Fatalf("insert outbox task = %t, %v", inserted, err)
 	}
-	if inserted, err := Insert(ctx, database, Task{ID: "stable", Route: RouteLocal, Message: Message{To: "user@example.com"}}); err != nil || inserted {
+	if inserted, err := Insert(ctx, database, Task{ID: "stable", Route: RouteLocal, Message: Message{To: "user@fixture-com.sitebrush.com"}}); err != nil || inserted {
 		t.Fatalf("duplicate outbox insert = %t, %v", inserted, err)
 	}
 	record, found, err := ByID(ctx, database, " stable ")
@@ -346,7 +346,7 @@ func TestOutboxConcurrentClaimHasOneOwner(t *testing.T) {
 	inserted, err := Insert(context.Background(), database, Task{
 		ID:        "single-owner",
 		Route:     RouteLocal,
-		Message:   Message{To: "owner@example.net"},
+		Message:   Message{To: "owner@fixture-net.sitebrush.com"},
 		CreatedAt: now,
 		ExpiresAt: now.Add(time.Hour),
 	})
