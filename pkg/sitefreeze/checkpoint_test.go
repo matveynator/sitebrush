@@ -22,7 +22,7 @@ func TestCapturePaginatesLargeSiteAndRetainsEveryBaseline(t *testing.T) {
 		`CREATE TABLE pages(domain TEXT,path TEXT,title TEXT,html TEXT,published INTEGER,PRIMARY KEY(domain,path))`,
 		`CREATE TABLE published_pages(domain TEXT,path TEXT,title TEXT,html TEXT,PRIMARY KEY(domain,path))`,
 		`CREATE TABLE page_pending_deletions(domain TEXT,path TEXT,PRIMARY KEY(domain,path))`,
-		`CREATE TABLE revisions(id INTEGER PRIMARY KEY AUTOINCREMENT,domain TEXT,page_path TEXT,html TEXT,created_at TEXT,is_active INTEGER)`,
+		`CREATE TABLE revisions(id INTEGER PRIMARY KEY AUTOINCREMENT,domain TEXT,page_path TEXT,html TEXT,created_at TEXT,is_active INTEGER,history_order INTEGER NOT NULL DEFAULT 0)`,
 		`CREATE INDEX idx_revisions_domain_page_id ON revisions(domain,page_path,id)`,
 		`CREATE INDEX idx_revisions_domain_page_active_id ON revisions(domain,page_path,is_active,id)`,
 		`CREATE TABLE domain_storage_usage(domain TEXT PRIMARY KEY,page_bytes INTEGER,published_page_bytes INTEGER,revision_bytes INTEGER,file_bytes INTEGER,published_static_bytes INTEGER,import_queue_bytes INTEGER,analytics_bytes INTEGER,analytics_reserved_bytes INTEGER,limit_bytes INTEGER)`,

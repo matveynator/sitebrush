@@ -146,8 +146,8 @@ func Capture(transaction *sql.Tx, domain string, ensure bool) (Checkpoint, error
 // avoids comparing every historical HTML document on large sites.
 func matchingRevision(transaction *sql.Tx, domain, pagePath, html string) (int64, error) {
 	for index, query := range []string{
-		`SELECT id,html FROM revisions WHERE domain=? AND page_path=? ORDER BY id DESC LIMIT 1`,
-		`SELECT id,html FROM revisions WHERE domain=? AND page_path=? AND is_active=1 ORDER BY id DESC LIMIT 1`,
+		`SELECT id,html FROM revisions WHERE domain=? AND page_path=? ORDER BY COALESCE(NULLIF(history_order,0),id) DESC LIMIT 1`,
+		`SELECT id,html FROM revisions WHERE domain=? AND page_path=? AND is_active=1 ORDER BY COALESCE(NULLIF(history_order,0),id) DESC LIMIT 1`,
 	} {
 		var identifier int64
 		var candidate string
@@ -163,7 +163,7 @@ func matchingRevision(transaction *sql.Tx, domain, pagePath, html string) (int64
 		}
 	}
 	var identifier int64
-	err := transaction.QueryRow(`SELECT id FROM revisions WHERE domain=? AND page_path=? AND html=? ORDER BY id DESC LIMIT 1`, domain, pagePath, html).Scan(&identifier)
+	err := transaction.QueryRow(`SELECT id FROM revisions WHERE domain=? AND page_path=? AND html=? ORDER BY COALESCE(NULLIF(history_order,0),id) DESC LIMIT 1`, domain, pagePath, html).Scan(&identifier)
 	return identifier, err
 }
 

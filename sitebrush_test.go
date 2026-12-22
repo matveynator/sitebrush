@@ -39421,8 +39421,8 @@ process.stdout.write(JSON.stringify(responses));`)
 		}
 	}
 	root := buildContextMenuScript(true, true, false, false, true, "/", "example.org", 7, 3, "", "menu-csrf", translationsForLanguageCode("en"))
-	if strings.Contains(root, "data-sitebrush-action='move'") {
-		t.Fatal("root page received the move action")
+	if !strings.Contains(root, "data-sitebrush-action='move'") {
+		t.Fatal("root page is missing the move action")
 	}
 	guest := buildContextMenuScript(false, false, false, false, false, "/docs/current", "example.org", 0, 0, "", "", translationsForLanguageCode("en"))
 	if strings.Contains(guest, "buildSitebrushAdminMenuEntries") || strings.Contains(guest, "data-sitebrush-action='copy_site'") || strings.Contains(guest, "data-sitebrush-action='move'") {
@@ -39453,7 +39453,11 @@ const open = new Function("document", "window", "closeSitebrushMenu", "appendCon
 open();
 const overlay = body.children[0];
 const [form] = overlay.children;
-const [title, sourceLabel, source, destinationLabel, destination, csrf, actions, hint] = form.children;
+const [title, sourceLabel, source, destinationLabel, destination, csrf, actions, hint, mergeLabel] = form.children;
+const [merge] = mergeLabel.children;
+assert.equal(merge.type, "checkbox");
+assert.equal(merge.name, "merge_existing");
+assert.equal(merge.value, "1");
 const [confirm, cancel] = actions.children;
 assert.equal(title.textContent, "Move");
 assert.equal(sourceLabel.htmlFor, source.id);
@@ -39496,7 +39500,7 @@ assert.equal(overlay.removed, true);
 
 func TestMoveAndRedirectTranslationsCoverAllLanguages(t *testing.T) {
 	for language, translations := range translationCatalog {
-		for _, key := range []string{"menu_move", "move_page_source", "move_page_prompt", "move_page_hint", "redirect_title", "redirect_notice", "redirect_destination", "redirect_reclaim_hint"} {
+		for _, key := range []string{"menu_move", "move_page_source", "move_page_prompt", "move_page_hint", "move_page_merge", "redirect_title", "redirect_notice", "redirect_destination", "redirect_reclaim_hint"} {
 			if strings.TrimSpace(translations[key]) == "" {
 				t.Fatalf("%s missing %s", language, key)
 			}
@@ -39505,7 +39509,7 @@ func TestMoveAndRedirectTranslationsCoverAllLanguages(t *testing.T) {
 			t.Fatalf("%s missing the permanent redirect explanation", language)
 		}
 		script := buildContextMenuScript(true, true, false, false, true, "/family", "example.org", 7, 3, "", "move-csrf", translationsForLanguageCode(language))
-		for _, key := range []string{"menu_move", "move_page_source", "move_page_prompt", "move_page_hint"} {
+		for _, key := range []string{"menu_move", "move_page_source", "move_page_prompt", "move_page_hint", "move_page_merge"} {
 			if !strings.Contains(script, template.JSEscapeString(translations[key])) {
 				t.Fatalf("%s move dialog missing %s", language, key)
 			}
@@ -40553,6 +40557,299 @@ func TestMovePageTreePreservesHistoryProtectionAndAliases(t *testing.T) {
 	application.route(response, httptest.NewRequest(http.MethodGet, "http://localhost:8080/health-50/natalia?utm_source=old", nil))
 	if response.Code != 301 || response.Header().Get("Location") != "/family/natalia?utm_source=old" {
 		t.Fatalf("old URL: %d %q", response.Code, response.Header().Get("Location"))
+	}
+}
+
+func TestMovePageTreeMergesRevisionHistoryAndGuards(t *testing.T) {
+	for _, partitioned := range []bool{false, true} {
+		t.Run(fmt.Sprintf("partitioned=%t", partitioned), func(t *testing.T) {
+			domain := "localhost"
+			var application *App
+			if partitioned {
+				domain = "move.example.org"
+				application = newPartitionedTestApplication(t)
+				if err := application.createManagedSite(context.Background(), domain, "owner@example.org", "test", 8<<20); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				application, _ = newTestApplication(t)
+			}
+			ctx := contextWithDomain(context.Background(), domain)
+			// A later edit to the target has a larger ID than the source head.
+			for _, revision := range []struct{ path, body string }{
+				{"/familly", "old family"}, {"/health", "first health"}, {"/health", "current health"},
+				{"/familly", "independent family edit"}, {"/health/notes", "new notes"}, {"/familly/keep", "keep"},
+			} {
+				if err := application.persistFinalPageSave(ctx, domain, revision.path, revision.path, revision.path, revision.body); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for pagePath, password := range map[string]string{"/health": "health", "/familly": "family", "/health/notes": "notes"} {
+				if err := application.setPagePasswordRule(ctx, domain, pagePath, password); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := application.setFilePasswordAccess(ctx, domain, []string{"notes.pdf"}, "page_password", "/health/notes"); err != nil {
+				t.Fatal(err)
+			}
+			expectedIDs := make([]int, 0, 4)
+			for _, body := range []string{"old family", "independent family edit", "first health", "current health"} {
+				var id int
+				if err := application.db.QueryRowContext(ctx, `SELECT id FROM revisions WHERE domain=? AND html=?`, domain, body).Scan(&id); err != nil {
+					t.Fatal(err)
+				}
+				expectedIDs = append(expectedIDs, id)
+			}
+			originalVersion, err := application.readAIPage(ctx, domain, "/health")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := application.movePageTree(ctx, domain, "/health", "/familly"); !errors.Is(err, aieditor.ErrVersionConflict) {
+				t.Fatalf("ordinary move into occupied destination: %v", err)
+			}
+			result := application.executeAISiteOperation(ctx, domain, aieditor.Request{
+				Operation: aieditor.OperationMovePage, Path: "/health", Destination: "/familly",
+				ExpectedVersion: originalVersion.Version, MergeExisting: true,
+			})
+			if result.Err != nil {
+				t.Fatal(result.Err)
+			}
+			rows, err := application.db.QueryContext(ctx, `SELECT id,html FROM revisions WHERE domain=? AND page_path='/familly' ORDER BY COALESCE(NULLIF(history_order,0),id)`, domain)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var ids []int
+			var revisions []string
+			for rows.Next() {
+				var id int
+				var html string
+				if err := rows.Scan(&id, &html); err != nil {
+					rows.Close()
+					t.Fatal(err)
+				}
+				ids, revisions = append(ids, id), append(revisions, html)
+			}
+			rows.Close()
+			if !slices.Equal(ids, expectedIDs) || !slices.Equal(revisions, []string{"old family", "independent family edit", "first health", "current health"}) {
+				t.Fatalf("merged history IDs %v bodies %v", ids, revisions)
+			}
+			for path, body := range map[string]string{"/familly": "current health", "/familly/keep": "keep", "/familly/notes": "new notes"} {
+				page, err := application.findPublishedPage(ctx, domain, path)
+				if err != nil || page.HTML != body {
+					t.Fatalf("published %s = %q, %v", path, page.HTML, err)
+				}
+			}
+			for path, password := range map[string]string{"/familly": "family", "/familly/notes": "notes"} {
+				rule, found := application.pagePasswordRuleFromPrefixFile(domain, path)
+				if !found || !dirprotect.Matches(rule.PasswordHash, password) {
+					t.Fatalf("wrong protection at %s", path)
+				}
+			}
+			var binding string
+			if err := application.db.QueryRowContext(ctx, `SELECT protected_page_path FROM file_access_rules WHERE domain=? AND file_name='notes.pdf'`, domain).Scan(&binding); err != nil || binding != "/familly/notes" {
+				t.Fatalf("file binding = %q, %v", binding, err)
+			}
+			if target := application.resolvedPageRedirectPath(ctx, domain, "/health/notes"); target != "/familly/notes" {
+				t.Fatalf("redirect = %q", target)
+			}
+			if err := application.persistFinalPageSave(ctx, domain, "/familly", "/familly", "Restored", "independent family edit"); err != nil {
+				t.Fatal(err)
+			}
+			if id, count := application.revisionMenuSummary(ctx, domain, "/familly"); id != expectedIDs[1] || count != 4 {
+				t.Fatalf("restored active revision = %d, count = %d", id, count)
+			}
+			if err := application.persistFinalPageSave(ctx, domain, "/familly", "/familly", "New", "a later save"); err != nil {
+				t.Fatal(err)
+			}
+			if id, count := application.revisionMenuSummary(ctx, domain, "/familly"); id <= expectedIDs[1] || count != 5 {
+				t.Fatalf("new active revision = %d, count = %d", id, count)
+			}
+		})
+	}
+}
+
+func TestMoveRootTreeAllowsNewHomeAndKeepsArchiveNavigation(t *testing.T) {
+	application, db := newTestApplication(t)
+	const domain = "localhost"
+	ctx := contextWithDomain(context.Background(), domain)
+	const oldHome = `<header class="SiteBrush-Template sitebrush-template-header">Old header</header><a href="/contacts?ref=home#mail">Contact</a><a href="https://elsewhere.test/contacts">External</a>`
+	const oldContacts = `<header class="SiteBrush-Template sitebrush-template-header">Old header</header><a href="/">Old home</a><a href="v2/keep?from=contacts#note">Existing archive page</a><a href=".//v2/keep">Archive page with an empty path segment</a>`
+	for _, page := range []struct{ path, body string }{
+		{"/v2", "previous archive"}, {"/v2/keep", "keep"}, {"/", oldHome}, {"/contacts", oldContacts},
+	} {
+		if err := application.persistFinalPageSave(ctx, domain, page.path, page.path, page.path, page.body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.Exec(`INSERT INTO users(domain,email,password,is_admin) VALUES(?,?,?,1)`, domain, "admin@example.org", "test"); err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodPost, "http://localhost:8080/?move", strings.NewReader("destination=%2Fv2&merge_existing=1"))
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	request.Header.Set("Origin", "http://localhost:8080")
+	request.AddCookie(newAdminSessionCookie(t, application, "admin@example.org"))
+	response := httptest.NewRecorder()
+	application.route(response, request)
+	if response.Code != http.StatusSeeOther || response.Header().Get("Location") != "/v2" {
+		t.Fatalf("root move: %d %q %s", response.Code, response.Header().Get("Location"), response.Body)
+	}
+	for old, destination := range map[string]string{"/": "/v2", "/contacts": "/v2/contacts"} {
+		response := httptest.NewRecorder()
+		application.route(response, httptest.NewRequest(http.MethodGet, "http://localhost:8080"+old, nil))
+		if response.Code != http.StatusMovedPermanently || response.Header().Get("Location") != destination {
+			t.Fatalf("old path %s: %d %q", old, response.Code, response.Header().Get("Location"))
+		}
+	}
+	newHome := `<header class="SiteBrush-Template sitebrush-template-header">New header</header>`
+	if err := application.persistFinalPageSave(ctx, domain, "/", "/", "New home", newHome); err != nil {
+		t.Fatal(err)
+	}
+	if target := application.resolvedPageRedirectPath(ctx, domain, "/"); target != "" {
+		t.Fatalf("the new home still redirects to %s", target)
+	}
+	for path, fragments := range map[string][]string{
+		"/": {"New header"}, "/v2": {"Old header", `href="/v2/contacts?ref=home#mail"`, `href="https://elsewhere.test/contacts"`},
+		"/v2/contacts": {"Old header", `href="/v2"`, `href="/v2/keep?from=contacts#note"`, `href="/.//v2/keep"`}, "/v2/keep": {"keep"},
+	} {
+		published, err := application.findPublishedPage(ctx, domain, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, fragment := range fragments {
+			if !strings.Contains(published.HTML, fragment) {
+				t.Fatalf("published %s lacks %q: %s", path, fragment, published.HTML)
+			}
+		}
+	}
+	if _, count := application.revisionMenuSummary(ctx, domain, "/v2"); count != 2 {
+		t.Fatalf("archive home has %d revisions", count)
+	}
+}
+
+func TestMovePageTreeMergeRollsBackOverwrittenFiles(t *testing.T) {
+	application, db := newTestApplication(t)
+	const domain = "localhost"
+	ctx := contextWithDomain(context.Background(), domain)
+	for _, pagePath := range []string{"/health", "/health/child", "/familly", "/familly/child"} {
+		if err := application.persistFinalPageSave(ctx, domain, pagePath, pagePath, pagePath, pagePath); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := application.setPagePasswordRule(ctx, domain, "/health/child", "notes"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TRIGGER fail_merge BEFORE UPDATE OF path ON pages BEGIN SELECT RAISE(FAIL,'injected merge failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	move := func() error {
+		return application.movePageTreeWithSave(ctx, domain, "/health", "/familly", "", nil, true)
+	}
+	if err := move(); err == nil || !strings.Contains(err.Error(), "injected merge failure") {
+		t.Fatalf("merge failure = %v", err)
+	}
+	for _, pagePath := range []string{"/health", "/health/child", "/familly", "/familly/child"} {
+		filename := filepath.Join(application.domainStaticDir(domain), staticRelativePathForPage(pagePath))
+		content, err := application.readFileInsideStorage(filename)
+		if err != nil || string(content) != pagePath {
+			t.Fatalf("static page %s after failure = %q, %v", pagePath, content, err)
+		}
+		if target := application.resolvedPageRedirectPath(ctx, domain, pagePath); target != "" {
+			t.Fatalf("unexpected redirect from %s to %s", pagePath, target)
+		}
+	}
+	if application.pagePasswordRuleExists(ctx, domain, "/familly/child") {
+		t.Fatal("rolled back password rule remains")
+	}
+	if _, err := db.Exec(`DROP TRIGGER fail_merge`); err != nil {
+		t.Fatal(err)
+	}
+	if err := application.persistFinalPageSave(ctx, domain, "/health/last", "/health/last", "Last", "last"); err != nil {
+		t.Fatal(err)
+	}
+	blockedFile := filepath.Join(application.domainStaticDir(domain), staticRelativePathForPage("/familly/last"))
+	if err := application.mkdirAllInsideStorage(blockedFile, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := move(); !errors.Is(err, aieditor.ErrVersionConflict) {
+		t.Fatalf("blocked destination file: %v", err)
+	}
+	targetHome := filepath.Join(application.domainStaticDir(domain), staticRelativePathForPage("/familly"))
+	if content, err := application.readFileInsideStorage(targetHome); err != nil || string(content) != "/familly" {
+		t.Fatalf("home after static failure = %q, %v", content, err)
+	}
+	if err := application.removeAllInsideStorage(blockedFile); err != nil {
+		t.Fatal(err)
+	}
+	if err := move(); err != nil {
+		t.Fatal(err)
+	}
+	if _, count := application.revisionMenuSummary(ctx, domain, "/familly/child"); count != 2 {
+		t.Fatalf("retry left %d revisions", count)
+	}
+}
+
+type pageMoveTestWriter struct {
+	*perSiteDBRouter
+	entered chan<- struct{}
+	release <-chan struct{}
+}
+
+func (database pageMoveTestWriter) WriteTransactionWithFinish(ctx context.Context, write func(*sql.Tx) error, finish func(error)) error {
+	select {
+	case database.entered <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	select {
+	case <-database.release:
+		return database.perSiteDBRouter.WriteTransactionWithFinish(ctx, write, finish)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func TestMovePageTreeRejectsConcurrentBrowserSave(t *testing.T) {
+	application := newRouterTestApplication(t)
+	ctx := contextWithSiteDatabaseCreation(contextWithDomain(context.Background(), "localhost"))
+	if err := application.persistFinalPageSave(ctx, "localhost", "/health", "/health", "Health", "health"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := application.db.ExecContext(ctx, `INSERT INTO users(domain,email,password,is_admin) VALUES('localhost','admin@example.org','test',1)`); err != nil {
+		t.Fatal(err)
+	}
+	cookie := newAdminSessionCookie(t, application, "admin@example.org")
+	stopped := make(chan struct{})
+	t.Cleanup(func() { close(stopped) })
+	application.workspace = sitefreeze.NewGate(stopped)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	application.db = pageMoveTestWriter{application.siteDatabaseRouter, entered, release}
+	boundary, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	handler := application.siteDynamicHTTPCore(http.HandlerFunc(application.route))
+	submit := func(path, form string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(http.MethodPost, "http://localhost:8080"+path, strings.NewReader(form)).WithContext(boundary)
+		request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		request.Header.Set("Origin", "http://localhost:8080")
+		request.AddCookie(cookie)
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		return response
+	}
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- submit("/health?move", "destination=%2Ffamilly&merge_existing=1") }()
+	select {
+	case <-entered:
+	case response := <-done:
+		t.Fatalf("move returned before entering the writer: %d %s", response.Code, response.Body)
+	case <-boundary.Done():
+		t.Fatal("move did not enter the writer")
+	}
+	save := submit("/health?save", "path=%2Fhealth&html=concurrent")
+	close(release)
+	move := <-done
+	if save.Code != http.StatusConflict || move.Code != http.StatusSeeOther {
+		t.Fatalf("concurrent save = %d %s, move = %d %s", save.Code, save.Body, move.Code, move.Body)
 	}
 }
 
