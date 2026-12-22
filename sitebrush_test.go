@@ -80,6 +80,7 @@ import (
 	"github.com/matveynator/sitebrush/v2/pkg/mailmonitor"
 	"github.com/matveynator/sitebrush/v2/pkg/mailout"
 	sitemcp "github.com/matveynator/sitebrush/v2/pkg/mcp"
+	"github.com/matveynator/sitebrush/v2/pkg/migrations"
 	"github.com/matveynator/sitebrush/v2/pkg/netchantls"
 	"github.com/matveynator/sitebrush/v2/pkg/netchantransport"
 	"github.com/matveynator/sitebrush/v2/pkg/outboundhttp"
@@ -29902,6 +29903,137 @@ func TestUpdatePreflightAllowsRequiredMigrationsButHealthRequiresCompletion(t *t
 	}
 	if err := inspectUpdateDatabases(application.storagePath, application.dbPath, false, true); err != nil {
 		t.Fatalf("health after migrations: %v", err)
+	}
+}
+
+func TestUpdatePreservesReleasedSiteMigrationHistories(t *testing.T) {
+	for _, release := range []struct {
+		name, journalDigest string
+		version             int
+		partial             bool
+	}{
+		{"1036", "3052f846d7765a3ed9c6fafded2cc84de51d673f0335851aa92903f5d67bdd86", 15, false},
+		{"1037", "24fcd7902a5cd11b475dd5f86f6c3e7dc87e5cd9ff8f5a56d07fd759791d6bcb", 16, false},
+		{"interrupted-1037", "24fcd7902a5cd11b475dd5f86f6c3e7dc87e5cd9ff8f5a56d07fd759791d6bcb", 15, true},
+	} {
+		t.Run(release.name, func(t *testing.T) {
+			ctx := context.Background()
+			application, _ := newUpdateTestApplication(t)
+			const domain = "release.example"
+			siteDirectory := filepath.Join(siteDatabaseRootPath(application.dbPath), stableSiteID(domain))
+			sitePath := filepath.Join(siteDirectory, "content.db")
+			if err := os.MkdirAll(filepath.Join(siteDirectory, "analytics"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{"control.db", filepath.Join("analytics", "analytics.db")} {
+				database, err := openSiteDatabaseHandle(ctx, filepath.Join(siteDirectory, name))
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = database.Exec(`CREATE TABLE users(domain TEXT,is_admin INTEGER); INSERT INTO users VALUES('release.example',1)`)
+				if err = errors.Join(err, database.Close()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			database, err := openSiteDatabaseHandle(ctx, sitePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			steps := siteSchemaSteps(ctx, false)
+			if release.name != "1036" {
+				steps = siteSchema1037Steps(steps, sitePageTreeSchemaSteps(ctx, false))
+			}
+			// Fingerprints were captured independently from the two release commits.
+			fingerprint := sha256.New()
+			for index, step := range steps {
+				fmt.Fprintf(fingerprint, "%d\t%s\t%s\n", index+1, step.ID, step.Revision)
+			}
+			if digest := fmt.Sprintf("%x", fingerprint.Sum(nil)); digest != release.journalDigest {
+				t.Fatalf("released journal changed: %s", digest)
+			}
+			if release.partial {
+				steps = steps[:len(steps)-1]
+			}
+			if err := migrations.Run(database, "site-schema-v12", steps); err != nil {
+				t.Fatal(err)
+			}
+			if err := migrations.Run(database, "mail-account-events-v1", siteMailAccountEventSteps()); err != nil {
+				t.Fatal(err)
+			}
+			if err := migrations.Run(database, "owner-mail-preferences-v1", siteMailPreferenceSteps()); err != nil {
+				t.Fatal(err)
+			}
+			if err := migrations.Run(database, "site-data-v12", []migrations.Step{{ID: "legacy-data-through-12", Revision: "1", Recoverable: func() error { return nil }}}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := database.Exec(`
+INSERT INTO pages(domain,path,title,html,published) VALUES('release.example','/private','Private','draft',0);
+INSERT INTO published_pages VALUES('release.example','/private','Private','published');
+INSERT INTO revisions(id,domain,page_path,html,is_active) VALUES(20,'release.example','/private','draft',1);
+INSERT INTO page_password_rules(domain,path,password_hash) VALUES('release.example','/private','preserved');
+INSERT INTO file_access_rules(domain,file_name,access_mode,protected_page_path) VALUES('release.example','private.txt','page_password','/private');
+`); err != nil {
+				t.Fatal(err)
+			}
+			if release.name != "1036" {
+				if _, err := database.Exec(`UPDATE revisions SET history_order=3 WHERE id=20`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := setSQLiteUserVersion(ctx, database, release.version); err != nil {
+				t.Fatal(err)
+			}
+			if err := database.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := runUpdateDatabaseMaintenance(application.storagePath, application.dbPath, false); err != nil {
+				t.Fatalf("release preflight: %v", err)
+			}
+			if err := inspectUpdateDatabases(application.storagePath, application.dbPath, false, true); err == nil {
+				t.Fatal("health accepted an unapplied page-tree journal")
+			}
+			router := &perSiteDBRouter{partitioned: true}
+			results := make(chan siteDBMigrationEvent, 1)
+			router.migrateStartupDatabase(ctx, sitePath, domain, func(boundary context.Context, database *sql.DB, domain string) error {
+				site := &App{db: database, storagePath: application.storagePath}
+				return site.migrate(contextWithDomain(boundary, domain))
+			}, results)
+			if result := <-results; result.kind != "applied" || result.currentVersion != 17 {
+				t.Fatalf("startup migration: %+v", result)
+			}
+			if err := runUpdateDatabaseMaintenance(application.storagePath, application.dbPath, true); err != nil {
+				t.Fatalf("repeat migration: %v", err)
+			}
+			if err := inspectUpdateDatabases(application.storagePath, application.dbPath, false, true); err != nil {
+				t.Fatalf("health after upgrade: %v", err)
+			}
+			database, err = openSiteDatabaseHandle(ctx, sitePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer database.Close()
+			var draft, published, revision, password, fileBinding string
+			var revisionOrder int
+			if err := database.QueryRow(`
+SELECT pages.html,published_pages.html,revisions.html,revisions.history_order,page_password_rules.password_hash,file_access_rules.protected_page_path
+FROM pages,published_pages,revisions,page_password_rules,file_access_rules WHERE pages.path='/private' AND revisions.id=20
+`).Scan(&draft, &published, &revision, &revisionOrder, &password, &fileBinding); err != nil {
+				t.Fatal(err)
+			}
+			wantOrder := 3
+			if release.name == "1036" {
+				wantOrder = 0
+			}
+			if draft != "draft" || published != "published" || revision != "draft" || revisionOrder != wantOrder || password != "preserved" || fileBinding != "/private" {
+				t.Fatal("upgrade changed publication, history, or password protection")
+			}
+			if _, err := database.Exec(`UPDATE application_migration_steps SET revision='unknown' WHERE component='site-schema-v12' AND ordinal=65`); err != nil {
+				t.Fatal(err)
+			}
+			if err := checkSiteMigrationSource(ctx, database); err == nil || !strings.Contains(err.Error(), "migration history does not match") {
+				t.Fatalf("preflight accepted unknown history: %v", err)
+			}
+		})
 	}
 }
 
