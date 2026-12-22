@@ -305,7 +305,7 @@ func TestRebuildJoinsLegacyRelayHistoryToRecoveryOutcome(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	task := mailout.NewTask("login_code", mailout.RouteLocal, mailout.Message{From: "sender@example.com", To: "owner@example.com"}, time.Now().Add(time.Hour), nil)
+	task := mailout.NewTask("login_code", mailout.RouteLocal, mailout.Message{From: "sender@fixture-com.sitebrush.com", To: "owner@fixture-com.sitebrush.com"}, time.Now().Add(time.Hour), nil)
 	task.ID = "old-message"
 	task.InstallationID = "desktop"
 	if _, err := mailout.Insert(boundary, database, task); err != nil {
@@ -335,7 +335,7 @@ func TestLateOriginSyncMergesLegacyMessageOnlyProjection(t *testing.T) {
 	database := journalTestDatabase(t)
 	store := Store{DB: database}
 	boundary := context.Background()
-	task := mailout.NewTask("login_code", mailout.RouteLocal, mailout.Message{From: "sender@example.com", To: "owner@example.com"}, time.Now().Add(time.Hour), nil)
+	task := mailout.NewTask("login_code", mailout.RouteLocal, mailout.Message{From: "sender@fixture-com.sitebrush.com", To: "owner@fixture-com.sitebrush.com"}, time.Now().Add(time.Hour), nil)
 	task.ID = "offline-message"
 	task.InstallationID = "desktop"
 	if _, err := mailout.Insert(boundary, database, task); err != nil {

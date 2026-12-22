@@ -21,7 +21,7 @@ func TestDurableMetadataAndCancellationCompeteWithClaim(t *testing.T) {
 		}
 	}
 	boundary := context.Background()
-	message := Message{From: "sender@example.com", To: "owner@example.com", Body: "secret", MonitorDomain: "example.com", MonitorFlowID: "flow", InitiatorIP: "127.0.0.1", OriginInstallationID: "desktop", RelayTransport: "transport=netchan protocol=quic destination=203.0.113.10:9876"}
+	message := Message{From: "sender@example.com", To: "owner@fixture.sitebrush.com", Body: "secret", MonitorDomain: "example.com", MonitorFlowID: "flow", InitiatorIP: "127.0.0.1", OriginInstallationID: "desktop", RelayTransport: "transport=netchan protocol=quic destination=203.0.113.10:9876"}
 	for _, id := range []string{"cancel-first", "claim-first"} {
 		task := NewTask("login_code", RouteLocal, message, time.Now().Add(time.Hour), nil)
 		task.ID = id

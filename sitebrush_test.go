@@ -2704,7 +2704,7 @@ func TestHostingSnapshotHTTPSFindsRestoredRelayKeyAndDistinguishesMissingKey(t *
 	t.Setenv("SITEBRUSH_SERVICE_MAIL_RELAY_PUBLIC_KEY_SITEBRUSH_COM", publicKey)
 	t.Setenv("SITEBRUSH_SERVICE_MAIL_RELAY_PRIVATE_KEY_SITEBRUSH_COM", "")
 	t.Setenv("SITEBRUSH_SERVICE_MAIL_RELAY_PRIVATE_KEY", "")
-	request := signedServiceMailRequestForTest(t, application, serviceMailRequest{CodeKind: "hosting_snapshot", CreatedAt: time.Now().UTC().Format(time.RFC3339), HostingSnapshot: &hostingandsupport.HostingSnapshot{Version: 1, ServerDomain: "edge.example", DiskTotalBytes: 100, DiskFreeBytes: 2, OwnerEmail: "edge@example.com"}})
+	request := signedServiceMailRequestForTest(t, application, serviceMailRequest{CodeKind: "hosting_snapshot", CreatedAt: time.Now().UTC().Format(time.RFC3339), HostingSnapshot: &hostingandsupport.HostingSnapshot{Version: 1, ServerDomain: "edge.example", DiskTotalBytes: 100, DiskFreeBytes: 2, OwnerEmail: "edge@fixture-com.sitebrush.com"}})
 	registerServiceMailInstallationForTest(t, application, request)
 	plain, err := json.Marshal(request)
 	if err != nil {
@@ -2745,7 +2745,7 @@ func TestHostingSnapshotHTTPSFindsRestoredRelayKeyAndDistinguishesMissingKey(t *
 	application.checkPersistedHostingDiskAlerts(ctx)
 	select {
 	case job := <-application.emailDelivery:
-		if job.Message.To != "edge@example.com" {
+		if job.Message.To != "edge@fixture-com.sitebrush.com" {
 			t.Fatalf("unexpected persisted snapshot recipient: %q", job.Message.To)
 		}
 	default:
@@ -4146,7 +4146,7 @@ func TestHostingAndSupportCentralServersUsePinnedKeyAcrossReverseProxy(t *testin
 
 func TestEmailSubmissionRequiresInitializedDeliveryOwner(t *testing.T) {
 	application := &App{}
-	if err := application.enqueueEmail(context.Background(), mailout.Message{To: "owner@example.com"}); err == nil {
+	if err := application.enqueueEmail(context.Background(), mailout.Message{To: "owner@fixture-com.sitebrush.com"}); err == nil {
 		t.Fatal("uninitialized delivery accepted a message")
 	}
 	if application.emailDelivery != nil {
@@ -4175,7 +4175,7 @@ func TestHostingSnapshotDiskThresholdSendsSingleOwnerEmail(t *testing.T) {
 	}
 	snapshot := hostingandsupport.HostingSnapshot{
 		InstallationID: "installation-1",
-		OwnerEmail:     "owner@example.com",
+		OwnerEmail:     "owner@fixture-com.sitebrush.com",
 		ServerDomain:   "sitebrush.ru",
 		ServerIP:       "203.0.113.10",
 		DiskFreeBytes:  4,
@@ -4187,7 +4187,7 @@ func TestHostingSnapshotDiskThresholdSendsSingleOwnerEmail(t *testing.T) {
 		t.Fatalf("messages = %d, want 1", len(messages))
 	}
 	message := (<-messages).Message
-	if message.MonitorDomain != snapshot.ServerDomain || message.To != "owner@example.com" || !strings.Contains(message.Body, "занято 96%") {
+	if message.MonitorDomain != snapshot.ServerDomain || message.To != "owner@fixture-com.sitebrush.com" || !strings.Contains(message.Body, "занято 96%") {
 		t.Fatalf("unexpected alert message: %#v", message)
 	}
 }
@@ -4423,7 +4423,7 @@ func TestAutomaticBillingDistributesServerCostByStorage(t *testing.T) {
 		t.Fatal(err)
 	}
 	store := hostingandsupport.Store{DB: database}
-	for _, email := range []string{"small@example.com", "large@example.com"} {
+	for _, email := range []string{"small@fixture-com.sitebrush.com", "large@fixture-com.sitebrush.com"} {
 		customer, customerErr := store.EnsureBillingCustomer(context.Background(), email, nil)
 		if customerErr != nil {
 			t.Fatal(customerErr)
@@ -4439,8 +4439,8 @@ func TestAutomaticBillingDistributesServerCostByStorage(t *testing.T) {
 			InstallationID: "local", Mode: expenses.ModeActual, ActualMonthlyExpenseMinor: 101, DiskRatePer100GBMinor: 1500, Currency: "USD", FreeSiteThresholdBytes: 100_000_000, DiskTotalBytes: 5_000_000_000,
 		},
 		Sites: []hostingandsupport.Site{
-			{Domain: "small.example.com", UsedBytes: 1_600_000_000, AdminEmails: "small@example.com"},
-			{Domain: "large.example.com", UsedBytes: 1_900_000_000, AdminEmails: "large@example.com"},
+			{Domain: "small.example.com", UsedBytes: 1_600_000_000, AdminEmails: "small@fixture-com.sitebrush.com"},
+			{Domain: "large.example.com", UsedBytes: 1_900_000_000, AdminEmails: "large@fixture-com.sitebrush.com"},
 		},
 	}
 	application.runAutomaticBillingOnce(context.Background(), store, snapshot, time.Date(2026, 7, 23, 12, 0, 0, 0, time.UTC))
@@ -4457,7 +4457,7 @@ func TestAutomaticBillingDistributesServerCostByStorage(t *testing.T) {
 		shares[invoice.CustomerEmail] = invoice.Lines[0].CostShareMinor
 		totalCostMinor += invoice.Lines[0].CostShareMinor
 	}
-	if shares["small@example.com"] <= 0 || shares["large@example.com"] <= shares["small@example.com"] || totalCostMinor != 101 {
+	if shares["small@fixture-com.sitebrush.com"] <= 0 || shares["large@fixture-com.sitebrush.com"] <= shares["small@fixture-com.sitebrush.com"] || totalCostMinor != 101 {
 		t.Fatalf("cost shares = %#v, total = %d", shares, totalCostMinor)
 	}
 }
@@ -4473,7 +4473,7 @@ func TestAutomaticBillingSkipsOwnInstallationInCentralRegistry(t *testing.T) {
 		t.Fatal(err)
 	}
 	store := hostingandsupport.Store{DB: database}
-	customer, err := store.EnsureBillingCustomer(ctx, "client@example.com", nil)
+	customer, err := store.EnsureBillingCustomer(ctx, "client@fixture-com.sitebrush.com", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -4490,14 +4490,14 @@ func TestAutomaticBillingSkipsOwnInstallationInCentralRegistry(t *testing.T) {
 		LocalCostPolicy: policy,
 		Sites: []hostingandsupport.Site{{
 			Domain: "client.example.com", UsedBytes: 1_600_000_000,
-			AdminEmails: "client@example.com",
+			AdminEmails: "client@fixture-com.sitebrush.com",
 		}},
 		ClientHostings: []hostingandsupport.ClientHosting{{
 			InstallationID: "canonical-local", ServerDomain: "sitebrush.com",
 			ExpensePolicy: policy,
 			Sites: []hostingandsupport.ClientHostingSite{{
 				Domain: "client.example.com", UsedBytes: 1_600_000_000,
-				OwnerEmail: "client@example.com",
+				OwnerEmail: "client@fixture-com.sitebrush.com",
 			}},
 		}},
 	}
@@ -4533,7 +4533,7 @@ func TestVerifiedPaidTrialBillsOnlyAfterFirstMonth(t *testing.T) {
 	application := &App{emailDelivery: make(chan mailout.DeliveryJob, 2)}
 	snapshot := hostingAndSupportPanelSnapshot{
 		MainDomain: "sitebrush.example",
-		Sites:      []hostingandsupport.Site{{Domain: domain, UsedBytes: 2 << 30, AdminEmails: "owner@example.com"}},
+		Sites:      []hostingandsupport.Site{{Domain: domain, UsedBytes: 2 << 30, AdminEmails: "owner@fixture-com.sitebrush.com"}},
 	}
 	application.runAutomaticBillingOnce(context.Background(), store, snapshot, time.Date(2026, 2, 1, 12, 0, 0, 0, time.UTC))
 	if invoices := store.Invoices(context.Background(), 10); len(invoices) != 0 {
@@ -6318,13 +6318,13 @@ func TestLoginPostRedirectsBackToRequestedController(t *testing.T) {
 	application, rawDB := newTestApplication(t)
 	captureImmediateProfileEmail(t, application)
 	t.Setenv("SITEBRUSH_SERVICE_MAIL_MODE", "local")
-	_, err := rawDB.Exec(`INSERT INTO users(domain,email,password,is_admin) VALUES(?,?,?,1)`, "localhost", "admin@example.com", "old")
+	_, err := rawDB.Exec(`INSERT INTO users(domain,email,password,is_admin) VALUES(?,?,?,1)`, "localhost", "admin@fixture-com.sitebrush.com", "old")
 	if err != nil {
 		t.Fatalf("insert user: %v", err)
 	}
 
 	form := url.Values{}
-	form.Set("email", "admin@example.com")
+	form.Set("email", "admin@fixture-com.sitebrush.com")
 	form.Set("password", "old")
 	form.Set("return_path", "/docs?settings=")
 	request := httptest.NewRequest(http.MethodPost, "http://localhost:8080/docs?login", strings.NewReader(form.Encode()))
@@ -6335,7 +6335,12 @@ func TestLoginPostRedirectsBackToRequestedController(t *testing.T) {
 	if response.Code != http.StatusOK || len(response.Result().Cookies()) != 0 {
 		t.Fatal("password alone authenticated")
 	}
-	mail := <-application.emailDelivery
+	var mail mailout.DeliveryJob
+	select {
+	case mail = <-application.emailDelivery:
+	default:
+		t.Fatal("login code was not queued")
+	}
 	code := ""
 	for _, word := range strings.Fields(mail.Message.Body) {
 		if isSixDigitCode(word) {
@@ -6386,7 +6391,7 @@ func TestRegisterRequiresEmailConfirmationBeforeCreatingAdmin(t *testing.T) {
 		t.Fatalf("status = %d, body=%q", response.Code, response.Body.String())
 	}
 	registrationBody := response.Body.String()
-	for _, expectedFragment := range []string{"Проверьте почту", "admin@fixture-com.sitebrush.com", "sitebrush@fixture-com.sitebrush.com"} {
+	for _, expectedFragment := range []string{"Проверьте почту", "admin@fixture-com.sitebrush.com", "sitebrush@example.com"} {
 		if !strings.Contains(registrationBody, expectedFragment) {
 			t.Fatalf("confirmation page missing %q in %s", expectedFragment, registrationBody)
 		}
@@ -6499,7 +6504,7 @@ func TestTrialEmailConfirmationFromBlockedPhoneCreatesSession(t *testing.T) {
 func TestTrialRegistrationSendsEmailWithoutDirectSubdomainDNSMatch(t *testing.T) {
 	t.Setenv("SITEBRUSH_SERVICE_MAIL_MODE", "local")
 	application, _ := newTestApplication(t)
-	control := setupBillingOwnerForTest(t, application, "example.org", "owner@example.org", true)
+	control := setupBillingOwnerForTest(t, application, "example.org", "owner@fixture-org.sitebrush.com", true)
 	if err := (hostingandsupport.Store{DB: control}).CreatePublicTrialSite(context.Background(), "copy.example.org", "https://example.net/", time.Now()); err != nil {
 		t.Fatal(err)
 	}
@@ -6512,7 +6517,7 @@ func TestTrialRegistrationSendsEmailWithoutDirectSubdomainDNSMatch(t *testing.T)
 	}
 	application.controlDatabase = dispatcher
 	t.Cleanup(func() { dispatcher.Close() })
-	form := url.Values{"email": {"new@example.net"}}
+	form := url.Values{"email": {"new@fixture-net.sitebrush.com"}}
 	request := httptest.NewRequest(http.MethodPost, "https://copy.example.org/?register&trial_embed", strings.NewReader(form.Encode()))
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	request.RemoteAddr = "198.51.100.72:4000"
@@ -6559,7 +6564,7 @@ func TestMailedLoginLinkFromAnotherDeviceBypassesPasswordIPBlock(t *testing.T) {
 func TestReservedDomainCanResendDuringRegistrationCooldown(t *testing.T) {
 	t.Setenv("SITEBRUSH_SERVICE_MAIL_MODE", "local")
 	application, _ := newTestApplication(t)
-	control := setupBillingOwnerForTest(t, application, "example.org", "owner@example.org", true)
+	control := setupBillingOwnerForTest(t, application, "example.org", "owner@fixture-org.sitebrush.com", true)
 	if err := control.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -6569,7 +6574,7 @@ func TestReservedDomainCanResendDuringRegistrationCooldown(t *testing.T) {
 	}
 	application.controlDatabase = dispatcher
 	t.Cleanup(func() { dispatcher.Close() })
-	confirmation := EmailConfirmation{Token: "reserved-confirmation-token", Domain: "copy.example.org", Action: "register", Email: "owner@example.net", Code: "123456", ExpiresAt: time.Now().Add(time.Hour).UTC().Format(time.RFC3339)}
+	confirmation := EmailConfirmation{Token: "reserved-confirmation-token", Domain: "copy.example.org", Action: "register", Email: "owner@fixture-net.sitebrush.com", Code: "123456", ExpiresAt: time.Now().Add(time.Hour).UTC().Format(time.RFC3339)}
 	if err := application.saveRegistrationConfirmation(context.Background(), confirmation); err != nil {
 		t.Fatal(err)
 	}
@@ -6595,7 +6600,7 @@ func TestReservedDomainCanResendDuringRegistrationCooldown(t *testing.T) {
 	prepareAccountMailCaptchaForTest(t, application, request)
 	response := httptest.NewRecorder()
 	application.route(response, request)
-	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "owner@example.net") {
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "owner@fixture-net.sitebrush.com") {
 		t.Fatalf("resend during cooldown: status=%d location=%s body=%s", response.Code, response.Header().Get("Location"), response.Body.String())
 	}
 	select {
@@ -15977,7 +15982,7 @@ func TestPrivateTestDriveStartsWithCaptchaOnPartitionedSiteDatabase(t *testing.T
 	application.emailDelivery = make(chan mailout.DeliveryJob, 4)
 	if err := application.withServerControlDatabaseWrite(context.Background(), "test-partitioned-trial-owner", func(database *sql.DB) error {
 		store := hostingandsupport.Store{DB: database}
-		if setErr := store.SetOwner(context.Background(), "sitebrush.example", "owner@sitebrush.example"); setErr != nil {
+		if setErr := store.SetOwner(context.Background(), "sitebrush.example", "owner@fixture.sitebrush.com"); setErr != nil {
 			return setErr
 		}
 		return store.SaveRegistrationSettingsWithLimits(context.Background(), true, true, hostingandsupport.SiteSizeLimits{Registration: 1 << 30, TestDrive: 1 << 30})
@@ -16057,7 +16062,7 @@ func TestPrivateTestDriveStartsWithCaptchaOnPartitionedSiteDatabase(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	startForm := url.Values{"subdomain": {"partitioned"}, "email": {"creator@example.com"}, "source_url": {"https://source.example/"}, "captcha_id": {challenge.Token}, "captcha": {challenge.Answer}, "test_drive_csrf": {formTokenMatch[1]}}
+	startForm := url.Values{"subdomain": {"partitioned"}, "email": {"creator@fixture-com.sitebrush.com"}, "source_url": {"https://source.example/"}, "captcha_id": {challenge.Token}, "captcha": {challenge.Answer}, "test_drive_csrf": {formTokenMatch[1]}}
 	startRequest := httptest.NewRequest(http.MethodPost, "https://sitebrush.example/?test_drive_start", strings.NewReader(startForm.Encode()))
 	startRequest.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	startRequest.Header.Set("Origin", "null")
@@ -16426,7 +16431,7 @@ func testPrivateTestDriveOnboarding(t *testing.T, scheme string) {
 		t.Fatal(err)
 	}
 	application.automaticSSL = make(chan automaticSSLRequest, 8)
-	form := url.Values{"subdomain": {"myproject"}, "email": {"creator@example.com"}, "source_url": {"https://source.example/"}}
+	form := url.Values{"subdomain": {"myproject"}, "email": {"creator@fixture.sitebrush.com"}, "source_url": {"https://source.example/"}}
 	startRequest := httptest.NewRequest(http.MethodPost, scheme+"://sitebrush.com/?test_drive_start", strings.NewReader(form.Encode()))
 	startRequest.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	startRequest.Header.Set("Origin", scheme+"://sitebrush.com")
@@ -16438,7 +16443,7 @@ func testPrivateTestDriveOnboarding(t *testing.T, scheme string) {
 		t.Fatalf("start: %d %s", startResponse.Code, startResponse.Body.String())
 	}
 	trial, found, err := application.privateTestDrive(context.Background(), "myproject.sitebrush.com")
-	if err != nil || !found || trial.Status != "email_pending" || trial.PendingEmail != "creator@example.com" || trial.ID == 0 {
+	if err != nil || !found || trial.Status != "email_pending" || trial.PendingEmail != "creator@fixture.sitebrush.com" || trial.ID == 0 {
 		t.Fatalf("trial: %+v %t %v", trial, found, err)
 	}
 	if trial.VerifiedEmail != "" {
@@ -16479,7 +16484,7 @@ func testPrivateTestDriveOnboarding(t *testing.T, scheme string) {
 	if strings.Contains(repeatResponse.Body.String(), " disabled>") || !strings.Contains(repeatResponse.Body.String(), `href="http://myproject.sitebrush.com/?test_drive_handoff&amp;handoff_token=`) {
 		t.Fatal("private handoff still depends on a certificate")
 	}
-	limitForm := url.Values{"subdomain": {"another-project"}, "email": {"creator@example.com"}, "source_url": {"https://source.example/"}}
+	limitForm := url.Values{"subdomain": {"another-project"}, "email": {"creator@fixture.sitebrush.com"}, "source_url": {"https://source.example/"}}
 	limitRequest := httptest.NewRequest(http.MethodPost, scheme+"://sitebrush.com/?test_drive_start", strings.NewReader(limitForm.Encode()))
 	limitRequest.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	limitRequest.Header.Set("Origin", scheme+"://sitebrush.com")
@@ -16726,7 +16731,7 @@ func testPrivateTestDriveOnboarding(t *testing.T, scheme string) {
 	default:
 		t.Fatal("confirmation message not queued")
 	}
-	if message.To != "creator@example.com" || message.Subject != translationsForLanguageCode("ru")["test_drive_mail_subject"] || strings.Contains(message.Body, "myproject.sitebrush.com") || strings.Contains(message.Body, "http") || !strings.Contains(message.HTMLBody, `lang="ru"`) || strings.Contains(message.HTMLBody, "myproject.sitebrush.com") || strings.Contains(message.HTMLBody, "http") {
+	if message.To != "creator@fixture.sitebrush.com" || message.Subject != translationsForLanguageCode("ru")["test_drive_mail_subject"] || strings.Contains(message.Body, "myproject.sitebrush.com") || strings.Contains(message.Body, "http") || !strings.Contains(message.HTMLBody, `lang="ru"`) || strings.Contains(message.HTMLBody, "myproject.sitebrush.com") || strings.Contains(message.HTMLBody, "http") {
 		t.Fatalf("non-neutral confirmation: %+v", message)
 	}
 	codeMatch := regexp.MustCompile(`[0-9]{6}`).FindString(message.Body)
@@ -16755,7 +16760,7 @@ func testPrivateTestDriveOnboarding(t *testing.T, scheme string) {
 			return response.Code, ""
 		}
 	}
-	if responseCode, _ := sendAlternateEmail("second@example.com"); responseCode != http.StatusTooManyRequests {
+	if responseCode, _ := sendAlternateEmail("second@fixture-com.sitebrush.com"); responseCode != http.StatusTooManyRequests {
 		t.Fatalf("email cooldown status=%d", responseCode)
 	}
 	rewindEmailCooldown := func() {
@@ -16767,7 +16772,7 @@ func testPrivateTestDriveOnboarding(t *testing.T, scheme string) {
 		}
 	}
 	rewindEmailCooldown()
-	if responseCode, secondCode := sendAlternateEmail("second@example.com"); responseCode != http.StatusOK || secondCode == "" {
+	if responseCode, secondCode := sendAlternateEmail("second@fixture-com.sitebrush.com"); responseCode != http.StatusOK || secondCode == "" {
 		t.Fatalf("second address: status=%d code=%q", responseCode, secondCode)
 	}
 	oldCodeForm := url.Values{"code": {codeMatch}, "account_csrf": {trialCSRF}}
@@ -16782,12 +16787,12 @@ func testPrivateTestDriveOnboarding(t *testing.T, scheme string) {
 		t.Fatalf("old confirmation code was accepted: %d", oldCodeResponse.Code)
 	}
 	rewindEmailCooldown()
-	thirdStatus, thirdCode := sendAlternateEmail("third@example.com")
+	thirdStatus, thirdCode := sendAlternateEmail("third@fixture-com.sitebrush.com")
 	if thirdStatus != http.StatusOK || thirdCode == "" {
 		t.Fatalf("third address: status=%d code=%q", thirdStatus, thirdCode)
 	}
 	rewindEmailCooldown()
-	if fourthStatus, _ := sendAlternateEmail("fourth@example.com"); fourthStatus != http.StatusTooManyRequests {
+	if fourthStatus, _ := sendAlternateEmail("fourth@fixture-com.sitebrush.com"); fourthStatus != http.StatusTooManyRequests {
 		t.Fatalf("fourth address status=%d", fourthStatus)
 	}
 	saveTrialCaptcha := func(request *http.Request) captcha.Challenge {
@@ -16843,7 +16848,7 @@ func testPrivateTestDriveOnboarding(t *testing.T, scheme string) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if status != "activated" || verifiedEmail != "third@example.com" {
+	if status != "activated" || verifiedEmail != "third@fixture-com.sitebrush.com" {
 		t.Fatalf("verification did not activate the site: status=%s email=%s", status, verifiedEmail)
 	}
 	registrationReport, reportErr = application.registrationAnalyticsReport(context.Background(), "sitebrush.com", 30, false, true)
@@ -16862,7 +16867,7 @@ func testPrivateTestDriveOnboarding(t *testing.T, scheme string) {
 	if !activatedSession {
 		t.Fatal("confirmation did not preserve an authenticated editor session")
 	}
-	if email, authenticated := application.currentAdminEmail(ownerRequest); !authenticated || email != "third@example.com" {
+	if email, authenticated := application.currentAdminEmail(ownerRequest); !authenticated || email != "third@fixture-com.sitebrush.com" {
 		t.Fatalf("open editor did not become the verified owner: %s %t", email, authenticated)
 	}
 	select {
@@ -20413,6 +20418,9 @@ func TestBillingDeleteSiteCreatesVerifiedBackupBeforeRemovingData(t *testing.T) 
 		t.Fatalf("migrate site db: %v", err)
 	}
 	insertSiteQuotaAdmin(t, siteDB, domain)
+	if _, err := siteDB.Exec(`UPDATE users SET email=? WHERE domain=? AND is_admin=1`, "admin@customer.fixture.sitebrush.com", domain); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := siteDB.Exec(`INSERT INTO pages(domain,path,title,html,published) VALUES(?,?,?,?,1)`, domain, "/", "Home", "<h1>customer</h1>"); err != nil {
 		t.Fatalf("insert page: %v", err)
 	}
@@ -20432,7 +20440,7 @@ func TestBillingDeleteSiteCreatesVerifiedBackupBeforeRemovingData(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := controlDB.Exec(`INSERT INTO server_managers(domain,email,role,scope_domain,created_at) VALUES(?,?,?,?,?)`, "owner.example", "owner@example.com", "owner", "*", time.Now().UTC().Format(time.RFC3339)); err != nil {
+	if _, err := controlDB.Exec(`INSERT INTO server_managers(domain,email,role,scope_domain,created_at) VALUES(?,?,?,?,?)`, "owner.example", "owner@fixture.sitebrush.com", "owner", "*", time.Now().UTC().Format(time.RFC3339)); err != nil {
 		t.Fatalf("insert owner: %v", err)
 	}
 	if _, err := controlDB.Exec(`INSERT INTO site_service_assignments(domain,plan_id,service_status,updated_at) VALUES(?,?,?,?)`, domain, 0, "paid", time.Now().UTC().Format(time.RFC3339)); err != nil {
@@ -20476,7 +20484,7 @@ func TestBillingDeleteSiteCreatesVerifiedBackupBeforeRemovingData(t *testing.T) 
 		}
 	}
 	metadataBody := readZipTextFile(t, archiveFileByName, "metadata.json")
-	if !strings.Contains(metadataBody, "admin@customer.example") || !strings.Contains(metadataBody, "owner@example.com") {
+	if !strings.Contains(metadataBody, "admin@customer.fixture.sitebrush.com") || !strings.Contains(metadataBody, "owner@fixture.sitebrush.com") {
 		t.Fatalf("metadata missing owner contacts: %s", metadataBody)
 	}
 	var assignmentCount int
@@ -20502,7 +20510,7 @@ func TestBillingDeleteSiteCreatesVerifiedBackupBeforeRemovingData(t *testing.T) 
 		if mailJob.Message.MonitorDomain != domain {
 			t.Fatalf("backup notice lost site domain: %+v", mailJob.Message)
 		}
-		if mailJob.Message.To != "admin@customer.example" && mailJob.Message.To != "owner@example.com" {
+		if mailJob.Message.To != "admin@customer.fixture.sitebrush.com" && mailJob.Message.To != "owner@fixture.sitebrush.com" {
 			t.Fatalf("unexpected backup email recipient: %+v", mailJob.Message)
 		}
 	default:
@@ -22413,7 +22421,7 @@ func TestIgniteCreatesOnlyConfirmedNewSite(t *testing.T) {
 	application.emailDelivery = make(chan mailout.DeliveryJob, mailout.DeliveryQueueSize)
 	const ownerDomain = "atelier.example.net"
 	const siteDomain = "shop.atelier.example.net"
-	const ownerEmail = "owner@example.org"
+	const ownerEmail = "owner@fixture.sitebrush.com"
 	if err := application.withServerControlDatabaseWrite(context.Background(), "test-ignite-owner", func(database *sql.DB) error {
 		store := hostingandsupport.Store{DB: database}
 		if err := store.SetOwner(context.Background(), ownerDomain, "admin@atelier.example.net"); err != nil {
@@ -22692,10 +22700,10 @@ func TestIgniteBrowserCodeCreatesSite(t *testing.T) {
 	application.registrationConfirmations = startEmailConfirmationMemoryWorker(confirmationContext)
 	const ownerDomain = "sitebrush.example"
 	const siteDomain = "browser.sitebrush.example"
-	const ownerEmail = "owner@example.org"
+	const ownerEmail = "owner@fixture-org.sitebrush.com"
 	if err := application.withServerControlDatabaseWrite(context.Background(), "test-ignite-browser-owner", func(database *sql.DB) error {
 		store := hostingandsupport.Store{DB: database}
-		if err := store.SetOwner(context.Background(), ownerDomain, "admin@sitebrush.example"); err != nil {
+		if err := store.SetOwner(context.Background(), ownerDomain, "admin@fixture.sitebrush.com"); err != nil {
 			return err
 		}
 		return store.SaveSettings(context.Background(), true)
@@ -23282,10 +23290,10 @@ func TestAccountLegacySessionsInvalidatedOnce(t *testing.T) {
 
 func TestAccountDeliveryDiagnosticsExcludeMessageContent(t *testing.T) {
 	for _, result := range []emailDeliveryResult{
-		{Message: mailout.Message{To: "owner@example.org", Subject: "secret 123456"}},
-		{Message: mailout.Message{To: "owner@example.org", Subject: "secret 123456"}, Pending: true},
-		{Message: mailout.Message{To: "owner@example.org", Subject: "secret 123456"}, Err: errors.New("550 rejected subject secret 123456")},
-		{Message: mailout.Message{To: "owner@example.org", Subject: "secret 123456"}, Warning: "secret 123456"},
+		{Message: mailout.Message{To: "owner@fixture-org.sitebrush.com", Subject: "secret 123456"}},
+		{Message: mailout.Message{To: "owner@fixture-org.sitebrush.com", Subject: "secret 123456"}, Pending: true},
+		{Message: mailout.Message{To: "owner@fixture-org.sitebrush.com", Subject: "secret 123456"}, Err: errors.New("550 rejected subject secret 123456")},
+		{Message: mailout.Message{To: "owner@fixture-org.sitebrush.com", Subject: "secret 123456"}, Warning: "secret 123456"},
 	} {
 		view := profileEmailDeliveryViewForResult(translationsForLanguageCode("en"), result, profileEmailDeliveryDNSHelp{})
 		encoded, _ := json.Marshal(view)
@@ -28962,7 +28970,7 @@ func TestLANPasswordLoginAcceptsFormWithStaleCookieAndOpaqueOrigin(t *testing.T)
 		t.Run(cookieState, func(t *testing.T) {
 			application, database := newTestApplication(t)
 			captureImmediateProfileEmail(t, application)
-			const domain, email, clientIP = "192.168.1.227", "owner@example.com", "192.168.1.20"
+			const domain, email, clientIP = "192.168.1.227", "owner@fixture-com.sitebrush.com", "192.168.1.20"
 			if _, err := database.Exec(`INSERT INTO users(domain,email,password,is_admin) VALUES(?,?,?,1)`, domain, email, "correct-password"); err != nil {
 				t.Fatal(err)
 			}
@@ -32168,7 +32176,7 @@ func TestAutomaticBillingWaitsForMissingSiteBeforeFirstPanelSnapshot(t *testing.
 	ctx := context.Background()
 	const healthy = "healthy.example.org"
 	const unavailable = "unavailable.example.org"
-	const email = "customer@example.org"
+	const email = "customer@billing-fixture.sitebrush.com"
 	for _, domain := range []string{healthy, unavailable} {
 		if err := application.createManagedSite(ctx, domain, email, "password", 8<<20); err != nil {
 			t.Fatal(err)
@@ -32203,12 +32211,13 @@ func TestAutomaticBillingWaitsForMissingSiteBeforeFirstPanelSnapshot(t *testing.
 	invoiceDate := time.Date(2026, 11, 23, 10, 0, 0, 0, time.UTC)
 	runBilling := func(snapshot hostingAndSupportPanelSnapshot, now time.Time) []hostingandsupport.Invoice {
 		t.Helper()
+		stop := make(chan struct{})
+		defer close(stop)
+		application.billAndDeliverInvoices(stop, snapshot, now)
 		var invoices []hostingandsupport.Invoice
-		if err := application.withServerControlDatabaseWrite(ctx, "run-automatic-billing", func(database *sql.DB) error {
-			store := hostingandsupport.Store{DB: database}
-			application.runAutomaticBillingOnce(ctx, store, snapshot, now)
+		if err := application.withServerControlDatabaseRead(ctx, "read-automatic-billing", func(database *sql.DB) error {
 			var err error
-			invoices, err = store.InvoiceSnapshot(ctx)
+			invoices, err = (hostingandsupport.Store{DB: database}).InvoiceSnapshot(ctx)
 			return err
 		}); err != nil {
 			t.Fatal(err)
@@ -33385,7 +33394,7 @@ func TestMailMonitorDurableDeliveryAndAtomicQueue(t *testing.T) {
 	application, _ := newTestApplication(t)
 	enableMailMonitorForTest(t, application)
 	application.sendEmail = func(_ context.Context, message mailout.Message) error {
-		if message.To == "failed@example.com" {
+		if message.To == "failed@fixture-com.sitebrush.com" {
 			return mailout.PermanentError{Err: &textproto.Error{Code: 550, Msg: "mx.example rcpt to rejected token=secret 123456"}}
 		}
 		return nil
@@ -33397,8 +33406,8 @@ func TestMailMonitorDurableDeliveryAndAtomicQueue(t *testing.T) {
 	go func() { defer close(done); application.runDurableMailProcess(stop, tasks) }()
 	t.Cleanup(func() { close(stop); <-done })
 	replies := make(chan mailout.Result, 2)
-	for _, recipient := range []string{"ok@example.com", "failed@example.com"} {
-		task := mailout.NewTask("email_confirm", mailout.RouteLocal, mailout.Message{From: "sender@example.com", To: recipient, Subject: "Account", Body: "123456", MonitorDomain: "customer.example", MonitorClientIP: "192.0.2.77", MonitorFlowID: "safe-flow-" + recipient}, time.Now().Add(time.Hour), replies)
+	for _, recipient := range []string{"ok@fixture-com.sitebrush.com", "failed@fixture-com.sitebrush.com"} {
+		task := mailout.NewTask("email_confirm", mailout.RouteLocal, mailout.Message{From: "sender@fixture-com.sitebrush.com", To: recipient, Subject: "Account", Body: "123456", MonitorDomain: "customer.example", MonitorClientIP: "192.0.2.77", MonitorFlowID: "safe-flow-" + recipient}, time.Now().Add(time.Hour), replies)
 		if err := application.submitDurableMailTask(stop, task); err != nil {
 			t.Fatal(err)
 		}
@@ -33468,7 +33477,7 @@ func TestMailMonitorDurableDeliveryAndAtomicQueue(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	rejected := mailout.NewTask("invoice", mailout.RouteLocal, mailout.Message{From: "sender@example.com", To: "other@example.com", Subject: "Invoice", Body: "Test"}, time.Now().Add(time.Hour), nil)
+	rejected := mailout.NewTask("invoice", mailout.RouteLocal, mailout.Message{From: "sender@fixture-com.sitebrush.com", To: "other@fixture-com.sitebrush.com", Subject: "Invoice", Body: "Test"}, time.Now().Add(time.Hour), nil)
 	if err := application.submitDurableMailTask(stop, rejected); err == nil {
 		t.Fatal("untracked message acknowledged")
 	}
@@ -34057,7 +34066,7 @@ func TestMailMonitorDoesNotDeriveFlowFromMailSecrets(t *testing.T) {
 	captureImmediateProfileEmail(t, application)
 	request := httptest.NewRequest(http.MethodPost, "https://localhost/?recover", nil)
 	secretURL := "https://localhost/?recovery_token=123456&email_confirm=password"
-	result := application.sendServiceEmailNow(request.Context(), request, "login_code", "localhost", "owner@example.com", secretURL, "en", secretURL, "")
+	result := application.sendServiceEmailNow(request.Context(), request, "login_code", "localhost", "owner@fixture-com.sitebrush.com", secretURL, "en", secretURL, "")
 	if result.Err != nil {
 		t.Fatal(result.Err)
 	}
@@ -34305,7 +34314,7 @@ func TestMailMonitorStoresActualNetChanTransport(t *testing.T) {
 	go func() { defer close(done); application.runDurableMailProcess(stop, tasks) }()
 	t.Cleanup(func() { close(stop); <-done })
 	replies := make(chan mailout.Result, 1)
-	task := mailout.NewTask("security_transport_probe", mailout.RouteRelay, mailout.Message{MonitorDomain: "localhost", From: "sender@example.com", To: "owner@example.com", Subject: "Transport test", Body: "Notice"}, time.Now().Add(time.Hour), replies)
+	task := mailout.NewTask("security_transport_probe", mailout.RouteRelay, mailout.Message{MonitorDomain: "localhost", From: "sender@fixture-com.sitebrush.com", To: "owner@fixture-com.sitebrush.com", Subject: "Transport test", Body: "Notice"}, time.Now().Add(time.Hour), replies)
 	if err := application.submitDurableMailTask(stop, task); err != nil {
 		t.Fatal(err)
 	}
@@ -34480,7 +34489,7 @@ func TestMailCancellationTombstoneAndSMTPStartBoundary(t *testing.T) {
 		want    string
 	}{{"queued", false, "cancelled"}, {"sending", true, "too_late"}} {
 		if err := application.withMailOutboxTransaction(boundary, "test-cancel-race", func(database *sql.Tx) error {
-			task := mailout.NewTask("login_code", mailout.RouteLocal, mailout.Message{From: "sender@example.com", To: "owner@example.com", Body: "secret", OriginInstallationID: "desktop", InitiatorIP: "127.0.0.1", MonitorFlowID: fixture.id}, time.Now().Add(time.Hour), nil)
+			task := mailout.NewTask("login_code", mailout.RouteLocal, mailout.Message{From: "sender@fixture-com.sitebrush.com", To: "owner@fixture-com.sitebrush.com", Body: "secret", OriginInstallationID: "desktop", InitiatorIP: "127.0.0.1", MonitorFlowID: fixture.id}, time.Now().Add(time.Hour), nil)
 			task.ID = fixture.id
 			if _, err := mailout.Insert(boundary, database, task); err != nil {
 				return err
@@ -34516,7 +34525,7 @@ func TestMailCancellationTombstoneAndSMTPStartBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := application.withMailOutboxTransaction(boundary, "test-ignore-legacy-loopback-block", func(database *sql.Tx) error {
-		task := mailout.NewTask("login_code", mailout.RouteLocal, mailout.Message{From: "sender@example.com", To: "owner@example.com", OriginInstallationID: "desktop", InitiatorIP: "127.0.0.1"}, time.Now().Add(time.Hour), nil)
+		task := mailout.NewTask("login_code", mailout.RouteLocal, mailout.Message{From: "sender@fixture-com.sitebrush.com", To: "owner@fixture-com.sitebrush.com", OriginInstallationID: "desktop", InitiatorIP: "127.0.0.1"}, time.Now().Add(time.Hour), nil)
 		if _, err := mailout.Insert(boundary, database, task); err != nil {
 			return err
 		}
@@ -34555,14 +34564,14 @@ func TestMailControlRequiresCentralAuthorityAndOwnsCancellation(t *testing.T) {
 	enableMailMonitorForTest(t, central)
 	desktop, _ := newTestApplication(t)
 	enableMailMonitorForTest(t, desktop)
-	if _, err := centralDB.Exec(`INSERT INTO users(domain,email,password,is_admin) VALUES('sitebrush.com','owner@example.com','password',1)`); err != nil {
+	if _, err := centralDB.Exec(`INSERT INTO users(domain,email,password,is_admin) VALUES('sitebrush.com','owner@fixture-com.sitebrush.com','password',1)`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := centralDB.Exec(`INSERT INTO sessions(token,user_email,created_at,client_ip,last_used_at) VALUES('mail-owner','sitebrush.com|owner@example.com',?,'192.0.2.1',?)`, time.Now().UTC().Format(time.RFC3339), time.Now().Unix()); err != nil {
+	if _, err := centralDB.Exec(`INSERT INTO sessions(token,user_email,created_at,client_ip,last_used_at) VALUES('mail-owner','sitebrush.com|owner@fixture-com.sitebrush.com',?,'192.0.2.1',?)`, time.Now().UTC().Format(time.RFC3339), time.Now().Unix()); err != nil {
 		t.Fatal(err)
 	}
 	if err := central.withServerControlDatabaseWrite(boundary, "test-central-mail-owner", func(database *sql.DB) error {
-		_, err := database.Exec(`INSERT INTO server_managers(domain,email,role,scope_domain,created_at) VALUES('sitebrush.com','owner@example.com','owner','*',?)`, time.Now().UTC().Format(time.RFC3339))
+		_, err := database.Exec(`INSERT INTO server_managers(domain,email,role,scope_domain,created_at) VALUES('sitebrush.com','owner@fixture-com.sitebrush.com','owner','*',?)`, time.Now().UTC().Format(time.RFC3339))
 		return err
 	}); err != nil {
 		t.Fatal(err)
@@ -34625,7 +34634,7 @@ func TestMailControlRequiresCentralAuthorityAndOwnsCancellation(t *testing.T) {
 	}
 	// An installation with a valid signing key still cannot cancel another installation's mail.
 	if err = central.withMailOutboxTransaction(boundary, "test-foreign-cancellation", func(database *sql.Tx) error {
-		task := mailout.NewTask("invoice", mailout.RouteLocal, mailout.Message{From: "sender@example.com", To: "owner@example.com", OriginInstallationID: "another-installation"}, time.Now().Add(time.Hour), nil)
+		task := mailout.NewTask("invoice", mailout.RouteLocal, mailout.Message{From: "sender@fixture-com.sitebrush.com", To: "owner@fixture-com.sitebrush.com", OriginInstallationID: "another-installation"}, time.Now().Add(time.Hour), nil)
 		task.ID = "foreign-message"
 		_, err := mailout.Insert(boundary, database, task)
 		return err
@@ -34762,7 +34771,7 @@ func TestAccountMailGuardPreventsQueuedDeliveryAfterSourceBlock(t *testing.T) {
 	}
 	delivered := make(chan struct{}, 1)
 	application.sendEmail = func(context.Context, mailout.Message) error { delivered <- struct{}{}; return nil }
-	task := mailout.NewTask("login_code", mailout.RouteLocal, mailout.Message{To: "owner@example.com", MonitorClientIP: "192.0.2.81"}, time.Now().Add(time.Hour), nil)
+	task := mailout.NewTask("login_code", mailout.RouteLocal, mailout.Message{To: "owner@fixture-com.sitebrush.com", MonitorClientIP: "192.0.2.81"}, time.Now().Add(time.Hour), nil)
 	err := application.deliverMailRecord(nil, mailout.Record{Task: task})
 	if !mailout.IsPermanentFailure(err) || len(delivered) != 0 {
 		t.Fatal("blocked source reached SMTP", err)
@@ -34786,12 +34795,12 @@ func TestRegistrationCooldownRejectsChangedEmailAndReleasesTechnicalFailure(t *t
 		application.route(response, request)
 		return response, request
 	}
-	first, request := submit("first@example.com", true)
+	first, request := submit("first@fixture-com.sitebrush.com", true)
 	if first.Code != http.StatusOK || len(application.emailDelivery) != 1 {
 		t.Fatal("first registration was not queued", first.Code, first.Body.String())
 	}
 	message := (<-application.emailDelivery).Message
-	blocked, _ := submit("different@example.com", false)
+	blocked, _ := submit("different@fixture-com.sitebrush.com", false)
 	if blocked.Code != http.StatusTooManyRequests || len(application.emailDelivery) != 0 || blocked.Header().Get("Retry-After") == "" {
 		t.Fatal("email change bypassed server cooldown", blocked.Code, blocked.Body.String())
 	}
@@ -34808,7 +34817,7 @@ func TestRegistrationCooldownRejectsChangedEmailAndReleasesTechnicalFailure(t *t
 	if err != nil || state.Blocked(time.Now()) || state.Failures != 0 {
 		t.Fatal("delivery failure increased penalty", state, err)
 	}
-	second, _ := submit("second@example.com", true)
+	second, _ := submit("second@fixture-com.sitebrush.com", true)
 	if second.Code != http.StatusOK || len(application.emailDelivery) != 1 {
 		t.Fatal("technical failure did not release registration", second.Code, second.Body.String())
 	}
@@ -34822,7 +34831,7 @@ func TestRegistrationCooldownRejectsChangedEmailAndReleasesTechnicalFailure(t *t
 	}); err != nil {
 		t.Fatal(err)
 	}
-	third, _ := submit("third@example.com", true)
+	third, _ := submit("third@fixture-com.sitebrush.com", true)
 	if third.Code != http.StatusOK || len(application.emailDelivery) != 1 {
 		t.Fatal("allowed retry was not queued", third.Code, third.Body.String())
 	}
