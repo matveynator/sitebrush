@@ -8,6 +8,7 @@
   const status = panel.querySelector('[data-control-status]');
   const incidents = panel.querySelector('[data-control-incidents]');
   const mailPanels = document.querySelectorAll('[data-mail-incidents]');
+  const smtpPanel = document.querySelector('[data-smtp-egress]');
   const russian = document.documentElement.lang === 'ru';
   const model = { snapshot: null, socket: null, timer: null, stopped: false, pending: false, commands: [], incidentKey: "" };
 
@@ -191,11 +192,57 @@
     row.append(label, copy, legacy);
   }
 
+  function renderSMTP(snapshot) {
+    if (!smtpPanel || !snapshot) return;
+    smtpPanel.hidden = false;
+    const button = smtpPanel.querySelector('[data-smtp-test]');
+    const smtpStatus = smtpPanel.querySelector('[data-smtp-status]');
+    const endpointList = smtpPanel.querySelector('[data-smtp-endpoints]');
+    button.disabled = snapshot.running;
+    if (snapshot.running) {
+      smtpStatus.textContent = russian ? 'Проверяем исходящие подключения…' : 'Checking outbound connections…';
+      return;
+    }
+    const report = snapshot.report;
+    if (!report) return;
+    const summaries = {
+      reachable: russian ? 'Исходящий TCP/25 доступен.' : 'Outbound TCP/25 is reachable.',
+      likely_blocked: russian ? 'Исходящий TCP/25 недоступен. Вероятная блокировка. Проверьте ограничения у провайдера.' : 'Outbound TCP/25 is unavailable and likely blocked. Check your provider’s restrictions.',
+      source_unavailable: russian ? 'Исходящий IP-адрес недоступен.' : 'The outbound IP address is unavailable.',
+      inconclusive: russian ? 'Данных недостаточно для вывода о блокировке TCP/25.' : 'The results are inconclusive for TCP/25 blocking.'
+    };
+    const owner = snapshot.owner;
+    smtpStatus.textContent = [summaries[report.state], report.source, owner.name, new Date(report.checkedAt).toLocaleString()].filter(Boolean).join(' · ');
+    if (owner.support) {
+      const support = document.createElement('a');
+      support.href = owner.support;
+      support.textContent = russian ? 'Поддержка' : 'Support';
+      smtpStatus.append(' · ', support);
+    }
+    if (owner.name === 'Hetzner Online GmbH') {
+      const hetznerPanels = [['Robot', 'https://robot.hetzner.com/'], ['Cloud Console', 'https://console.hetzner.cloud/']];
+      hetznerPanels.forEach(function addProviderPanel([name, url]) {
+        const providerPanel = document.createElement('a');
+        providerPanel.href = url;
+        providerPanel.textContent = name;
+        smtpStatus.append(' · ', providerPanel);
+      });
+    }
+    const endpoints = [...(report.mx || []), report.internet, ...(report.submission || [])];
+    endpointList.replaceChildren(...endpoints.filter(endpoint => endpoint.port).map(function renderEndpoint(endpoint) {
+      const row = document.createElement('li');
+      const outcome = endpoint.reached ? (russian ? 'TCP доступен' : 'TCP reachable') : endpoint.failure;
+      row.textContent = [endpoint.domain, endpoint.host !== endpoint.domain ? endpoint.host : '', 'TCP/' + endpoint.port, outcome].filter(Boolean).join(' · ');
+      return row;
+    }));
+  }
+
   function render() {
     const snapshot = model.snapshot;
     status.textContent = snapshot.error || '';
     if (snapshot.error && !snapshot.incidents) return;
     renderProgress(snapshot.progress);
+    renderSMTP(snapshot.smtp);
     const entries = snapshot.incidents || [];
     const incidentKey = JSON.stringify(entries);
     if (model.incidentKey === incidentKey) return;
@@ -260,6 +307,9 @@
     model.stopped = true;
     window.clearTimeout(model.timer);
     if (model.socket) model.socket.close();
+  });
+  smtpPanel?.querySelector('[data-smtp-test]')?.addEventListener('click', function runSMTPCheck() {
+    submit({ smtp: true });
   });
   connectOrRead();
 })();

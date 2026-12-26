@@ -215,6 +215,15 @@
             <h3>{{if eq $.LanguageCode "ru"}}Почта и регистрации{{else}}Mail and registration{{end}}</h3>
           {{if and $server.Local $.ShowControlDiagnostics}}
           <div class="server-control-diagnostics" data-mail-incidents hidden><ul></ul></div>
+          <div class="server-control-diagnostics" data-smtp-egress hidden>
+            <button type="button" class="btn btn-outline-secondary btn-sm" data-smtp-test>{{if eq $.LanguageCode "ru"}}Проверить исходящий SMTP{{else}}Check outbound SMTP{{end}}</button>
+            <p data-smtp-status role="status"></p>
+            <details>
+              <summary>{{if eq $.LanguageCode "ru"}}Подключения и настройка SMTP-реле{{else}}Connections and SMTP relay setup{{end}}</summary>
+              <ul data-smtp-endpoints></ul>
+              <p>{{if eq $.LanguageCode "ru"}}Для отправки от sitebrush@sitebrush.com укажите адрес авторизованного реле с портом 587 (STARTTLS) или 465 (TLS) в переменной SITEBRUSH_SMTP_SUBMISSION. Укажите пользователя в SITEBRUSH_SMTP_SUBMISSION_USER и путь к файлу пароля в SITEBRUSH_SMTP_SUBMISSION_PASSWORD_FILE. Перезапустите SiteBrush.{{else}}For mail from sitebrush@sitebrush.com, set SITEBRUSH_SMTP_SUBMISSION to the authorized relay's host and port, 587 (STARTTLS) or 465 (TLS). Set SITEBRUSH_SMTP_SUBMISSION_USER and point SITEBRUSH_SMTP_SUBMISSION_PASSWORD_FILE to the password file. Restart SiteBrush.{{end}}</p>
+            </details>
+          </div>
           {{end}}
           <section class="expense-mail-monitor" id="mail-monitor-{{$serverIndex}}">
             <strong>{{index $.T "mail_monitor_title"}}</strong>

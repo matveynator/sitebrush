@@ -342,7 +342,7 @@ func (operation *Operation) updateStage(event Event) {
 	phase := event
 	smtpPhaseFound := false
 	for _, step := range operation.Steps {
-		if step.Route == "local" && step.MessageID != "" {
+		if (step.Route == mailout.RouteLocal || step.Route == mailout.RouteSubmission) && step.MessageID != "" {
 			sameMessageTime := step.MessageID == phase.MessageID && step.CreatedAt == phase.CreatedAt
 			laterAttempt := step.Attempt > phase.Attempt
 			retryAfterAttempt := step.Attempt == phase.Attempt && step.Stage == "retry" && phase.Stage == "attempt"

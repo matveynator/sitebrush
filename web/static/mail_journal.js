@@ -132,7 +132,7 @@ function mailDeliveryHelp(diagnosis, russian) {
     }
   }
   function smtpStage(stage) {
-    const names = {connect: 'Connect', greeting: 'Greeting', starttls: 'STARTTLS', mail_from: 'MAIL FROM', rcpt_to: 'RCPT TO', data: 'DATA', acceptance: 'Final acceptance'};
+    const names = {connect: 'Connect', greeting: 'Greeting', starttls: 'STARTTLS', auth: 'AUTH', mail_from: 'MAIL FROM', rcpt_to: 'RCPT TO', data: 'DATA', acceptance: 'Final acceptance'};
     return Object.hasOwn(names, stage) ? label('mail_journal_smtp_' + stage, names[stage]) : '';
   }
   function deliveryRoute(step, diagnostic) {
@@ -140,11 +140,15 @@ function mailDeliveryHelp(diagnosis, russian) {
     if (connection) return connection;
     if (diagnostic.smtp_server) return 'SMTP · ' + diagnostic.smtp_server;
     if (step.Route === 'relay') return label('mail_journal_relay', 'Via mail relay');
+    if (step.Route === 'submission') return 'SMTP relay';
     if (step.Route === 'local') return label('mail_journal_direct', 'Direct SMTP');
     return '';
   }
   function stepLabel(step) {
     if (step.Stage === 'accepted' && step.AcceptedBy === 'central_relay') return label('mail_monitor_stage_relay_accepted');
+    if (step.Stage === 'accepted' && step.AcceptedBy === 'smtp_relay') return label('mail_monitor_stage_smtp_relay_accepted', 'Accepted by SMTP relay');
+    if (step.Stage === 'failed' && deliveryDiagnostic(step.Detail).failure === 'Email code expired') return label('mail_monitor_stage_code_expired', 'Email code expired');
+    if (step.Stage === 'attempt_failed') return label('mail_monitor_stage_attempt_failed', 'Delivery attempt failed');
     return label('mail_monitor_stage_' + step.Stage);
   }
   function stageTone(stage, acceptedBy) {

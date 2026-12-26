@@ -2,10 +2,10 @@ package mailmonitor
 
 import (
 	"net"
-
-	"github.com/matveynator/sitebrush/v2/pkg/mailout"
 	"strconv"
 	"strings"
+
+	"github.com/matveynator/sitebrush/v2/pkg/mailout"
 )
 
 // Produce the same bounded delivery details for the initial page and its live
@@ -30,7 +30,7 @@ func (operation *Operation) PrepareDeliveryView() {
 		step.Transport = journalTransport(firstJournalField(step.Transport, diagnostic.Identifiers, step.Detail))
 		clean := Diagnostic{Sender: sender, SMTPServer: journalEndpoint(diagnostic.SMTPServer), SMTPCode: step.SMTPCode}
 		switch diagnostic.SMTPStage {
-		case "connect", "greeting", "starttls", "mail_from", "rcpt_to", "data", "acceptance":
+		case "connect", "greeting", "starttls", "auth", "mail_from", "rcpt_to", "data", "acceptance":
 			clean.SMTPStage = diagnostic.SMTPStage
 		}
 		clean.SMTPReply, clean.Failure = journalDeliveryReason(*step, diagnostic)
@@ -46,8 +46,10 @@ func deliveryStepPreferred(candidate, previous Event) bool {
 	if previous.CreatedAt == "" {
 		return true
 	}
-	if (candidate.Route == "local") != (previous.Route == "local") {
-		return candidate.Route == "local"
+	candidateSMTP := candidate.Route == mailout.RouteLocal || candidate.Route == mailout.RouteSubmission
+	previousSMTP := previous.Route == mailout.RouteLocal || previous.Route == mailout.RouteSubmission
+	if candidateSMTP != previousSMTP {
+		return candidateSMTP
 	}
 	return candidate.CreatedAt >= previous.CreatedAt
 }
@@ -78,6 +80,9 @@ func journalDeliveryReason(step Event, diagnostic Diagnostic) (string, string) {
 		mailout.RecipientDNSUnavailable, mailout.RecipientConnectionRefused,
 		"Delivery timed out", "Delivery canceled", "Mail server DNS lookup failed",
 		"Connection timed out", "Mail server connection failed", "SMTP connection failed",
+		"SMTP connection refused", "SMTP network unreachable", "SMTP source address unavailable",
+		"SMTP relay does not offer STARTTLS", "SMTP relay authentication failed",
+		mailout.ExpiredCode, mailout.ExpiredDelivery, mailout.AcceptanceUnknown,
 		"SMTP greeting failed", "SMTP TLS negotiation failed", "SMTP sender rejected",
 		"SMTP recipient rejected", "SMTP DATA failed", "registration-mail-abuse",
 		"SMTP source is not authorized by SPF", "SMTP source is missing matching reverse DNS",

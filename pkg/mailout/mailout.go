@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/mail"
 	"net/smtp"
+	"net/textproto"
 	"os"
 	"strings"
 	"syscall"
@@ -59,6 +60,7 @@ type DirectSender struct {
 	dialContext func(context.Context, string, string) (net.Conn, error)
 	lookupHosts func(context.Context, string) ([]string, error)
 	reports     chan SMTPReport
+	auth        smtp.Auth
 }
 
 func (sender DirectSender) Send(ctx context.Context, message Message) error {
@@ -100,6 +102,9 @@ func (sender DirectSender) Send(ctx context.Context, message Message) error {
 			return nil
 		}
 		var attempt smtpDeliveryError
+		if errors.Is(err, ErrAcceptanceUnknown) {
+			return err
+		}
 		if errors.As(err, &attempt) && attempt.report.Stage == "connect" && errors.Is(err, syscall.ECONNREFUSED) {
 			continue
 		}
@@ -248,7 +253,18 @@ func (sender DirectSender) sendSMTP(ctx context.Context, targetHost, endpoint, f
 		case <-finished:
 		}
 	}()
-	client, err := smtp.NewClient(connection, targetHost)
+	var smtpConnection net.Conn = connection
+	if mode == "submissions" {
+		report.Stage, report.Failure = "starttls", "SMTP TLS negotiation failed"
+		encrypted := tls.Client(connection, &tls.Config{ServerName: targetHost, MinVersion: tls.VersionTLS12})
+		if err := encrypted.HandshakeContext(ctx); err != nil {
+			return err
+		}
+		smtpConnection = encrypted
+		report.Protocol = "tls"
+		report.Stage, report.Failure = "greeting", "SMTP greeting failed"
+	}
+	client, err := smtp.NewClient(smtpConnection, targetHost)
 	if err != nil {
 		return fmt.Errorf("%s: %w", targetHost, err)
 	}
@@ -256,7 +272,12 @@ func (sender DirectSender) sendSMTP(ctx context.Context, targetHost, endpoint, f
 	if err := client.Hello(hostName); err != nil {
 		return fmt.Errorf("%s hello: %w", targetHost, err)
 	}
-	if ok, _ := client.Extension("STARTTLS"); ok && mode != "plaintext" {
+	startTLS, _ := client.Extension("STARTTLS")
+	if mode == "submission" && !startTLS {
+		report.Stage, report.Failure = "starttls", "SMTP relay does not offer STARTTLS"
+		return errors.New(report.Failure)
+	}
+	if startTLS && mode != "plaintext" && mode != "submissions" {
 		report.Stage, report.Failure = "starttls", "SMTP TLS negotiation failed"
 		tlsConfig := &tls.Config{ServerName: targetHost, MinVersion: tls.VersionTLS12}
 		if mode == "legacy" {
@@ -265,15 +286,21 @@ func (sender DirectSender) sendSMTP(ctx context.Context, targetHost, endpoint, f
 		if err := client.StartTLS(tlsConfig); err != nil {
 			return fmt.Errorf("%s: %w", targetHost, startTLSError{cause: err})
 		}
-	} else {
+	} else if mode != "submissions" {
 		smtpDiagnosticLog("MAIL transport host=%q mode=plaintext encrypted=false", targetHost)
 	}
 	if state, encrypted := client.TLSConnectionState(); encrypted {
 		smtpDiagnosticLog("MAIL transport host=%q mode=%s tls_version=%x certificate_verified=%t", targetHost, mode, state.Version, len(state.VerifiedChains) > 0)
 	}
-	if mode != "plaintext" {
+	if mode != "plaintext" && mode != "submissions" {
 		if state, ok := client.TLSConnectionState(); ok && state.HandshakeComplete {
 			report.Protocol = "starttls"
+		}
+	}
+	if sender.auth != nil {
+		report.Stage, report.Failure = "auth", "SMTP relay authentication failed"
+		if err := client.Auth(sender.auth); err != nil {
+			return err
 		}
 	}
 	report.Stage, report.Failure = "mail_from", "SMTP sender rejected"
@@ -302,11 +329,15 @@ func (sender DirectSender) sendSMTP(ctx context.Context, targetHost, endpoint, f
 		return fmt.Errorf("%s write: %w", targetHost, err)
 	}
 	if err := writer.Close(); err != nil {
-		return fmt.Errorf("%s close data: %w", targetHost, err)
+		return PermanentError{Err: ErrAcceptanceUnknown}
 	}
 	report.Stage = "acceptance"
 	code, reply, err := client.Text.ReadResponse(250)
 	if err != nil {
+		var replyError *textproto.Error
+		if !errors.As(err, &replyError) || replyError.Code < 400 || replyError.Code >= 600 {
+			return PermanentError{Err: ErrAcceptanceUnknown}
+		}
 		return fmt.Errorf("%s acceptance: %w", targetHost, err)
 	}
 	report.Code = fmt.Sprint(code)

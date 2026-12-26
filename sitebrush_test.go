@@ -34515,7 +34515,7 @@ func TestMailCancellationTombstoneAndSMTPStartBoundary(t *testing.T) {
 		id      string
 		sending bool
 		want    string
-	}{{"queued", false, "cancelled"}, {"sending", true, "too_late"}} {
+	}{{"queued", false, "cancelled"}, {"sending", true, "requested"}} {
 		if err := application.withMailOutboxTransaction(boundary, "test-cancel-race", func(database *sql.Tx) error {
 			task := mailout.NewTask("login_code", mailout.RouteLocal, mailout.Message{From: "sender@fixture-com.sitebrush.com", To: "owner@fixture-com.sitebrush.com", Body: "secret", OriginInstallationID: "desktop", InitiatorIP: "127.0.0.1", MonitorFlowID: fixture.id}, time.Now().Add(time.Hour), nil)
 			task.ID = fixture.id

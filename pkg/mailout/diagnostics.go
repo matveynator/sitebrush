@@ -7,7 +7,12 @@ import (
 	"net/textproto"
 	"strconv"
 	"strings"
+	"syscall"
 )
+
+const AcceptanceUnknown = "SMTP acceptance could not be confirmed"
+
+var ErrAcceptanceUnknown = errors.New(AcceptanceUnknown)
 
 // Reports belong to the delivery consumer. Only protocol metadata and recognized
 // reply summaries cross this boundary; an SMTP peer can reflect message secrets.
@@ -119,6 +124,13 @@ func firstDiagnostic(reply, failure string) string {
 }
 
 func smtpFailure(report SMTPReport, err error) SMTPReport {
+	if errors.Is(err, ErrAcceptanceUnknown) {
+		report.Failure = ErrAcceptanceUnknown.Error()
+		return report
+	}
+	if report.Stage == "connect" {
+		report.Failure = ConnectionFailure(err)
+	}
 	var response *textproto.Error
 	if errors.As(err, &response) {
 		report.Code = strconv.Itoa(response.Code)
@@ -129,7 +141,31 @@ func smtpFailure(report SMTPReport, err error) SMTPReport {
 }
 
 func SMTPFailure(err error) SMTPReport {
+	var attempt smtpDeliveryError
+	if errors.As(err, &attempt) {
+		return attempt.report
+	}
 	return smtpFailure(SMTPReport{}, err)
+}
+
+// ConnectionFailure never exposes resolver responses or operating-system text.
+func ConnectionFailure(err error) string {
+	var lookup *net.DNSError
+	var network net.Error
+	switch {
+	case errors.As(err, &lookup):
+		return "Mail server DNS lookup failed"
+	case errors.Is(err, syscall.EADDRNOTAVAIL):
+		return "SMTP source address unavailable"
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return "SMTP connection refused"
+	case errors.Is(err, syscall.ENETUNREACH), errors.Is(err, syscall.EHOSTUNREACH):
+		return "SMTP network unreachable"
+	case errors.As(err, &network) && network.Timeout():
+		return "Connection timed out"
+	default:
+		return "SMTP connection failed"
+	}
 }
 
 // TransportDetails contains observed endpoints and normalized protocol results.
