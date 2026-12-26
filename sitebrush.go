@@ -22756,8 +22756,10 @@ func (a *App) writeAtomicStorageFile(filename string, content []byte) error {
 }
 
 func accountLoginDeliveryID(token string) string {
-	digest := sha256.Sum256([]byte("account-login-mail:" + token))
-	return hex.EncodeToString(digest[:16])
+	// The random challenge keys a separate public identifier for the outbox.
+	digest := hmac.New(sha256.New, []byte(token))
+	_, _ = digest.Write([]byte("sitebrush/account-login-mail/v1"))
+	return hex.EncodeToString(digest.Sum(nil)[:16])
 }
 
 func (a *App) renderAccountCode(w http.ResponseWriter, r *http.Request, token, email, status string, delivery ...emailDeliveryResult) {
