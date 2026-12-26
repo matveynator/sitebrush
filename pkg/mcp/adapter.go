@@ -84,6 +84,7 @@ type Options struct {
 	RegistrationAnalytics bool
 	Invoke                func(context.Context, Invocation) (Result, error)
 	Observe               func(string, string)
+	Trace                 func(phase, operation, outcome string)
 }
 
 func Challenge(response http.ResponseWriter, origin string, status int, scopes []string) {
@@ -113,6 +114,25 @@ func NewHandler(options Options) http.Handler {
 			cache.TTLMs = 0
 		},
 	})
+	if options.Trace != nil {
+		server.AddReceivingMiddleware(func(next sdk.MethodHandler) sdk.MethodHandler {
+			return func(boundary context.Context, method string, request sdk.Request) (sdk.Result, error) {
+				switch method {
+				case "initialize", "tools/list":
+					options.Trace("rpc_start", method, "")
+				default:
+					return next(boundary, method, request)
+				}
+				result, err := next(boundary, method, request)
+				outcome := "ok"
+				if err != nil {
+					outcome = "protocol_error"
+				}
+				options.Trace("rpc_finish", method, outcome)
+				return result, err
+			}
+		})
+	}
 	operations := append([]string{"get_access", "get_guide"}, aicapability.Operations()...)
 	for _, operation := range operations {
 		if operation == "get_registrations" && !options.RegistrationAnalytics {
@@ -123,6 +143,14 @@ func NewHandler(options Options) http.Handler {
 			descriptor.Meta["securitySchemes"] = []any{map[string]any{"type": "noauth"}}
 		}
 		sdk.AddTool(server, descriptor, func(boundary context.Context, request *sdk.CallToolRequest, arguments Arguments) (*sdk.CallToolResult, any, error) {
+			outcome := "interrupted"
+			trace := func(phase, result string) {
+				if options.Trace != nil {
+					options.Trace("tool_"+phase, "sitebrush_"+operation, result)
+				}
+			}
+			trace("authorize", "")
+			defer func() { trace("finish", outcome) }()
 			observe := func() {
 				if options.Observe != nil {
 					clientName := ""
@@ -135,17 +163,25 @@ func NewHandler(options Options) http.Handler {
 			session, capability, err := authorize(options)
 			if err != nil {
 				if options.PublicDemo {
+					outcome = "demo_unavailable"
 					return toolFailure("demo_unavailable", "The public demo is resetting or disabled. Retry after it becomes ready; no OAuth approval is needed.", nil), nil, nil
 				}
+				if !errors.Is(err, aicapability.ErrInvalidOAuthToken) {
+					outcome = "temporarily_unavailable"
+					return toolFailure(outcome, "SiteBrush authorization is temporarily unavailable. Retry the request.", nil), nil, nil
+				}
+				outcome = "authorization_required"
 				return toolFailure("authorization_required", "Reconnect this site's MCP connection.", []string{}), nil, nil
 			}
 			for _, scope := range RequiredScopes(operation) {
 				if !hasScope(session.Scopes, scope) {
+					outcome = "insufficient_scope"
 					return toolFailure("insufficient_scope", "The owner has not granted the required permission.", RequiredScopes(operation)), nil, nil
 				}
 			}
 			if operation == "get_access" {
 				observe()
+				outcome = "ok"
 				nextActions := []string{"sitebrush_get_guide"}
 				if hasScope(session.Scopes, aicapability.ScopeRead) {
 					nextActions = append(nextActions, "sitebrush_list_pages", "sitebrush_read_page")
@@ -158,30 +194,37 @@ func NewHandler(options Options) http.Handler {
 			if operation == "get_guide" {
 				guide, err := aicapability.Guide(arguments.Section)
 				if err != nil {
+					outcome = "invalid_request"
 					return toolFailure("invalid_request", err.Error(), nil), nil, nil
 				}
 				observe()
+				outcome = "ok"
 				return nil, map[string]any{"version": aicapability.GuideVersion, "section": arguments.Section, "sections": aicapability.GuideSections(), "guide": guide}, nil
 			}
 			if operation == "upload_file" {
 				if arguments.File != nil {
 					if len(arguments.FileContent) != 0 || arguments.File.FileID == "" || arguments.File.DownloadURL == "" {
+						outcome = "invalid_request"
 						return toolFailure("invalid_request", "Provide exactly one file source.", nil), nil, nil
 					}
 					if arguments.FileName == "" {
 						arguments.FileName = arguments.File.FileName
 					}
 				} else if len(arguments.FileContent) == 0 || len(arguments.FileContent) > 128<<20 {
+					outcome = "invalid_request"
 					return toolFailure("invalid_request", "Inline file is empty or exceeds 128 MiB. Use an attachment for larger files.", nil), nil, nil
 				}
 			}
 			if options.Invoke == nil {
+				outcome = "adapter_unavailable"
 				return nil, nil, errors.New("SiteBrush operation adapter is unavailable")
 			}
 			sessionBoundary, finish := sessionContext(boundary, session.Done)
 			defer finish()
+			trace("invoke", "")
 			result, err := options.Invoke(sessionBoundary, Invocation{Operation: operation, Arguments: arguments, Session: session, Capability: capability})
 			if err != nil {
+				outcome = "operation_failed"
 				return toolFailure("operation_failed", "SiteBrush could not complete the operation.", nil), nil, nil
 			}
 			if result.Status >= 400 {
@@ -205,9 +248,11 @@ func NewHandler(options Options) http.Handler {
 				if result.Status >= 500 && result.Status != 507 {
 					message = "SiteBrush operation temporarily unavailable."
 				}
+				outcome = code
 				return toolFailure(code, message, nil), nil, nil
 			}
 			observe()
+			outcome = "ok"
 			return nil, map[string]any{"result": result.Payload}, nil
 		})
 	}

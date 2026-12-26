@@ -30939,6 +30939,38 @@ func TestMCPPublicTransportSecurityAndCredentialRedaction(t *testing.T) {
 	}
 }
 
+func TestMCPUnavailableAuthorizationDoesNotTriggerReconnect(t *testing.T) {
+	application, _ := newTestApplication(t)
+	manager := aicapability.NewManager()
+	t.Cleanup(manager.Close)
+	application.aiCapabilities = manager
+	handler := application.siteHTTPHandler(http.HandlerFunc(application.route))
+	call := func() *httptest.ResponseRecorder {
+		t.Helper()
+		request := httptest.NewRequest(http.MethodPost, "https://localhost/?mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"sitebrush_get_access","arguments":{}}}`))
+		request.Header.Set("Authorization", "Bearer fixture-credential")
+		request.Header.Set("Content-Type", "application/json")
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		if response.Header().Get("X-Request-ID") == "" {
+			t.Fatal("MCP reply lacks a diagnostic request ID")
+		}
+		return response
+	}
+	if response := call(); response.Code != http.StatusUnauthorized || response.Header().Get("WWW-Authenticate") == "" {
+		t.Fatalf("invalid bearer did not request reauthentication: %d", response.Code)
+	}
+	application.aiCapabilities = aicapability.NewRoutedManager(func(string) (*aicapability.Manager, error) {
+		return nil, errors.New("private control storage detail")
+	}, nil)
+	response := call()
+	if response.Code != http.StatusServiceUnavailable || response.Header().Get("WWW-Authenticate") != "" ||
+		response.Header().Get("Retry-After") == "" || !strings.Contains(response.Body.String(), "temporarily_unavailable") ||
+		strings.Contains(response.Body.String(), "private control storage detail") {
+		t.Fatalf("unavailable authorization was misreported: %d %s", response.Code, response.Body.String())
+	}
+}
+
 func TestMCPOAuthOffersLoginAndResumesOwnerApprovalOutsideStealth(t *testing.T) {
 	application, database := newTestApplication(t)
 	application.aiCapabilities = aicapability.NewManager()

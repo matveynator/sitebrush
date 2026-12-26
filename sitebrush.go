@@ -4044,6 +4044,7 @@ type siteAnalyticsEvent struct {
 	ContentSource                string
 	AIClient                     string
 	AIAction                     string
+	AIResolveOwnerDomain         bool
 	OccurredAt                   time.Time
 	Duration                     time.Duration
 	ClientIP                     string
@@ -5838,6 +5839,7 @@ func (a *App) runAnalyticsEventWriter(ctx context.Context) {
 	}()
 	state := newAnalyticsAggregateState(limit / 8)
 	resolutions := make(map[string]analyticsDomainResolution)
+	var aiOwner analyticsDomainResolution
 	interval := a.analyticsFlushInterval
 	if interval <= 0 {
 		interval = time.Minute
@@ -5855,6 +5857,9 @@ func (a *App) runAnalyticsEventWriter(ctx context.Context) {
 			// Producers never wait for shutdown; accepted events have a bounded tail.
 			for len(a.analyticsEvents) > 0 {
 				event := <-a.analyticsEvents
+				if event.AIResolveOwnerDomain {
+					event.Domain = aiOwner.domain
+				}
 				// Shutdown uses known routes only; fresh lookups must not extend its grace period.
 				if a.siteDatabaseRouter != nil {
 					event.Domain = resolutions[event.Domain].domain
@@ -5882,6 +5887,15 @@ func (a *App) runAnalyticsEventWriter(ctx context.Context) {
 				state.systemEvents[domain] = []analyticsCountRow{{Label: "Incomplete: analytics queue overflow", Count: 1}}
 			}
 		case event := <-a.analyticsEvents:
+			if event.AIResolveOwnerDomain {
+				now := time.Now()
+				if !now.Before(aiOwner.expires) {
+					boundary, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+					aiOwner = analyticsDomainResolution{domain: a.serverOwnerDomain(boundary), expires: now.Add(15 * time.Second)}
+					cancel()
+				}
+				event.Domain = aiOwner.domain
+			}
 			event.Domain = a.resolveAnalyticsDomain(event.Domain, resolutions)
 			if event.Domain == "" {
 				continue
@@ -14876,9 +14890,21 @@ func (a *App) aiIngressMiddleware(next http.Handler) http.Handler {
 		// The SQL router needs the requested site before admission reads its
 		// control database. HTTP requests do not arrive with a domain context.
 		domain := domainFromRequest(r)
+		var trace mcpTrace
+		endpoint := siteMCPEndpoint(r)
+		if endpoint == "" && r.URL.RawQuery != "" && hasQueryFlag(r, "ai_authorize") {
+			endpoint = "owner_approval"
+		}
+		if endpoint != "" {
+			trace = newMCPTrace(r, domain, endpoint)
+			trace.log(a, "admission_start", "", "")
+		}
 		if requestHostIP(r) != nil || domain == "localhost" && localAccountRequest(r) {
 			resolved, err := a.resolveAccountDomain(r.Context(), r)
 			if err != nil {
+				if trace.id != "" {
+					trace.log(a, "admission_finish", "", "site_unavailable")
+				}
 				http.Error(w, "account routing temporarily unavailable", http.StatusServiceUnavailable)
 				return
 			}
@@ -14887,6 +14913,15 @@ func (a *App) aiIngressMiddleware(next http.Handler) http.Handler {
 		}
 		r = r.WithContext(contextWithDomain(r.Context(), domain))
 		machine, owner := a.aiIngressAdmission(r)
+		if trace.id != "" {
+			trace.domain = domain
+			outcome := "denied"
+			if machine || owner {
+				outcome = "admitted"
+			}
+			trace.log(a, "admission_finish", "", outcome)
+			r = r.WithContext(context.WithValue(r.Context(), mcpTraceContextKey{}, trace))
+		}
 		// Public logging, abuse detection and referrer cookies must observe the
 		// same request as the public router, without hidden control selectors.
 		admitted := aiRequestAfterAdmission(r, machine, owner)
@@ -19011,10 +19046,12 @@ func (a *App) executeAIEditorSiteRequest(w http.ResponseWriter, r *http.Request,
 
 // Remote MCP is a boundary adapter. Site content and permissions remain owned
 // by the existing AI capability and editor processes.
-func (a *App) siteMCPRoute(w http.ResponseWriter, r *http.Request) bool {
-	machine, owner := a.aiIngressDecisionForRequest(r)
-	if !machine && !owner {
-		return false
+func siteMCPEndpoint(r *http.Request) string {
+	if r.URL.Path == "/.well-known/oauth-authorization-server" {
+		return sitemcp.OAuthPath + "server"
+	}
+	if r.URL.RawQuery == "" {
+		return ""
 	}
 	endpoint := ""
 	query := r.URL.Query()
@@ -19024,19 +19061,60 @@ func (a *App) siteMCPRoute(w http.ResponseWriter, r *http.Request) bool {
 	if operation := query.Get("oauth"); operation != "" {
 		endpoint = sitemcp.OAuthPath + operation
 	}
-	if r.URL.Path == "/.well-known/oauth-authorization-server" {
-		endpoint = sitemcp.OAuthPath + "server"
+	return endpoint
+}
+
+// Each request logs its server-issued ID and fixed protocol stages, without
+// OAuth parameters, request bodies, authorization headers or callback URLs.
+type mcpTraceContextKey struct{}
+
+type mcpTrace struct {
+	id, domain, endpoint, method string
+	started                      time.Time
+}
+
+func newMCPTrace(r *http.Request, domain, endpoint string) mcpTrace {
+	switch endpoint {
+	case sitemcp.Path, sitemcp.OAuthPath + "resource", sitemcp.OAuthPath + "server", sitemcp.OAuthPath + "register",
+		sitemcp.OAuthPath + "authorize", sitemcp.OAuthPath + "token", sitemcp.OAuthPath + "revoke", "owner_approval":
+	default:
+		endpoint = "unknown_oauth"
 	}
+	return mcpTrace{id: randomAccessToken(), domain: domain, endpoint: endpoint, method: r.Method, started: time.Now()}
+}
+
+func (trace mcpTrace) log(a *App, phase, operation, outcome string) {
+	a.logDomainEvent(trace.domain, "MCP request_id=%s endpoint=%s method=%s phase=%s operation=%s result=%s duration=%s",
+		trace.id, trace.endpoint, trace.method, phase, operation, outcome, time.Since(trace.started).Round(time.Millisecond))
+}
+
+func (a *App) mcpRequestTrace(w http.ResponseWriter, r *http.Request, domain, endpoint string) func(string, string, string) {
+	trace, exists := r.Context().Value(mcpTraceContextKey{}).(mcpTrace)
+	if !exists {
+		trace = newMCPTrace(r, domain, endpoint)
+	}
+	w.Header().Set("X-Request-ID", trace.id)
+	return func(phase, operation, outcome string) { trace.log(a, phase, operation, outcome) }
+}
+
+func (a *App) siteMCPRoute(w http.ResponseWriter, r *http.Request) bool {
+	endpoint := siteMCPEndpoint(r)
 	if endpoint == "" {
 		return false
 	}
+	machine, owner := a.aiIngressDecisionForRequest(r)
+	if !machine && !owner {
+		return false
+	}
 	domain := a.siteDomain(r.Context(), r)
-	startedAt := time.Now()
 	writer := &statusCapturingResponseWriter{ResponseWriter: w, statusCode: http.StatusOK}
 	w = writer
+	trace := a.mcpRequestTrace(w, r, domain, endpoint)
+	trace("start", "", "")
 	outcome := "transport"
+	grant := ""
 	defer func() {
-		a.logDomainEvent(domain, "MCP endpoint=%s method=%s host=%s ip=%s status=%d result=%s duration=%s", endpoint, r.Method, r.Host, accountClientIP(r), writer.statusCode, outcome, time.Since(startedAt))
+		trace("finish", grant, fmt.Sprintf("%s http_status=%d", outcome, writer.statusCode))
 	}()
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
@@ -19069,6 +19147,9 @@ func (a *App) siteMCPRoute(w http.ResponseWriter, r *http.Request) bool {
 	}
 	oauthError := func(status int, code string) {
 		outcome = code
+		if status == http.StatusServiceUnavailable {
+			w.Header().Set("Retry-After", "5")
+		}
 		writeJSON(status, map[string]string{"error": code})
 	}
 	oauthFailure := func(err error) {
@@ -19118,13 +19199,23 @@ func (a *App) siteMCPRoute(w http.ResponseWriter, r *http.Request) bool {
 		if len(authorizationFields) == 2 && strings.EqualFold(authorizationFields[0], "Bearer") {
 			bearer = authorizationFields[1]
 		}
-		options := sitemcp.Options{PublicHost: r.Host, Domain: domain, Resource: resource, Version: CompileVersion, Bearer: bearer, Manager: a.aiCapabilities, PublicDemo: publicDemo, Observe: func(clientName, operation string) {
-			client := browserstats.AIClient(clientName, r.UserAgent())
-			a.recordAIClientActivity(a.serverOwnerDomain(r.Context()), client, mcpAIAction(operation))
-		}, Invoke: func(boundary context.Context, invocation sitemcp.Invocation) (sitemcp.Result, error) {
-			return a.invokeMCPAIContent(r.WithContext(boundary), domain, invocation)
-		}}
+		options := sitemcp.Options{
+			PublicHost: r.Host, Domain: domain, Resource: resource, Version: CompileVersion, Bearer: bearer,
+			Manager: a.aiCapabilities, PublicDemo: publicDemo,
+			Observe: func(clientName, operation string) {
+				client := browserstats.AIClient(clientName, r.UserAgent())
+				action := mcpAIAction(operation)
+				if action != "" {
+					a.enqueueAnalyticsEvent(siteAnalyticsEvent{Domain: domain, AIClient: client, AIAction: action, AIResolveOwnerDomain: true, OccurredAt: time.Now().UTC()})
+				}
+			},
+			Trace: trace,
+			Invoke: func(boundary context.Context, invocation sitemcp.Invocation) (sitemcp.Result, error) {
+				return a.invokeMCPAIContent(r.WithContext(boundary), domain, invocation)
+			},
+		}
 		if publicDemo {
+			trace("validate_demo", "", "")
 			options.Authorize = func() (aicapability.Session, aicapability.Capability, error) {
 				return a.publicDemoAISession(r, domain)
 			}
@@ -19134,24 +19225,41 @@ func (a *App) siteMCPRoute(w http.ResponseWriter, r *http.Request) bool {
 				return true
 			}
 		} else {
-			session, _, err := a.aiCapabilities.ValidateOAuth(domain, resource, bearer)
-			if err != nil {
+			if bearer == "" {
 				outcome = "authorization_required"
 				sitemcp.Challenge(w, origin, 401, aicapability.StandardScopes())
 				return true
 			}
-			options.RegistrationAnalytics = a.serverRegistrationAnalyticsAllowed(r.Context(), domainFromRequest(r), session.Owner)
+			trace("validate_bearer", "", "")
+			session, _, err := a.aiCapabilities.ValidateOAuth(domain, resource, bearer)
+			if err != nil {
+				if !errors.Is(err, aicapability.ErrInvalidOAuthToken) {
+					oauthError(503, "temporarily_unavailable")
+					return true
+				}
+				outcome = "authorization_required"
+				sitemcp.Challenge(w, origin, 401, aicapability.StandardScopes())
+				return true
+			}
+			policyBoundary, cancel := context.WithTimeout(r.Context(), time.Second)
+			options.RegistrationAnalytics = a.serverRegistrationAnalyticsAllowed(policyBoundary, domainFromRequest(r), session.Owner)
+			if policyBoundary.Err() != nil {
+				trace("registration_analytics_policy", "", "timed_out")
+			}
+			cancel()
 		}
 		if uploadstream.IsMCPPost(r) {
 			if err := uploadstream.BoundIdle(w, r); err == nil {
 				defer uploadstream.ClearReadDeadline(w)
 			}
 		}
+		trace("dispatch", "", "")
 		sitemcp.NewHandler(options).ServeHTTP(w, r)
 		return true
 	}
 	if endpoint == sitemcp.OAuthPath+"authorize" {
 		if !publicDemo && !a.isAdminRequest(r) {
+			outcome = "login_required"
 			httpsecurity.RedirectLocal(w, r, loginURLForRequest(r), http.StatusSeeOther)
 			return true
 		}
@@ -19165,6 +19273,7 @@ func (a *App) siteMCPRoute(w http.ResponseWriter, r *http.Request) bool {
 			return true
 		}
 		clientID := query.Get("client_id")
+		trace("oauth_client_lookup", "", "")
 		if _, err := a.aiCapabilities.OAuthClient(domain, clientID); err != nil {
 			if err.Error() != "invalid_client" {
 				oauthFailure(err)
@@ -19175,6 +19284,7 @@ func (a *App) siteMCPRoute(w http.ResponseWriter, r *http.Request) bool {
 				return true
 			}
 		}
+		trace("oauth_begin", "", "")
 		pairing, err := a.aiCapabilities.BeginOAuth(domain, aicapability.OAuthAuthorization{ClientID: clientID, RedirectURI: query.Get("redirect_uri"), Resource: resource, State: query.Get("state"), Challenge: query.Get("code_challenge"), Scopes: strings.Fields(query.Get("scope"))})
 		if err != nil {
 			oauthFailure(err)
@@ -19197,9 +19307,11 @@ func (a *App) siteMCPRoute(w http.ResponseWriter, r *http.Request) bool {
 				oauthFailure(err)
 				return true
 			}
+			outcome = "demo_callback"
 			http.Redirect(w, r, callback, http.StatusSeeOther)
 			return true
 		}
+		outcome = "owner_approval_required"
 		httpsecurity.RedirectLocal(w, r, "/?ai_authorize="+url.QueryEscape(pairing.VerificationCode), http.StatusSeeOther)
 		return true
 	}
@@ -19232,11 +19344,13 @@ func (a *App) siteMCPRoute(w http.ResponseWriter, r *http.Request) bool {
 				return true
 			}
 		}
+		trace("register_client", "", "")
 		client, err := a.aiCapabilities.RegisterOAuthClient(domain, aicapability.OAuthClient{Name: registration.Name, RedirectURIs: registration.RedirectURIs})
 		if err != nil {
 			oauthFailure(err)
 			return true
 		}
+		outcome = "client_registered"
 		writeJSON(201, map[string]any{"client_id": client.ID, "client_name": client.Name, "redirect_uris": client.RedirectURIs, "token_endpoint_auth_method": "none", "grant_types": []string{"authorization_code", "refresh_token"}, "response_types": []string{"code"}})
 		return true
 	}
@@ -19245,11 +19359,13 @@ func (a *App) siteMCPRoute(w http.ResponseWriter, r *http.Request) bool {
 		return true
 	}
 	if endpoint == sitemcp.OAuthPath+"revoke" {
+		trace("revoke", "", "")
 		if err := a.aiCapabilities.RevokeOAuth(domain, r.PostForm.Get("client_id"), r.PostForm.Get("token")); err != nil {
 			oauthError(503, "temporarily_unavailable")
 			return true
 		}
 		w.WriteHeader(200)
+		outcome = "revoked"
 		return true
 	}
 	if endpoint != sitemcp.OAuthPath+"token" {
@@ -19257,6 +19373,11 @@ func (a *App) siteMCPRoute(w http.ResponseWriter, r *http.Request) bool {
 		return true
 	}
 	if r.PostForm.Get("resource") != resource {
+		reason := "resource_mismatch"
+		if r.PostForm.Get("resource") == "" {
+			reason = "resource_missing"
+		}
+		trace("token_target_rejected", "", reason)
 		oauthError(400, "invalid_target")
 		return true
 	}
@@ -19264,8 +19385,12 @@ func (a *App) siteMCPRoute(w http.ResponseWriter, r *http.Request) bool {
 	var err error
 	switch r.PostForm.Get("grant_type") {
 	case "authorization_code":
+		grant = "authorization_code"
+		trace("exchange_token", grant, "")
 		tokens, err = a.aiCapabilities.ExchangeOAuthCode(domain, r.PostForm.Get("client_id"), resource, r.PostForm.Get("redirect_uri"), r.PostForm.Get("code"), r.PostForm.Get("code_verifier"))
 	case "refresh_token":
+		grant = "refresh_token"
+		trace("exchange_token", grant, "")
 		tokens, err = a.aiCapabilities.RefreshOAuth(domain, r.PostForm.Get("client_id"), resource, r.PostForm.Get("refresh_token"))
 	default:
 		oauthError(400, "unsupported_grant_type")
@@ -19275,6 +19400,7 @@ func (a *App) siteMCPRoute(w http.ResponseWriter, r *http.Request) bool {
 		oauthFailure(err)
 		return true
 	}
+	outcome = "token_issued"
 	writeJSON(200, tokens)
 	return true
 }
@@ -19619,27 +19745,36 @@ func (a *App) aiProtocolEndpoint(w http.ResponseWriter, r *http.Request, domain 
 }
 
 func (a *App) aiPairingApproval(w http.ResponseWriter, r *http.Request) {
+	domain := a.siteDomain(r.Context(), r)
+	trace := a.mcpRequestTrace(w, r, domain, "owner_approval")
+	trace("start", "", "")
+	outcome := "approval_page"
+	defer func() { trace("finish", "", outcome) }()
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Content-Security-Policy", "frame-ancestors 'none'; form-action 'self'")
 	if r.Method != http.MethodGet && r.Method != http.MethodPost {
+		outcome = "method_not_allowed"
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 	if !a.isAdminRequest(r) {
+		outcome = "login_required"
 		httpsecurity.RedirectLocal(w, r, loginURLForRequest(r), http.StatusSeeOther)
 		return
 	}
-	domain := a.siteDomain(r.Context(), r)
 	owner, found := a.currentAdminEmailForDomain(r, domain)
 	if !found || a.aiCapabilities == nil {
+		outcome = "approval_unavailable"
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
 	verificationCode := strings.TrimSpace(r.URL.Query().Get("ai_authorize"))
+	trace("load_approval", "", "")
 	pairing, err := a.aiCapabilities.PairingForApproval(domain, verificationCode)
 	if err != nil {
+		outcome = "invalid_approval"
 		http.Error(w, "AI connection request expired or is invalid", http.StatusBadRequest)
 		return
 	}
@@ -19651,11 +19786,13 @@ func (a *App) aiPairingApproval(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPost {
 		r.Body = http.MaxBytesReader(w, r.Body, 8192)
 		if !sessionCSRFMutationAllowed(r) || !adminMutationSourceAllowed(r) {
+			outcome = "invalid_approval_source"
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
 		allow := r.FormValue("decision") == "allow"
 		if !allow && r.FormValue("decision") != "deny" {
+			outcome = "invalid_decision"
 			http.Error(w, "invalid decision", http.StatusBadRequest)
 			return
 		}
@@ -19665,19 +19802,24 @@ func (a *App) aiPairingApproval(w http.ResponseWriter, r *http.Request) {
 				scopes = append(scopes, scope)
 			}
 		}
+		trace("save_approval", "", "")
 		if err := a.aiCapabilities.DecidePairing(domain, owner, verificationCode, allow, scopes); err != nil {
+			outcome = "approval_failed"
 			http.Error(w, "cannot approve AI connection request", http.StatusBadRequest)
 			return
 		}
 		callback, callbackErr := a.aiCapabilities.OAuthApprovalRedirect(domain, verificationCode)
 		if callbackErr != nil {
+			outcome = "callback_failed"
 			http.Error(w, "AI authorization expired or is invalid", http.StatusBadRequest)
 			return
 		}
 		if callback != "" {
+			outcome = "callback_redirect"
 			http.Redirect(w, r, callback, http.StatusSeeOther)
 			return
 		}
+		outcome = "device_approval_saved"
 		httpsecurity.RedirectLocal(w, r, "/?ai_authorize="+url.QueryEscape(verificationCode), http.StatusSeeOther)
 		return
 	}
