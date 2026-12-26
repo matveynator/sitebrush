@@ -188,6 +188,10 @@ func (state *oauthState) prune(now time.Time) {
 
 func oauthFailure(message string) managerResponse { return managerResponse{err: errors.New(message)} }
 
+// ErrInvalidOAuthToken distinguishes a rejected credential from unavailable
+// capability storage, which should not trigger another authorization flow.
+var ErrInvalidOAuthToken = errors.New("invalid_token")
+
 func (manager *Manager) handleOAuth(request oauthRequest, state *oauthState, capabilities map[string]Capability, sessions map[string]Session, stops map[string]chan struct{}, pairings map[string]pairingState) managerResponse {
 	if state.loadError != nil {
 		return managerResponse{err: state.loadError}
@@ -371,7 +375,7 @@ func (manager *Manager) handleOAuth(request oauthRequest, state *oauthState, cap
 		session, exists := sessions[tokenHash(request.token)]
 		capability, valid := capabilities[session.CapabilityID]
 		if !exists || !valid || capability.Revoked || session.Domain != request.domain || capability.Domain != request.domain || session.Resource != request.resource || session.ClientID == "" || !time.Now().Before(session.Expires) {
-			return oauthFailure("invalid_token")
+			return managerResponse{err: ErrInvalidOAuthToken}
 		}
 		session.Scopes = intersectScopes(session.Scopes, capability.Scopes)
 		capability.Scopes = append([]string(nil), capability.Scopes...)
