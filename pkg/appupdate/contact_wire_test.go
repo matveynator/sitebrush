@@ -353,3 +353,114 @@ func TestSupervisorCompletedContactsReleaseAdmissionSlots(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 }
+
+func TestSupervisorReleasesAbandonedContacts(t *testing.T) {
+	root := newFixtureInstallation(t)
+	store, err := openStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config, err := tlsIdentity(store, true)
+	store.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := netchan.Listen[wireRequest](Address(root), netchan.Config{TLS: config, Capacity: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	slots := make(chan struct{}, 1)
+	requests := make(chan Request, 1)
+	go func() {
+		defer close(done)
+		acceptContacts(listener, requests, slots, stop, nil, time.Second)
+	}()
+	defer func() { close(stop); <-done }()
+	for _, action := range []string{"idle", "unread", "status"} {
+		connection, err := dialObservationContact(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer connection.Abort()
+		if action == "idle" {
+			deadline := time.Now().Add(2 * time.Second)
+			for len(slots) == 0 && time.Now().Before(deadline) {
+				time.Sleep(time.Millisecond)
+			}
+			if len(slots) == 0 {
+				t.Fatal("idle contact never admitted")
+			}
+		} else {
+			if err := sendChannel(connection.Send, wireRequest{Protocol: Protocol, Action: "status"}, stop, time.Second); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case request := <-requests:
+				request.Reply <- Response{}
+			case <-time.After(2 * time.Second):
+				t.Fatal("status not admitted", action)
+			}
+			if action == "status" {
+				select {
+				case response := <-connection.Receive:
+					if _, err := decodeContactResult(response); err != nil {
+						t.Fatal(err)
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatal("new status contact did not recover")
+				}
+			}
+		}
+		select {
+		case slots <- struct{}{}:
+			<-slots
+		case <-time.After(4 * time.Second):
+			t.Fatal("session retained admission slot", action)
+		}
+	}
+
+	// An attached child has no request deadline between lifecycle commands.
+	childStop := make(chan struct{})
+	childResult := make(chan error, 1)
+	childTasks := make(chan ChildTask)
+	go func() { childResult <- ChildContact(root, childTasks, childStop) }()
+	defer func() { close(childStop); <-childResult }()
+	var attach Request
+	select {
+	case attach = <-requests:
+	case <-time.After(2 * time.Second):
+		t.Fatal("child did not attach")
+	}
+	if attach.Action != "attach" || attach.Child == nil {
+		t.Fatal("missing lifecycle channel")
+	}
+	attach.Reply <- Response{}
+	timer := time.NewTimer(1500 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-attach.abandoned:
+		t.Fatal("healthy idle child lost its admission")
+	case <-timer.C:
+	}
+	reply := make(chan ChildResult, 1)
+	if err := sendChannel(attach.Child, ChildTask{Action: "probe", Reply: reply}, stop, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case task := <-childTasks:
+		task.Reply <- ChildResult{Nonce: "alive"}
+	case <-time.After(2 * time.Second):
+		t.Fatal("idle child did not receive lifecycle command")
+	}
+	select {
+	case result := <-reply:
+		if result.Nonce != "alive" {
+			t.Fatal("lifecycle probe failed", result.Error)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("idle child did not reply")
+	}
+}

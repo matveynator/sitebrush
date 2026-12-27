@@ -171,20 +171,32 @@ func (manager *Manager) run() {
 	pairings := map[string]pairingState{}
 	oauth := manager.loadOAuth()
 	manager.ownedCapabilities, manager.ownedOAuth = capabilities, oauth
-	if manager.storage != nil {
+	// Only the site owner installs a fully decoded snapshot. A failed read
+	// leaves the owner unavailable until its next bounded recovery attempt.
+	var retryAfter time.Time
+	reload := func() error {
 		encodedCapabilities, encodedOAuth, err := manager.storage.Load()
+		nextCapabilities := map[string]Capability{}
+		nextOAuth := manager.loadOAuth()
 		if err == nil && len(encodedCapabilities) > 0 {
-			err = json.Unmarshal(encodedCapabilities, &capabilities)
+			err = json.Unmarshal(encodedCapabilities, &nextCapabilities)
 		}
 		if err == nil && len(encodedOAuth) > 0 {
-			err = json.Unmarshal(encodedOAuth, oauth)
+			err = json.Unmarshal(encodedOAuth, &nextOAuth)
 		}
-		if capabilities == nil || oauth.Clients == nil || oauth.Refresh == nil {
-			err = errors.New("invalid control database AI state")
+		if err == nil && (nextCapabilities == nil || nextOAuth == nil || nextOAuth.Clients == nil || nextOAuth.Refresh == nil) {
+			err = errors.New("invalid AI storage snapshot")
 		}
-		manager.loadError = err
-		manager.ownedCapabilities = capabilities
-		oauth.loadError = err
+		if err == nil {
+			capabilities, oauth = nextCapabilities, nextOAuth
+			manager.ownedCapabilities, manager.ownedOAuth = capabilities, oauth
+		} else {
+			retryAfter = time.Now().Add(time.Second)
+		}
+		return err
+	}
+	if manager.storage != nil {
+		manager.loadError = reload()
 	}
 	for {
 		select {
@@ -196,29 +208,32 @@ func (manager *Manager) run() {
 			oauth.prune(now)
 		case request := <-manager.requests:
 			if request.kind == "reload-storage" {
-				encodedCapabilities, encodedOAuth, loadErr := manager.storage.Load()
-				nextCapabilities := map[string]Capability{}
-				nextOAuth := manager.loadOAuth()
-				if loadErr == nil && len(encodedCapabilities) > 0 {
-					loadErr = json.Unmarshal(encodedCapabilities, &nextCapabilities)
-				}
-				if loadErr == nil && len(encodedOAuth) > 0 {
-					loadErr = json.Unmarshal(encodedOAuth, nextOAuth)
-				}
-				if nextCapabilities == nil || nextOAuth.Clients == nil || nextOAuth.Refresh == nil {
-					loadErr = errors.New("invalid AI storage snapshot")
-				}
-				manager.loadError = loadErr
 				for key := range sessions {
 					stopSession(sessions, sessionStops, key)
 				}
 				clear(pairings)
-				if loadErr == nil {
-					capabilities, oauth = nextCapabilities, nextOAuth
-					manager.ownedCapabilities, manager.ownedOAuth = capabilities, oauth
+			}
+			// A failed revocation write must reach durable storage before a
+			// reload may replace the owner's stricter in-memory decision.
+			if oauth.pendingRevocation != nil && request.kind != "close" {
+				if !time.Now().Before(retryAfter) {
+					oauth.pendingRevocation = manager.persist()
+					if oauth.pendingRevocation != nil {
+						retryAfter = time.Now().Add(time.Second)
+					}
 				}
-				request.respond(managerResponse{err: loadErr})
+				if oauth.pendingRevocation != nil {
+					request.respond(managerResponse{err: oauth.pendingRevocation})
+					continue
+				}
+			}
+			if request.kind == "reload-storage" {
+				manager.loadError = reload()
+				request.respond(managerResponse{err: manager.loadError})
 				continue
+			}
+			if manager.loadError != nil && request.kind != "close" && !time.Now().Before(retryAfter) {
+				manager.loadError = reload()
 			}
 			if manager.loadError != nil && request.kind != "close" {
 				request.respond(managerResponse{err: manager.loadError})

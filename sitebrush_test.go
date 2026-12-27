@@ -31399,6 +31399,25 @@ func TestMCPApprovalBrowserRedirect(t *testing.T) {
 	}
 }
 
+func TestMCPPublicationFollowsToolInsteadOfTransportPost(t *testing.T) {
+	application := &App{}
+	for _, target := range []string{"/?mcp", "/?oauth=token"} {
+		if application.publicMutationRequest(httptest.NewRequest(http.MethodPost, target, nil)) {
+			t.Fatalf("transport request entered publication: %s", target)
+		}
+	}
+	for _, target := range []string{"/?save", "/?mcp&settings", "/?test_drive_start&oauth=token"} {
+		if !application.publicMutationRequest(httptest.NewRequest(http.MethodPost, target, nil)) {
+			t.Fatalf("mutation lost publication protection: %s", target)
+		}
+	}
+	for operation, readOnly := range map[string]bool{"get_access": true, "read_page": true, "get_import_status": true, "set_file_access": false, "update_page": false, "publish": false} {
+		if sitemcp.ReadOnlyOperation(operation) != readOnly {
+			t.Fatalf("unexpected publication rule for %s", operation)
+		}
+	}
+}
+
 func TestMCPRemoteOAuthAndExistingSiteOperations(t *testing.T) {
 	assetHTML, resources := externalPageResourcesFixture(t)
 	application := newPartitionedTestApplication(t)
@@ -31410,7 +31429,10 @@ func TestMCPRemoteOAuthAndExistingSiteOperations(t *testing.T) {
 
 	application.aiExecutor = aieditor.NewExecutor(&appAIStore{application: application}, 8)
 	t.Cleanup(application.aiExecutor.Close)
-	server := httptest.NewServer(http.HandlerFunc(application.route))
+	stopPublication := make(chan struct{})
+	application.startPublicPublication(stopPublication)
+	defer func() { close(stopPublication); <-application.publicPublicationDone }()
+	server := httptest.NewServer(application.siteDynamicHTTPCore(http.HandlerFunc(application.route)))
 	defer server.Close()
 	origin := strings.Replace(server.URL, "127.0.0.1", "localhost", 1)
 	resource := origin + sitemcp.Path
@@ -31495,6 +31517,9 @@ func TestMCPRemoteOAuthAndExistingSiteOperations(t *testing.T) {
 		t.Fatal("OAuth callback failed", status)
 	}
 	exchange := url.Values{"client_id": {registration.ClientID}, "redirect_uri": {"https://client.example/callback"}, "grant_type": {"authorization_code"}, "resource": {resource}, "code": {code}, "code_verifier": {verifier}}
+	if err := application.publicPublicationRequest("pause", ""); err != nil {
+		t.Fatal(err)
+	}
 	status, _, tokenBody := send("POST", origin+sitemcp.OAuthPath+"token", exchange.Encode(), "application/x-www-form-urlencoded", false)
 	var tokens aicapability.OAuthTokens
 	if status != 200 || json.Unmarshal(tokenBody, &tokens) != nil || tokens.AccessToken == "" || tokens.RefreshToken == "" {
@@ -31509,6 +31534,12 @@ func TestMCPRemoteOAuthAndExistingSiteOperations(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer connection.Close()
+	if _, err := connection.ListTools(boundary, &mcpsdk.ListToolsParams{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := application.publicPublicationRequest("resume", ""); err != nil {
+		t.Fatal(err)
+	}
 	for _, pathname := range []string{"/index.html", "/nested/address", "/p/static/analytics.js"} {
 		alternative, err := sdkClient.Connect(boundary, &mcpsdk.StreamableClientTransport{Endpoint: origin + pathname + "?mcp", HTTPClient: sdkHTTP}, nil)
 		if err != nil {
@@ -31555,7 +31586,13 @@ func TestMCPRemoteOAuthAndExistingSiteOperations(t *testing.T) {
 		t.Fatal("create_page published without publish operation", err)
 	}
 	call("publish", map[string]any{})
+	if err := application.publicPublicationRequest("pause", ""); err != nil {
+		t.Fatal(err)
+	}
 	first := call("read_page", map[string]any{"path": "/mcp-test"})["result"].(map[string]any)["payload"].(map[string]any)
+	if err := application.publicPublicationRequest("resume", ""); err != nil {
+		t.Fatal(err)
+	}
 	revisions := call("list_revisions", map[string]any{"path": "/mcp-test"})["result"].(map[string]any)["revisions"].([]any)
 	revision := revisions[0].(map[string]any)["id"].(float64)
 	imageBytes, _ := base64.StdEncoding.DecodeString("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l9sAAAAASUVORK5CYII=")

@@ -19586,6 +19586,12 @@ func (response *aiOperationResponse) Write(encoded []byte) (int, error) {
 
 func (a *App) invokeMCPAIContent(r *http.Request, domain string, invocation sitemcp.Invocation) (sitemcp.Result, error) {
 	operation := invocation.Operation
+	if !sitemcp.ReadOnlyOperation(operation) {
+		if err := a.publicPublicationRequest("begin", domain); err != nil {
+			return sitemcp.Result{}, err
+		}
+		defer a.publicPublicationRequest("end", domain)
+	}
 	method := http.MethodGet
 	action := operation
 	switch operation {
@@ -66019,6 +66025,14 @@ func (a *App) startPublicPublication(stop <-chan struct{}) {
 	}()
 }
 func (a *App) publicMutationRequest(r *http.Request) bool {
+	// MCP uses POST for discovery and reads. Only its dispatched write tools
+	// enter publication. Mixed selectors retain the ordinary route protection.
+	if r.Method == http.MethodPost && r.URL.Path == "/" {
+		query := r.URL.Query()
+		if len(query) == 1 && (query.Has("mcp") || query.Get("oauth") == "token") {
+			return false
+		}
+	}
 	if isBrowserAnalyticsRequest(r) || hasQueryFlag(r, "security_incident_report") {
 		return false
 	}
@@ -66705,7 +66719,7 @@ func (transport *publicPolicyTransport) exchange(now time.Time, netChan, loopbac
 	}
 	transport.retryNetChanAt = now.Add(30 * time.Second)
 	if !usingLoopback {
-		log.Printf("PUBLIC policy transport switched to authenticated loopback fallback: %s", diagnosticlog.SafeLogValue(err.Error()))
+		log.Printf("PUBLIC policy transport switched to authenticated loopback fallback: %s", diagnosticlog.BoundedLine(err.Error()))
 	}
 	return nil
 }
@@ -67744,14 +67758,16 @@ func (a *App) pullPublicObservations(stop <-chan struct{}) {
 	finished := make(chan struct{})
 	go func() { defer close(finished); appupdate.ObservationContact(a.storagePath, requests, stop) }()
 	defer func() { <-finished }()
-	ticker := time.NewTicker(250 * time.Millisecond)
-	defer ticker.Stop()
+	const interval = 250 * time.Millisecond
+	delay := interval
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
 	var acknowledged uint64
 	for {
 		select {
 		case <-stop:
 			return
-		case <-ticker.C:
+		case <-timer.C:
 		}
 		encoded, _ := json.Marshal(publicsite.ObservationRequest{Address: a.publicPolicyAddress, Ack: acknowledged})
 		select {
@@ -67766,8 +67782,12 @@ func (a *App) pullPublicObservations(stop <-chan struct{}) {
 			return
 		}
 		if response.Error != "" {
+			delay = min(2*delay, 30*time.Second)
+			timer.Reset(delay)
 			continue
 		}
+		delay = interval
+		timer.Reset(delay)
 		var envelope publicsite.Observations
 		if json.Unmarshal([]byte(response.Detail), &envelope) != nil || envelope.Batch == acknowledged {
 			continue

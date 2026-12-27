@@ -303,6 +303,10 @@ func hasScope(scopes []string, expected string) bool {
 	return false
 }
 
+func ReadOnlyOperation(operation string) bool {
+	return operation == "get_access" || operation == "get_guide" || operation == "get_import_status" || hasScope(RequiredScopes(operation), aicapability.ScopeRead) || hasScope(RequiredScopes(operation), aicapability.ScopeAnalytics)
+}
+
 func RequiredScopes(operation string) []string {
 	switch operation {
 	case "get_access", "get_guide":
@@ -447,7 +451,6 @@ func toolDescriptor(operation string) *sdk.Tool {
 			}
 		}
 	}
-	readOnly := operation == "get_access" || operation == "get_guide" || operation == "get_import_status" || hasScope(RequiredScopes(operation), aicapability.ScopeRead) || hasScope(RequiredScopes(operation), aicapability.ScopeAnalytics)
 	destructive := operation == "move_page" || operation == "update_page" || operation == "rollback" || operation == "publish" || operation == "delete_page" || operation == "delete_revision" || operation == "set_page_password" || operation == "remove_page_password" || operation == "set_revision_active" || operation == "set_file_access"
 	openWorld := operation == "upload_file" || operation == "import_site"
 	meta := sdk.Meta{"securitySchemes": []any{map[string]any{"type": "oauth2", "scopes": RequiredScopes(operation)}}}
@@ -456,7 +459,7 @@ func toolDescriptor(operation string) *sdk.Tool {
 	}
 	// Older ChatGPT clients read securitySchemes from _meta. Standard clients use
 	// OAuth resource metadata; both declarations describe the same enforced grant.
-	return &sdk.Tool{Name: "sitebrush_" + operation, Description: definitions[operation], InputSchema: map[string]any{"type": "object", "properties": properties, "required": required, "additionalProperties": false}, OutputSchema: map[string]any{"type": "object", "additionalProperties": true}, Annotations: &sdk.ToolAnnotations{ReadOnlyHint: readOnly, DestructiveHint: &destructive, OpenWorldHint: &openWorld}, Meta: meta}
+	return &sdk.Tool{Name: "sitebrush_" + operation, Description: definitions[operation], InputSchema: map[string]any{"type": "object", "properties": properties, "required": required, "additionalProperties": false}, OutputSchema: map[string]any{"type": "object", "additionalProperties": true}, Annotations: &sdk.ToolAnnotations{ReadOnlyHint: ReadOnlyOperation(operation), DestructiveHint: &destructive, OpenWorldHint: &openWorld}, Meta: meta}
 }
 
 // DecodeResult keeps the HTTP and MCP adapters on the same operation result.
