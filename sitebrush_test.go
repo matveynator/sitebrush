@@ -34605,6 +34605,40 @@ func TestMailCancellationTombstoneAndSMTPStartBoundary(t *testing.T) {
 	}
 }
 
+func TestLiveMailDeliveryWaitsForCentralRelayOutcome(t *testing.T) {
+	database, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	for _, query := range mailmonitor.SchemaQueries() {
+		if _, err := database.Exec(query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, outcome := range []struct{ stage, boundary, status string }{
+		{"accepted", "recipient_smtp", "sent"},
+		{"accepted", "smtp_relay", "sent"},
+		{"failed", "", "failed"},
+		{"cancelled", "", "cancelled"},
+	} {
+		messageID := outcome.stage + outcome.boundary
+		record := mailout.Record{Task: mailout.Task{ID: messageID, Route: mailout.RouteRelay}, Status: mailout.StatusSent}
+		check := func(status, boundary string) {
+			t.Helper()
+			report, err := liveMailDeliveryReport(t.Context(), database, record)
+			if err != nil || report["status"] != status || (boundary == "" && report["accepted_by"] != nil) || (boundary != "" && report["accepted_by"] != boundary) {
+				t.Fatalf("want %s %q, got %v (%v)", status, boundary, report, err)
+			}
+		}
+		check("forwarding", "central_relay")
+		if _, err := database.Exec(`INSERT INTO mail_monitor_events(id,installation_id,message_id,kind,stage,accepted_by,created_at) VALUES(?,'central-relay',?,'account_login_code',?,?,?)`, messageID, messageID, outcome.stage, outcome.boundary, "2026-01-01T00:00:00Z"); err != nil {
+			t.Fatal(err)
+		}
+		check(outcome.status, outcome.boundary)
+	}
+}
+
 func TestMailJournalWebSocketRejectsUnauthenticatedRequests(t *testing.T) {
 	application, _ := newTestApplication(t)
 	request := httptest.NewRequest(http.MethodGet, "https://localhost/?server-settings&mail_monitor_ws", nil)

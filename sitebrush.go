@@ -20991,6 +20991,46 @@ func (a *App) registrationForDelivery(r *http.Request, handle string) (EmailConf
 	return confirmation, err == nil
 }
 
+func liveMailDeliveryReport(ctx context.Context, database *sql.DB, record mailout.Record) (map[string]any, error) {
+	payload := map[string]any{"id": record.ID, "status": record.Status, "attempts": record.Attempts}
+	if !record.NextAttempt.IsZero() {
+		payload["next_attempt_at"] = record.NextAttempt.UTC().Format(time.RFC3339)
+	}
+	if record.Status == mailout.StatusFailed {
+		payload["error"] = "delivery failed; SMTP " + smtpStatusCodeFromError(errors.New(record.LastError))
+		switch record.LastError {
+		case mailout.ExpiredCode, mailout.ExpiredDelivery, mailout.AcceptanceUnknown:
+			payload["error"] = record.LastError
+		}
+	}
+	if record.Status == mailout.StatusSent {
+		payload["accepted_by"] = mailAcceptanceBoundary(record.Route)
+	}
+	if record.Status == mailout.StatusSent && record.Route == mailout.RouteRelay {
+		// The origin outbox ends at handoff. Only a synchronized event from the
+		// central installation can report the downstream SMTP outcome.
+		var stage, acceptedBy, smtpCode string
+		err := database.QueryRowContext(ctx, `SELECT stage,accepted_by,smtp_code FROM mail_monitor_events
+			WHERE installation_id='central-relay' AND message_id=? AND (stage IN ('failed','cancelled')
+			OR (stage='accepted' AND accepted_by IN ('recipient_smtp','smtp_relay'))) ORDER BY created_at DESC,id DESC LIMIT 1`, record.ID).Scan(&stage, &acceptedBy, &smtpCode)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			payload["status"] = "forwarding"
+		case err != nil:
+			return nil, err
+		case stage == "accepted":
+			payload["accepted_by"] = acceptedBy
+		default:
+			payload["status"] = stage
+			delete(payload, "accepted_by")
+			if stage == "failed" && smtpCode != "" {
+				payload["error"] = "SMTP " + smtpCode
+			}
+		}
+	}
+	return payload, nil
+}
+
 func (a *App) mailDeliveryWebSocket(w http.ResponseWriter, r *http.Request) {
 	currentEmail, isAdmin := a.currentAdminEmail(r)
 	proof := strings.TrimSpace(r.URL.Query().Get("login_challenge"))
@@ -21016,7 +21056,7 @@ func (a *App) mailDeliveryWebSocket(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	messageID := strings.TrimSpace(r.URL.Query().Get("id"))
-	var initialRecord mailout.Record
+	var payload map[string]any
 	err := a.withServerControlDatabaseRead(r.Context(), "mail-delivery-websocket", func(database *sql.DB) error {
 		if messageID == "latest" && expectedKind == "email_confirm" && proof != "" {
 			rows, queryErr := database.QueryContext(r.Context(), `SELECT message_id FROM mail_outbox WHERE recipient=? AND kind=? ORDER BY created_at DESC`, currentEmail, expectedKind)
@@ -21046,9 +21086,7 @@ func (a *App) mailDeliveryWebSocket(w http.ResponseWriter, r *http.Request) {
 				return sql.ErrNoRows
 			}
 		}
-		var found bool
-		var lookupErr error
-		initialRecord, found, lookupErr = mailout.ByID(r.Context(), database, messageID)
+		initialRecord, found, lookupErr := mailout.ByID(r.Context(), database, messageID)
 		if lookupErr != nil {
 			return lookupErr
 		}
@@ -21057,7 +21095,8 @@ func (a *App) mailDeliveryWebSocket(w http.ResponseWriter, r *http.Request) {
 		if !found || !strings.EqualFold(strings.TrimSpace(initialRecord.Message.To), strings.TrimSpace(currentEmail)) || !proofMatches {
 			return sql.ErrNoRows
 		}
-		return nil
+		payload, lookupErr = liveMailDeliveryReport(r.Context(), database, initialRecord)
+		return lookupErr
 	})
 	if err != nil {
 		http.Error(w, "mail delivery status is unavailable", http.StatusNotFound)
@@ -21071,24 +21110,9 @@ func (a *App) mailDeliveryWebSocket(w http.ResponseWriter, r *http.Request) {
 	defer connection.WriteClose()
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
-	record := initialRecord
 	for {
-		payload := map[string]any{"id": record.ID, "status": record.Status, "attempts": record.Attempts}
-		if !record.NextAttempt.IsZero() {
-			payload["next_attempt_at"] = record.NextAttempt.UTC().Format(time.RFC3339)
-		}
-		if record.Status == mailout.StatusFailed {
-			payload["error"] = "delivery failed; SMTP " + smtpStatusCodeFromError(errors.New(record.LastError))
-			switch record.LastError {
-			case mailout.ExpiredCode, mailout.ExpiredDelivery, mailout.AcceptanceUnknown:
-				payload["error"] = record.LastError
-			}
-		}
-		if record.Status == mailout.StatusSent {
-			payload["accepted_by"] = mailAcceptanceBoundary(record.Route)
-		}
 		payloadJSON, _ := json.Marshal(payload)
-		if connection.WriteText(payloadJSON) != nil || record.Status == mailout.StatusSent || record.Status == mailout.StatusFailed || record.Status == mailout.StatusCancelled {
+		if connection.WriteText(payloadJSON) != nil || payload["status"] == mailout.StatusSent || payload["status"] == mailout.StatusFailed || payload["status"] == mailout.StatusCancelled {
 			return
 		}
 		select {
@@ -21096,12 +21120,14 @@ func (a *App) mailDeliveryWebSocket(w http.ResponseWriter, r *http.Request) {
 			return
 		case <-ticker.C:
 			lookupErr := a.withServerControlDatabaseRead(r.Context(), "mail-delivery-websocket-refresh", func(database *sql.DB) error {
-				var found bool
-				var err error
-				record, found, err = mailout.ByID(r.Context(), database, messageID)
-				if err == nil && !found {
-					err = sql.ErrNoRows
+				record, found, err := mailout.ByID(r.Context(), database, messageID)
+				if err != nil {
+					return err
 				}
+				if !found {
+					return sql.ErrNoRows
+				}
+				payload, err = liveMailDeliveryReport(r.Context(), database, record)
 				return err
 			})
 			if lookupErr != nil {

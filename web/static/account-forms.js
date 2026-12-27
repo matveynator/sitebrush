@@ -52,6 +52,7 @@
       const terminal = ['sent', 'failed', 'cancelled'].includes(report.status);
       panel.dataset.deliveryState = report.status === 'sent' ? 'success' : terminal ? 'danger' : 'warning';
       statusText.textContent = report.status === 'sent' ? panel.dataset.sent : report.status === 'failed' ? panel.dataset.failed : panel.dataset.pending;
+      if (report.status === 'forwarding' && report.accepted_by === 'central_relay') statusText.textContent = panel.dataset.forwarding;
       if (report.status === 'cancelled') statusText.textContent = russian ? 'Отправка отменена.' : 'Delivery cancelled.';
       if (report.accepted_by === 'smtp_relay') statusText.textContent = russian ? 'Письмо принято SMTP-реле.' : 'The SMTP relay accepted the message.';
       if (report.error === 'Email code expired') statusText.textContent = russian ? 'Срок действия кода истёк.' : 'The email code expired.';
