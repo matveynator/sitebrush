@@ -19586,6 +19586,12 @@ func (response *aiOperationResponse) Write(encoded []byte) (int, error) {
 
 func (a *App) invokeMCPAIContent(r *http.Request, domain string, invocation sitemcp.Invocation) (sitemcp.Result, error) {
 	operation := invocation.Operation
+	if !sitemcp.ReadOnlyOperation(operation) {
+		if err := a.publicPublicationRequest("begin", domain); err != nil {
+			return sitemcp.Result{}, err
+		}
+		defer a.publicPublicationRequest("end", domain)
+	}
 	method := http.MethodGet
 	action := operation
 	switch operation {
@@ -66019,6 +66025,14 @@ func (a *App) startPublicPublication(stop <-chan struct{}) {
 	}()
 }
 func (a *App) publicMutationRequest(r *http.Request) bool {
+	// MCP uses POST for discovery and reads. Only its dispatched write tools
+	// enter publication. Mixed selectors retain the ordinary route protection.
+	if r.Method == http.MethodPost && r.URL.Path == "/" {
+		query := r.URL.Query()
+		if len(query) == 1 && (query.Has("mcp") || query.Get("oauth") == "token") {
+			return false
+		}
+	}
 	if isBrowserAnalyticsRequest(r) || hasQueryFlag(r, "security_incident_report") {
 		return false
 	}

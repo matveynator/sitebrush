@@ -31399,6 +31399,25 @@ func TestMCPApprovalBrowserRedirect(t *testing.T) {
 	}
 }
 
+func TestMCPPublicationFollowsToolInsteadOfTransportPost(t *testing.T) {
+	application := &App{}
+	for _, target := range []string{"/?mcp", "/?oauth=token"} {
+		if application.publicMutationRequest(httptest.NewRequest(http.MethodPost, target, nil)) {
+			t.Fatalf("transport request entered publication: %s", target)
+		}
+	}
+	for _, target := range []string{"/?save", "/?mcp&settings", "/?test_drive_start&oauth=token"} {
+		if !application.publicMutationRequest(httptest.NewRequest(http.MethodPost, target, nil)) {
+			t.Fatalf("mutation lost publication protection: %s", target)
+		}
+	}
+	for operation, readOnly := range map[string]bool{"get_access": true, "read_page": true, "get_import_status": true, "set_file_access": false, "update_page": false, "publish": false} {
+		if sitemcp.ReadOnlyOperation(operation) != readOnly {
+			t.Fatalf("unexpected publication rule for %s", operation)
+		}
+	}
+}
+
 func TestMCPRemoteOAuthAndExistingSiteOperations(t *testing.T) {
 	assetHTML, resources := externalPageResourcesFixture(t)
 	application := newPartitionedTestApplication(t)
