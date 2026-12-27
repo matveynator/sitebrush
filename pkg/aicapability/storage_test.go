@@ -6,6 +6,7 @@ import (
 	"errors"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestRoutedFacadeRejectsUnknownSitesAndRevokesTheOwningSession(t *testing.T) {
@@ -193,4 +194,87 @@ func TestLegacyImportRejectsBrokenBindingsBeforeReturningAnySite(t *testing.T) {
 	if err := json.Unmarshal(sites["example.org"][0], &imported); err != nil || !imported[capabilityID].Revoked {
 		t.Fatal("legacy import lost revocation", err)
 	}
+}
+
+func TestOAuthRecoversStorageAndCommitsPendingRevocation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "control")
+	manager := NewPersistentManager(path)
+	defer manager.Close()
+	const domain = "one.example"
+	fixture := approveOAuthFixture(t, manager, domain, beginOAuthFixture(t, manager, domain, StandardScopes()), StandardScopes())
+	tokens := exchangeOAuthFixture(t, manager, domain, fixture)
+	database, err := sql.Open("sqlite", path+".db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	capabilities, oauth, err := LoadSQL(database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveSQL(database, capabilities, []byte("null")); err != nil {
+		t.Fatal(err)
+	}
+	if manager.Reload() == nil {
+		t.Fatal("corrupt snapshot accepted")
+	}
+	refresh := func(token string) (OAuthTokens, error) {
+		return manager.RefreshOAuth(domain, fixture.client.ID, fixture.authorization.Resource, token)
+	}
+	if _, err := refresh(tokens.RefreshToken); err == nil || err.Error() == "invalid_grant" {
+		t.Fatal("storage failure lost", err)
+	}
+	if err := SaveSQL(database, capabilities, oauth); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		recovered, err := refresh(tokens.RefreshToken)
+		if err == nil {
+			tokens = recovered
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("durable grant did not recover", err)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if _, _, err := manager.ValidateOAuth(domain, fixture.authorization.Resource, tokens.AccessToken); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Exec(`CREATE TRIGGER reject_revocation BEFORE INSERT ON ai_security_state BEGIN SELECT RAISE(ABORT,'write failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.RevokeOAuth(domain, fixture.client.ID, tokens.RefreshToken); err == nil {
+		t.Fatal("failed commit acknowledged")
+	}
+	if err := manager.Reload(); err == nil {
+		t.Fatal("reload discarded pending revocation")
+	}
+	if _, err := database.Exec(`DROP TRIGGER reject_revocation`); err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		_, err := refresh(tokens.RefreshToken)
+		if err == nil {
+			t.Fatal("revoked grant reissued")
+		}
+		if err.Error() == "invalid_grant" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("revocation never recovered", err)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if err := manager.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := refresh(tokens.RefreshToken); err == nil || err.Error() != "invalid_grant" {
+		t.Fatal("revocation was not durable", err)
+	}
+	fixture = approveOAuthFixture(t, manager, domain, beginOAuthFixture(t, manager, domain, StandardScopes()), StandardScopes())
+	exchangeOAuthFixture(t, manager, domain, fixture)
 }

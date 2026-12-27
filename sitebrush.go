@@ -66719,7 +66719,7 @@ func (transport *publicPolicyTransport) exchange(now time.Time, netChan, loopbac
 	}
 	transport.retryNetChanAt = now.Add(30 * time.Second)
 	if !usingLoopback {
-		log.Printf("PUBLIC policy transport switched to authenticated loopback fallback: %s", diagnosticlog.SafeLogValue(err.Error()))
+		log.Printf("PUBLIC policy transport switched to authenticated loopback fallback: %s", diagnosticlog.BoundedLine(err.Error()))
 	}
 	return nil
 }
@@ -67758,14 +67758,16 @@ func (a *App) pullPublicObservations(stop <-chan struct{}) {
 	finished := make(chan struct{})
 	go func() { defer close(finished); appupdate.ObservationContact(a.storagePath, requests, stop) }()
 	defer func() { <-finished }()
-	ticker := time.NewTicker(250 * time.Millisecond)
-	defer ticker.Stop()
+	const interval = 250 * time.Millisecond
+	delay := interval
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
 	var acknowledged uint64
 	for {
 		select {
 		case <-stop:
 			return
-		case <-ticker.C:
+		case <-timer.C:
 		}
 		encoded, _ := json.Marshal(publicsite.ObservationRequest{Address: a.publicPolicyAddress, Ack: acknowledged})
 		select {
@@ -67780,8 +67782,12 @@ func (a *App) pullPublicObservations(stop <-chan struct{}) {
 			return
 		}
 		if response.Error != "" {
+			delay = min(2*delay, 30*time.Second)
+			timer.Reset(delay)
 			continue
 		}
+		delay = interval
+		timer.Reset(delay)
 		var envelope publicsite.Observations
 		if json.Unmarshal([]byte(response.Detail), &envelope) != nil || envelope.Batch == acknowledged {
 			continue

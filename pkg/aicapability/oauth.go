@@ -83,11 +83,11 @@ type oauthRefresh struct {
 }
 
 type oauthState struct {
-	Clients   map[string]OAuthClient   `json:"clients"`
-	Refresh   map[string]oauthRefresh  `json:"refresh"`
-	Approvals map[string]oauthApproval `json:"-"`
-	Codes     map[string]oauthCode     `json:"-"`
-	loadError error
+	Clients           map[string]OAuthClient   `json:"clients"`
+	Refresh           map[string]oauthRefresh  `json:"refresh"`
+	Approvals         map[string]oauthApproval `json:"-"`
+	Codes             map[string]oauthCode     `json:"-"`
+	pendingRevocation error
 }
 
 func (manager *Manager) oauthExchange(request oauthRequest) (OAuthResult, error) {
@@ -193,9 +193,6 @@ func oauthFailure(message string) managerResponse { return managerResponse{err: 
 var ErrInvalidOAuthToken = errors.New("invalid_token")
 
 func (manager *Manager) handleOAuth(request oauthRequest, state *oauthState, capabilities map[string]Capability, sessions map[string]Session, stops map[string]chan struct{}, pairings map[string]pairingState) managerResponse {
-	if state.loadError != nil {
-		return managerResponse{err: state.loadError}
-	}
 	state.prune(time.Now())
 	if request.domain == "" {
 		return oauthFailure("invalid_request")
@@ -352,7 +349,8 @@ func (manager *Manager) handleOAuth(request oauthRequest, state *oauthState, cap
 		if grant.Used {
 			manager.endOAuthFamily(state, grant.Family, sessions, stops)
 			if err := manager.saveOAuth(state); err != nil {
-				state.loadError = err
+				state.pendingRevocation = err
+				return managerResponse{err: err}
 			}
 			return oauthFailure("invalid_grant")
 		}
@@ -394,7 +392,7 @@ func (manager *Manager) handleOAuth(request oauthRequest, state *oauthState, cap
 		}
 		manager.endOAuthFamily(state, grant.Family, sessions, stops)
 		if err := manager.saveOAuth(state); err != nil {
-			state.loadError = err
+			state.pendingRevocation = err
 			return managerResponse{err: err}
 		}
 		return managerResponse{}

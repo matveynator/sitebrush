@@ -185,7 +185,7 @@ func Run(options Options, stop <-chan struct{}) error {
 	}
 	requests := make(chan Request, 16)
 	sessions := make(chan struct{}, 16)
-	go acceptContacts(listener, requests, sessions, stop, options.Output)
+	go acceptContacts(listener, requests, sessions, stop, options.Output, 5*time.Second)
 	progress := make(chan transition)
 	finished := make(chan State, 1)
 	state.Busy = true
@@ -637,7 +637,25 @@ func settleOperation(store *os.Root, state State, progress chan<- transition, st
 	return state
 }
 
-func acceptContacts(listener *netchan.Listener[wireRequest], requests chan<- Request, sessions chan struct{}, stop <-chan struct{}, output io.Writer) {
+// Deliver requires a remote receive acknowledgement. Aborting a stalled
+// session releases that rendezvous before the admission slot is returned.
+func deliverContactResult(connection *netchan.Channel[wireRequest], result wireRequest, stop <-chan struct{}, timeout time.Duration) error {
+	delivered := make(chan error, 1)
+	go func() { delivered <- connection.Deliver(result) }()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case err := <-delivered:
+		return err
+	case <-timer.C:
+	case <-stop:
+	}
+	_ = connection.Abort()
+	<-delivered
+	return errors.New("supervisor reply delivery interrupted")
+}
+
+func acceptContacts(listener *netchan.Listener[wireRequest], requests chan<- Request, sessions chan struct{}, stop <-chan struct{}, output io.Writer, contactTimeout time.Duration) {
 	listenerErrors := listener.Errors
 	diagnostics := make(chan string, 1)
 	defer close(diagnostics)
@@ -704,9 +722,13 @@ func acceptContacts(listener *netchan.Listener[wireRequest], requests chan<- Req
 							<-bridgeDone
 						}
 					}()
+					firstRequest := time.NewTimer(contactTimeout)
+					defer firstRequest.Stop()
 					for {
 						select {
 						case <-stop:
+							return
+						case <-firstRequest.C:
 							return
 						case <-bridgeDone:
 							return
@@ -716,6 +738,7 @@ func acceptContacts(listener *netchan.Listener[wireRequest], requests chan<- Req
 							if !open {
 								return
 							}
+							firstRequest.Stop()
 							if message.Protocol != Protocol {
 								return
 							}
@@ -746,10 +769,10 @@ func acceptContacts(listener *netchan.Listener[wireRequest], requests chan<- Req
 								if err != nil {
 									return
 								}
-								if err := connection.Deliver(result); err != nil {
+								if err := deliverContactResult(connection, result, stop, contactTimeout); err != nil {
 									return
 								}
-								if request.Action != "attach" && request.Action != "public_observations" && request.Action != "public_security" && request.Action != "public_throttle" {
+								if response.Error != "" || (message.Action != "attach" && message.Action != "public_observations" && message.Action != "public_security" && message.Action != "public_throttle") {
 									graceful = true
 									return
 								}
