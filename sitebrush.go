@@ -13243,8 +13243,32 @@ func (a *App) serveTLSWithAutoCert(ctx context.Context, tlsListener net.Listener
 	close(serverStopped)
 }
 
+// A CertificateRequest can open a browser dialog before HTTP or WebAuthn runs.
+func withConnectorClientCertificates(config *tls.Config) *tls.Config {
+	connectors, err := aiingress.ParseOpenAI(aiingress.OfficialSnapshot())
+	if err != nil {
+		return config
+	}
+	config.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+		peer, ok := hello.Conn.RemoteAddr().(*net.TCPAddr)
+		if !ok {
+			return nil, nil
+		}
+		address := peer.AddrPort().Addr().Unmap()
+		for _, prefix := range connectors.OpenAI {
+			if prefix.Contains(address) {
+				connector := config.Clone()
+				connector.ClientAuth = tls.RequestClientCert
+				return connector, nil
+			}
+		}
+		return nil, nil
+	}
+	return config
+}
+
 func (a *App) autoCertTLSConfig(fallbackCertificate *tls.Certificate) *tls.Config {
-	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12, ClientAuth: tls.RequestClientCert}
+	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
 	tlsConfig.GetCertificate = func(clientHello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 		if a.requestTimings != nil {
 			started := time.Now()
@@ -13266,7 +13290,7 @@ func (a *App) autoCertTLSConfig(fallbackCertificate *tls.Certificate) *tls.Confi
 		}
 		return fallbackCertificate, nil
 	}
-	return tlsConfig
+	return withConnectorClientCertificates(tlsConfig)
 }
 
 func (a *App) loadOrCreateAutomaticSSLFallbackCertificate(now time.Time) (*tls.Certificate, error) {
@@ -67297,7 +67321,7 @@ func mcpAIAction(operation string) string {
 
 // Certificate selection is shared by the real listener and connection benchmarks.
 func (a *App) publicTLSConfig(fallback *tls.Certificate, observe func(string)) *tls.Config {
-	return &tls.Config{MinVersion: tls.VersionTLS12, ClientAuth: tls.RequestClientCert, GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+	return withConnectorClientCertificates(&tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 		if a.requestTimings != nil {
 			started := time.Now()
 			defer func() { a.requestTimings.Record(requesttiming.Certificate, time.Since(started)) }()
@@ -67307,7 +67331,7 @@ func (a *App) publicTLSConfig(fallback *tls.Certificate, observe func(string)) *
 		}
 		observe(normalizeDomainName(hello.ServerName))
 		return fallback, nil
-	}}
+	}})
 }
 
 func startPublicSiteBoundary(ctx context.Context, storagePath string, config serverRunConfig) (*publicsite.Front, func(), string, error) {

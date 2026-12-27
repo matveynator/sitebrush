@@ -106,7 +106,7 @@ supplies current IPv4 and IPv6 origin prefixes for these ASNs. Routes withdrawn
 earlier in the query interval are excluded; ASNs with no announced routes grant
 no additional addresses until their next successful refresh.
 
-Native TLS requests a client certificate without requiring one from browsers.
+Native TLS requests an optional client certificate only when the direct TCP peer belongs to the bundled OpenAI connector ranges. Ordinary browser connections proceed directly to HTTPS.
 If OpenAI presents one, SiteBrush validates its official CA chain, client-auth
 usage and exact `mtls.prod.connectors.openai.com` SAN. No profile setting or legacy
 policy requires a client certificate. A TLS-terminating proxy cannot assert a

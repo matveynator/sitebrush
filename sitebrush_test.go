@@ -36,6 +36,7 @@ import (
 	"net/http/httptest"
 	"net/http/httptrace"
 	"net/http/httputil"
+	"net/netip"
 	"net/textproto"
 	"net/url"
 	"os"
@@ -19122,6 +19123,62 @@ func TestAutomaticSSLFallbackCertificatePersistsWithPrivatePermissions(t *testin
 	}
 	if fileInfo.Mode().Perm() != 0o600 {
 		t.Fatalf("fallback certificate permissions = %o, want 600", fileInfo.Mode().Perm())
+	}
+}
+
+type tlsTestPeer struct {
+	net.Conn
+	address net.Addr
+}
+
+func (peer tlsTestPeer) RemoteAddr() net.Addr { return peer.address }
+
+func TestHTTPSRequestsClientCertificateOnlyFromConnectorPeers(t *testing.T) {
+	_, certificate, err := generateAutomaticSSLFallbackCertificate(time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(certificate.Leaf)
+	connectors, err := aiingress.ParseOpenAI(aiingress.OfficialSnapshot())
+	if err != nil || len(connectors.OpenAI) == 0 {
+		t.Fatalf("connector snapshot: %v", err)
+	}
+	application := &App{}
+	for name, config := range map[string]*tls.Config{
+		"automatic": application.autoCertTLSConfig(certificate),
+		"public":    application.publicTLSConfig(certificate, func(string) {}),
+	} {
+		for _, version := range []uint16{tls.VersionTLS12, tls.VersionTLS13} {
+			for _, address := range []netip.Addr{netip.MustParseAddr("192.0.2.1"), connectors.OpenAI[0].Addr()} {
+				t.Run(fmt.Sprintf("%s/%x/%s", name, version, address), func(t *testing.T) {
+					clientPipe, serverPipe := net.Pipe()
+					defer clientPipe.Close()
+					defer serverPipe.Close()
+					peer := tlsTestPeer{serverPipe, net.TCPAddrFromAddrPort(netip.AddrPortFrom(address, 54321))}
+					server := tls.Server(peer, config)
+					completed := make(chan error, 1)
+					go func() { completed <- server.HandshakeContext(t.Context()) }()
+					requested := false
+					client := tls.Client(clientPipe, &tls.Config{
+						RootCAs: roots, ServerName: "localhost", MinVersion: version, MaxVersion: version,
+						GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+							requested = true
+							return &tls.Certificate{}, nil
+						},
+					})
+					if err := client.HandshakeContext(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+					if err := <-completed; err != nil {
+						t.Fatal(err)
+					}
+					if requested != (address == connectors.OpenAI[0].Addr()) {
+						t.Fatalf("client certificate requested = %v", requested)
+					}
+				})
+			}
+		}
 	}
 }
 
