@@ -179,7 +179,7 @@ const sitebrushHTTPWriteTimeout = 0
 const sitebrushHTTPIdleTimeout = 65 * time.Second
 const sitebrushHTTPReadHeaderTimeout = 5 * time.Second
 const sitebrushHTTP10KeepAliveBufferLimit = 1024 * 1024
-const currentSiteDatabaseSchemaVersion = 17
+const currentSiteDatabaseSchemaVersion = 18
 const siteSchema1036Version = 15
 const legacySiteDataSchemaVersion = 13
 const siteDatabaseStartupMigrationTimeout = 30 * time.Second
@@ -296,6 +296,7 @@ type App struct {
 	webPublicIPs                   *serverip.Process
 	publicTrialAvailability        chan publicTrialAvailabilityRequest
 	publishTracker                 *publishProgressTracker
+	pageLinkEvents                 chan pageLinkEvent
 	analyticsEvents                chan siteAnalyticsEvent
 	analyticsMemoryLimit           int64
 	analyticsLosses                chan string
@@ -2613,7 +2614,7 @@ func siteQuerySubsystem(query string) string {
 			owner = "content"
 		case "analytics_events", "analytics_reports", "analytics_configuration", "checkpoints":
 			owner = "analytics"
-		case "users", "sessions", "auth_ip_failures", "domain_aliases", "domain_states", "domain_ssl_settings", "page_password_rules", "page_password_sessions", "domain_chroot_locations", "domain_backup_tokens", "ai_provider_user_credentials", "admin_stealth_modes", "file_access_rules", "email_confirmations", "owner_mail_preferences", "mail_account_events", "ai_security_state", "ai_provider_policy":
+		case "users", "sessions", "auth_ip_failures", "domain_aliases", "domain_states", "domain_ssl_settings", "page_links", "page_link_events", "page_password_rules", "page_password_sessions", "domain_chroot_locations", "domain_backup_tokens", "ai_provider_user_credentials", "admin_stealth_modes", "file_access_rules", "email_confirmations", "owner_mail_preferences", "mail_account_events", "ai_security_state", "ai_provider_policy":
 			owner = "control"
 		}
 		if strings.HasPrefix(word, "account_") || word == "admin_allowed_ips" || word == "admin_ip_policies" {
@@ -2780,6 +2781,9 @@ func (router *perSiteDBRouter) startSiteSubsystems(root, domain string, content 
 		// A completed partition import never copies later schema additions. Account
 		// outcomes must migrate in the same SQL owner that commits account changes.
 		if err := migrations.Run(database, "mail-account-events-v1", siteMailAccountEventSteps()); err != nil {
+			return err
+		}
+		if err := migrations.Run(database, "page-links-v1", pageLinkSchema()); err != nil {
 			return err
 		}
 		foundAccessColumn, err := siteDatabaseColumnExists(context.Background(), database, "file_access_rules", "protected_page_path")
@@ -5781,6 +5785,8 @@ func (a *App) startAnalyticsWorkers(ctx context.Context) {
 	if a.analyticsEvents == nil {
 		return
 	}
+	a.pageLinkEvents = make(chan pageLinkEvent, 512)
+	go a.recordPageLinkEvents(ctx.Done())
 	var closeStore func()
 	if a.siteDatabaseRouter != nil && a.siteDatabaseRouter.partitioned {
 		a.analyticsStorage = siteAnalyticsRepository{application: a}
@@ -10800,7 +10806,7 @@ func (a *App) authAbuseMiddleware(next http.Handler) http.Handler {
 			if status == 0 {
 				status = http.StatusOK
 			}
-			a.enqueuePublicSecurityObservation(publicSecurityObservation{domain: domain, ip: clientIP, path: r.URL.EscapedPath(), query: r.URL.RawQuery, method: r.Method, status: status, throttleActive: throttleActive, crawlerRead: crawlerRead, at: now})
+			a.enqueuePublicSecurityObservation(publicSecurityObservation{domain: domain, ip: clientIP, path: r.URL.EscapedPath(), query: accountauth.SafeQuery(r.URL.RawQuery), method: r.Method, status: status, throttleActive: throttleActive, crawlerRead: crawlerRead, at: now})
 			return
 		}
 		if trusted {
@@ -13533,6 +13539,9 @@ func (a *App) migrate(ctx context.Context) error {
 	if err := migrations.Run(migrationDatabase, "site-schema-v12", steps); err != nil {
 		return err
 	}
+	if err := migrations.Run(migrationDatabase, "page-links-v1", pageLinkSchema()); err != nil {
+		return err
+	}
 	if err := migrations.Run(migrationDatabase, "mail-account-events-v1", siteMailAccountEventSteps()); err != nil {
 		return err
 	}
@@ -14988,6 +14997,9 @@ func (a *App) aiIngressAdmission(r *http.Request) (machine, owner bool) {
 	// MCP and OAuth use owner approval instead of provider IP ranges. Browser
 	// entry points must also remain reachable outside stealth mode.
 	if !stealthEnabled {
+		if pageLinkBearer(r) != "" && r.URL.Query().Has("ai") {
+			return true, false
+		}
 		query := r.URL.Query()
 		operation := strings.TrimSpace(query.Get("ai"))
 		if r.URL.Path == "/.well-known/oauth-authorization-server" || query.Has("mcp") || query.Has("oauth") || query.Has("ai_authorize") ||
@@ -15389,6 +15401,10 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "confirm the site administrator email first", http.StatusForbidden)
 		return
 	}
+	if strings.HasPrefix(queryPageLink(r), dirprotect.LinkPrefix) {
+		a.exchangePageLink(w, r)
+		return
+	}
 	if a.siteMCPRoute(w, r) {
 		return
 	}
@@ -15537,6 +15553,7 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) {
 				a.renderBlockedPagePasswordPrompt(w, r, requestDomain, pagePath, hardLocked, blockedUntil)
 				return
 			}
+			w.Header().Set("Cache-Control", "private, no-store")
 			if a.pagePasswordSessionValid(r, rule) {
 				if a.servePublishedStaticFileFromDisk(w, r, requestDomain, pagePath, true) {
 					return
@@ -15846,6 +15863,7 @@ func (a *App) route(w http.ResponseWriter, r *http.Request) {
 				a.renderBlockedPagePasswordPrompt(w, r, requestDomain, pagePath, hardLocked, blockedUntil)
 				return
 			}
+			w.Header().Set("Cache-Control", "private, no-store")
 			if a.pagePasswordSessionValid(r, rule) {
 				if a.servePublishedStaticFileFromDisk(w, r, requestDomain, pagePath, true) {
 					return
@@ -16425,11 +16443,7 @@ func (a *App) executeAISiteOperation(ctx context.Context, domain string, request
 		result.Payload = map[string]bool{"password_protected": true}
 	case aieditor.OperationRemovePagePassword:
 		result.Err = a.accountTransaction(ctx, func(transaction *sql.Tx) error {
-			if _, err := transaction.ExecContext(ctx, `DELETE FROM page_password_rules WHERE domain=? AND path=?`, domain, cleanPath(request.Path)); err != nil {
-				return err
-			}
-			_, err := transaction.ExecContext(ctx, `DELETE FROM page_password_sessions WHERE domain=? AND path=?`, domain, cleanPath(request.Path))
-			return err
+			return removePageProtection(transaction, domain, cleanPath(request.Path))
 		})
 		if result.Err == nil {
 			a.writePagePasswordPrefixFile(ctx, domain)
@@ -19238,7 +19252,31 @@ func (a *App) siteMCPRoute(w http.ResponseWriter, r *http.Request) bool {
 				return a.invokeMCPAIContent(r.WithContext(boundary), domain, invocation)
 			},
 		}
-		if publicDemo {
+		if pageLinkBearer(r) != "" {
+			options.PublicDemo = false
+			options.PageLink = true
+			options.Authorize = func() (aicapability.Session, aicapability.Capability, error) {
+				rule, link, err := a.lookupPageLink(domain, bearer, false)
+				if err != nil {
+					return aicapability.Session{}, aicapability.Capability{}, aicapability.ErrInvalidOAuthToken
+				}
+				session := aicapability.Session{Domain: domain, Scopes: []string{aicapability.ScopeRead}}
+				if link.Expires != 0 {
+					session.Expires = time.Unix(link.Expires, 0)
+				}
+				return session, aicapability.Capability{Domain: domain, PagePath: rule.Path}, nil
+			}
+			if _, _, err := options.Authorize(); err != nil {
+				sitemcp.Challenge(w, origin, 401, nil)
+				return true
+			}
+			options.Invoke = func(boundary context.Context, call sitemcp.Invocation) (sitemcp.Result, error) {
+				if call.Operation != "read_page" {
+					return sitemcp.Result{Status: 403}, nil
+				}
+				return a.readLinkedPage(r.WithContext(boundary), domain, call.Arguments.Path), nil
+			}
+		} else if publicDemo {
 			trace("validate_demo", "", "")
 			options.Authorize = func() (aicapability.Session, aicapability.Capability, error) {
 				return a.publicDemoAISession(r, domain)
@@ -19696,6 +19734,20 @@ func (a *App) aiProtocolEndpoint(w http.ResponseWriter, r *http.Request, domain 
 	}
 	if requestScheme(r) != "https" && !localAccountRequest(r) {
 		http.Error(w, "HTTPS is required", http.StatusForbidden)
+		return
+	}
+	if pageLinkBearer(r) != "" {
+		if operation != "page" || r.Method != http.MethodGet {
+			http.Error(w, "read only", 403)
+			return
+		}
+		result := a.readLinkedPage(r, domain, r.URL.Query().Get("path"))
+		if result.Status != 200 {
+			http.Error(w, http.StatusText(result.Status), result.Status)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(result.Payload)
 		return
 	}
 	if a.aiCapabilities == nil {
@@ -20647,6 +20699,7 @@ func (a *App) serveStealthStaticForBlockedAdminIP(w http.ResponseWriter, r *http
 			a.renderBlockedPagePasswordPrompt(w, r, domain, pagePath, hardLocked, blockedUntil)
 			return true
 		}
+		w.Header().Set("Cache-Control", "private, no-store")
 		if !a.pagePasswordSessionValid(r, rule) {
 			a.renderPagePasswordPrompt(w, r, domain, pagePath, "", http.StatusUnauthorized, time.Time{})
 			return true
@@ -24980,6 +25033,9 @@ func finishPageMoveProtection(ctx context.Context, tx *sql.Tx, domain string, mo
 	for _, rule := range rules {
 		if rule.Path == "/" || !move.includes(rule.Path) {
 			continue
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE page_links SET revoked=1 WHERE domain=? AND path=?`, domain, rule.Path); err != nil {
+			return err
 		}
 		for _, table := range []string{"page_password_sessions", "page_password_rules"} {
 			if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE domain=? AND path=?`, domain, rule.Path); err != nil {
@@ -50778,6 +50834,66 @@ ON CONFLICT(domain,file_name) DO UPDATE SET access_mode=excluded.access_mode,tok
 	return err
 }
 
+func (a *App) requireLinkedFileAccess(w http.ResponseWriter, r *http.Request, rules []PagePasswordRule) bool {
+	w.Header().Set("Cache-Control", "private, no-store")
+	for _, rule := range rules {
+		if a.pagePasswordSessionValid(r, rule) {
+			return true
+		}
+	}
+	if hasQueryFlag(r, "page_password_unlock") {
+		a.pagePasswordUnlockRule(w, r, rules[0].Domain, cleanPath(r.URL.Path), rules[0])
+		return false
+	}
+	a.renderPagePasswordPrompt(w, r, rules[0].Domain, cleanPath(r.URL.Path), "", 401, time.Time{})
+	return false
+}
+
+func (a *App) linkedFileRules(r *http.Request, storageDomain, name string) ([]PagePasswordRule, error) {
+	domain := a.siteDomain(r.Context(), r)
+	rows, err := a.db.QueryContext(r.Context(), `SELECT file_name,page_path FROM resource_page_uses WHERE domain=? AND file_name=? UNION SELECT file_name,page_path FROM file_metadata WHERE domain=? AND file_name=? AND page_path<>''`, storageDomain, name, storageDomain, name)
+	if err != nil {
+		return nil, err
+	}
+	var paths []string
+	for rows.Next() {
+		var filename, page string
+		if err = rows.Scan(&filename, &page); err != nil {
+			break
+		}
+		if page != "" {
+			paths = append(paths, page)
+		}
+	}
+	if err == nil {
+		err = rows.Err()
+	}
+	rows.Close()
+	if err != nil || len(paths) == 0 {
+		return nil, err
+	}
+	rows, err = a.db.QueryContext(r.Context(), `SELECT path,password_hash FROM page_password_rules WHERE domain=?`, domain)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var rules []PagePasswordRule
+	for rows.Next() {
+		rule := PagePasswordRule{Domain: domain}
+		if err = rows.Scan(&rule.Path, &rule.PasswordHash); err != nil {
+			return nil, err
+		}
+		rules = append(rules, rule)
+	}
+	var required []PagePasswordRule
+	for _, page := range paths {
+		if rule, ok := dirprotect.FindBestRule(domain, page, rules); ok && !slices.Contains(required, rule) {
+			required = append(required, rule)
+		}
+	}
+	return required, rows.Err()
+}
+
 func (a *App) serveAssetFile(w http.ResponseWriter, r *http.Request, domain, fileName string) {
 	fileName = safeRelativeAssetPath(fileName)
 	if fileName == "" {
@@ -50800,6 +50916,16 @@ func (a *App) serveAssetFile(w http.ResponseWriter, r *http.Request, domain, fil
 	if errors.Is(ruleErr, sql.ErrNoRows) && isPrivateAssetName(fileName) {
 		http.NotFound(w, r)
 		return
+	}
+	if rule.AccessMode != "page_password" {
+		linked, err := a.linkedFileRules(r, domain, fileName)
+		if err != nil {
+			http.Error(w, "file policy unavailable", 503)
+			return
+		}
+		if len(linked) > 0 && !a.isAdminRequest(r) && !a.requireLinkedFileAccess(w, r, linked) {
+			return
+		}
 	}
 	if rule.AccessMode == "page_password" {
 		w.Header().Set("Cache-Control", "private, no-store")
@@ -50853,7 +50979,8 @@ func (a *App) serveAssetFile(w http.ResponseWriter, r *http.Request, domain, fil
 	if _, err := a.statInsideStorage(selectedFilePath); err != nil && !strings.HasPrefix(fileName, "p/") {
 		legacyPath := filepath.Join(domainFilesRoot, "p", filepath.FromSlash(fileName))
 		if _, legacyErr := a.statInsideStorage(legacyPath); legacyErr == nil {
-			selectedFilePath = legacyPath
+			a.serveAssetFile(w, r, domain, "p/"+fileName)
+			return
 		}
 	}
 	if a.publicCatalog != nil && !a.isAdminRequest(r) {
@@ -51419,7 +51546,409 @@ func (a *App) currentAdminEmailForDomain(r *http.Request, domain string) (string
 	return email, true
 }
 
+func pageLinkSchema() []migrations.Step {
+	return []migrations.Step{
+		migrations.SQL("page-links", `CREATE TABLE IF NOT EXISTS page_links(id TEXT PRIMARY KEY,domain TEXT NOT NULL,path TEXT NOT NULL,binding TEXT NOT NULL,name TEXT NOT NULL,link_hash TEXT NOT NULL UNIQUE,browser_hash TEXT NOT NULL UNIQUE,created INTEGER NOT NULL,expires INTEGER NOT NULL,revoked INTEGER NOT NULL DEFAULT 0)`),
+		migrations.SQL("page-link-events", `CREATE TABLE IF NOT EXISTS page_link_events(domain TEXT NOT NULL,link_id TEXT NOT NULL,at_time INTEGER NOT NULL,path TEXT NOT NULL,address TEXT NOT NULL,agent TEXT NOT NULL,visit INTEGER NOT NULL)`),
+		migrations.SQL("page-link-event-index", `CREATE INDEX IF NOT EXISTS idx_page_link_events ON page_link_events(domain,link_id,at_time)`),
+	}
+}
+
+type pageLinkEvent struct {
+	Domain, ID                     string `json:"-"`
+	Path, Address, Agent, Location string
+	At                             int64
+	Visit                          int
+}
+
+type pageLinkView struct {
+	ID, Name                                                 string
+	Created, Expires, Revoked, First, Last, Visits, Requests int64
+}
+
+func queryPageLink(r *http.Request) string {
+	if r.URL.RawQuery == "" {
+		return ""
+	}
+	return r.URL.Query().Get("token")
+}
+
+func pageLinkBearer(r *http.Request) string {
+	fields := strings.Fields(r.Header.Get("Authorization"))
+	if len(fields) == 2 && strings.EqualFold(fields[0], "Bearer") && strings.HasPrefix(fields[1], dirprotect.LinkPrefix) {
+		return fields[1]
+	}
+	return ""
+}
+
+func pageLinkCookie(rule PagePasswordRule) string {
+	return dirprotect.CookieName(rule.Domain, rule.Path) + "_link"
+}
+
+func hasPageLinkCredential(r *http.Request, rule PagePasswordRule) bool {
+	if pageLinkBearer(r) != "" {
+		return true
+	}
+	_, err := r.Cookie(pageLinkCookie(rule))
+	return err == nil
+}
+
+// Every use consults the live grant and the current rule. A restored or
+// recreated path cannot inherit credentials issued for another password rule.
+func (a *App) lookupPageLink(domain, secret string, browser bool) (PagePasswordRule, pageLinkView, error) {
+	var rule PagePasswordRule
+	var link pageLinkView
+	if a.db == nil || secret == "" {
+		return rule, link, sql.ErrNoRows
+	}
+	column := "link_hash"
+	if browser {
+		column = "browser_hash"
+	}
+	err := a.db.QueryRowContext(contextWithDomain(context.Background(), domain), `SELECT r.domain,r.path,r.password_hash,l.id,l.expires FROM page_links l JOIN page_password_rules r ON l.domain=r.domain AND l.path=r.path AND l.binding=r.password_hash WHERE l.domain=? AND l.`+column+`=? AND l.revoked=0 AND (l.expires=0 OR l.expires>?)`, domain, dirprotect.LinkDigest(secret), time.Now().Unix()).Scan(&rule.Domain, &rule.Path, &rule.PasswordHash, &link.ID, &link.Expires)
+	return rule, link, err
+}
+
+func (a *App) pageLinkReadAllowed(r *http.Request, required PagePasswordRule) bool {
+	if requestScheme(r) != "https" && !localAccountRequest(r) {
+		return false
+	}
+	secret := pageLinkBearer(r)
+	browser := secret == ""
+	if browser {
+		cookie, err := r.Cookie(pageLinkCookie(required))
+		if err != nil {
+			return false
+		}
+		secret = cookie.Value
+	}
+	rule, link, err := a.lookupPageLink(required.Domain, secret, browser)
+	if err != nil || rule != required {
+		return false
+	}
+	visit := 0
+	if !browser && publicAssetFileNameFromPath(r.URL.Path, required.Domain) == "" && pageContentKind(r.URL.Path, "") == "html" {
+		visit = 1
+	}
+	a.observePageLink(r, required.Domain, link.ID, visit)
+	return true
+}
+
+func (a *App) exchangePageLink(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("Cache-Control", "private, no-store")
+	if r.Method != http.MethodGet || len(r.URL.Query()) != 1 || requestScheme(r) != "https" && !localAccountRequest(r) {
+		http.Error(w, "invalid page link", 403)
+		return
+	}
+	domain := a.siteDomain(r.Context(), r)
+	secret := queryPageLink(r)
+	rule, link, err := a.lookupPageLink(domain, secret, false)
+	required, found := a.pagePasswordRuleForPath(r.Context(), domain, cleanPath(r.URL.Path))
+	if err != nil || !found || required != rule {
+		http.Error(w, "invalid page link", 403)
+		return
+	}
+	cookie := &http.Cookie{Name: pageLinkCookie(rule), Value: dirprotect.BrowserCredential(secret), Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode}
+	if link.Expires != 0 {
+		cookie.Expires = time.Unix(link.Expires, 0)
+	}
+	httpsecurity.SetSensitiveCookie(w, r, cookie)
+	a.observePageLink(r, domain, link.ID, 1)
+	httpsecurity.RedirectLocal(w, r, r.URL.EscapedPath(), http.StatusSeeOther)
+}
+
+func (a *App) pageLinkPathVisible(r *http.Request, rule PagePasswordRule, pathname string) bool {
+	if a.publicCatalog == nil {
+		required, ok := a.pagePasswordRuleFromPrefixFile(rule.Domain, pathname)
+		return !ok || required == rule
+	}
+	decision := a.publicCatalog.LookupRequest(publicsite.Lookup{Host: rule.Domain, Path: cleanPath(pathname), File: publicAssetFileNameFromPath(pathname, rule.Domain)}, r.Context().Done())
+	return decision.Found && !decision.Hidden && !decision.PageHidden && (decision.Password.Path == "" || decision.Password == rule) && (len(decision.LinkedFileRules) == 0 || slices.Contains(decision.LinkedFileRules, rule))
+}
+
+func (a *App) writeLinkNavigation(w io.Writer, src io.Reader, r *http.Request, rule PagePasswordRule, pagePath string) error {
+	address := url.URL{Scheme: requestScheme(r), Host: r.Host, Path: pagePath}
+	visible := func(destination *url.URL) bool {
+		if !strings.EqualFold(destination.Hostname(), address.Hostname()) && !strings.EqualFold(destination.Hostname(), rule.Domain) {
+			return true
+		}
+		return a.pageLinkPathVisible(r, rule, destination.Path)
+	}
+	return dirprotect.WriteNavigation(w, src, address, visible)
+}
+
+// Scoped machine reads use the published representation, including frozen versions.
+func (a *App) readLinkedPage(r *http.Request, domain, path string) sitemcp.Result {
+	rule, link, err := a.lookupPageLink(domain, pageLinkBearer(r), false)
+	if err != nil {
+		return sitemcp.Result{Status: 403}
+	}
+	if path == "" {
+		path = rule.Path
+	}
+	path = cleanPath(path)
+	if !dirprotect.ProtectsPage(path, rule.Path) || a.publicCatalog == nil {
+		return sitemcp.Result{Status: 403}
+	}
+	decision := a.publicCatalog.LookupRequest(publicsite.Lookup{Host: domain, Path: path}, r.Context().Done())
+	if !decision.Found || decision.Hidden || decision.PageHidden || decision.Password != rule || decision.PrivateTestDrive || decision.Redirect != "" || decision.DeletionReason != "" {
+		return sitemcp.Result{Status: 403}
+	}
+	if decision.Versioned && decision.Frozen && decision.PageVersion == "" {
+		return sitemcp.Result{Status: 404}
+	}
+	var file *os.File
+	if a.publicCatalog.RuntimeEnabled() {
+		file, err = a.publicCatalog.OpenPublished(decision, staticRelativePathForPage(path), decision.PageVersion)
+	} else if decision.PageVersion != "" {
+		file, err = a.openSiteVersion(domain, decision.PageVersion, decision)
+	} else {
+		file, err = a.openPublishedStaticFile(domain, path)
+	}
+	if err != nil {
+		return sitemcp.Result{Status: 404}
+	}
+	defer file.Close()
+	const maximum = 4 << 20
+	body, err := io.ReadAll(io.LimitReader(file, maximum+1))
+	if err != nil {
+		return sitemcp.Result{Status: 503}
+	}
+	if len(body) > maximum {
+		return sitemcp.Result{Status: 413}
+	}
+	observation := r.Clone(r.Context())
+	observation.URL.Path = path
+	a.observePageLink(observation, domain, link.ID, 1)
+	var filtered strings.Builder
+	if err := a.writeLinkNavigation(&filtered, bytes.NewReader(body), r, rule, path); err != nil {
+		return sitemcp.Result{Status: 503}
+	}
+	return sitemcp.Result{Status: 200, Payload: map[string]string{"path": path, "html": filtered.String()}}
+}
+
+func (a *App) observePageLink(r *http.Request, domain, id string, visit int) {
+	event := pageLinkEvent{Domain: domain, ID: id, Path: analyticsBoundedString(cleanPath(r.URL.Path), 2048), Address: clientIPAddress(r), Agent: analyticsBoundedString(r.UserAgent(), 512), At: time.Now().Unix(), Visit: visit}
+	select {
+	case a.pageLinkEvents <- event:
+	default:
+	}
+}
+
+func (a *App) recordPageLinkEvents(stop <-chan struct{}) {
+	for {
+		select {
+		case <-stop:
+			return
+		case event := <-a.pageLinkEvents:
+			_, err := a.db.ExecContext(contextWithDomain(context.Background(), event.Domain), `INSERT INTO page_link_events(domain,link_id,at_time,path,address,agent,visit) VALUES(?,?,?,?,?,?,?)`, event.Domain, event.ID, event.At, event.Path, event.Address, event.Agent, event.Visit)
+			if err != nil {
+				log.Printf("page access statistics: %v", err)
+			}
+		}
+	}
+}
+
+func (a *App) listPageLinks(r *http.Request, domain, path string) ([]pageLinkView, error) {
+	rows, err := a.db.QueryContext(r.Context(), `SELECT l.id,l.name,l.created,l.expires,l.revoked,COALESCE(MIN(e.at_time),0),COALESCE(MAX(e.at_time),0),COALESCE(SUM(e.visit),0),COUNT(e.link_id) FROM page_links l JOIN page_password_rules r ON l.domain=r.domain AND l.path=r.path AND l.binding=r.password_hash LEFT JOIN page_link_events e ON e.domain=l.domain AND e.link_id=l.id WHERE l.domain=? AND l.path=? GROUP BY l.id,l.name,l.created,l.expires,l.revoked ORDER BY l.created,l.id`, domain, path)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	links := []pageLinkView{}
+	for rows.Next() {
+		var link pageLinkView
+		if err := rows.Scan(&link.ID, &link.Name, &link.Created, &link.Expires, &link.Revoked, &link.First, &link.Last, &link.Visits, &link.Requests); err != nil {
+			return nil, err
+		}
+		links = append(links, link)
+	}
+	return links, rows.Err()
+}
+
+func removePageProtection(tx *sql.Tx, domain, path string) error {
+	if _, err := tx.Exec(`UPDATE page_links SET revoked=1 WHERE domain=? AND path=?`, domain, path); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM page_password_sessions WHERE domain=? AND path=?`, domain, path); err != nil {
+		return err
+	}
+	_, err := tx.Exec(`DELETE FROM page_password_rules WHERE domain=? AND path=?`, domain, path)
+	return err
+}
+
+func (a *App) changePageLink(ctx context.Context, domain, path, action, passwordHash, name, id string, now time.Time, expires int64) (string, error) {
+	secret := ""
+	err := a.accountTransaction(ctx, func(tx *sql.Tx) error {
+		var binding string
+		err := tx.QueryRow(`SELECT password_hash FROM page_password_rules WHERE domain=? AND path=?`, domain, path).Scan(&binding)
+		existing := err == nil
+		if err != nil && !(action == "protect" && errors.Is(err, sql.ErrNoRows)) {
+			return err
+		}
+		if action == "remove" {
+			return removePageProtection(tx, domain, path)
+		}
+		if action == "protect" {
+			stamp := now.Format(time.RFC3339)
+			if existing {
+				if _, err = tx.Exec(`UPDATE page_password_rules SET password_hash=?,updated_at=? WHERE domain=? AND path=?`, passwordHash, stamp, domain, path); err != nil {
+					return err
+				}
+				_, err = tx.Exec(`UPDATE page_links SET binding=? WHERE domain=? AND path=? AND binding=?`, passwordHash, domain, path, binding)
+				return err
+			}
+			if _, err = tx.Exec(`INSERT INTO page_password_rules(domain,path,password_hash,created_at,updated_at) VALUES(?,?,?,?,?)`, domain, path, passwordHash, stamp, stamp); err != nil {
+				return err
+			}
+			binding = passwordHash
+		}
+		if action == "revoke" || action == "reissue" {
+			result, err := tx.Exec(`UPDATE page_links SET revoked=1 WHERE id=? AND domain=? AND path=? AND binding=? AND revoked=0`, id, domain, path, binding)
+			if err != nil {
+				return err
+			}
+			count, err := result.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if count != 1 {
+				return sql.ErrNoRows
+			}
+			if action == "revoke" {
+				return nil
+			}
+		}
+		secret = dirprotect.NewLink()
+		_, err = tx.Exec(`INSERT INTO page_links(id,domain,path,binding,name,link_hash,browser_hash,created,expires) VALUES(?,?,?,?,?,?,?,?,?)`, randomAccessToken(), domain, path, binding, name, dirprotect.LinkDigest(secret), dirprotect.LinkDigest(dirprotect.BrowserCredential(secret)), now.Unix(), expires)
+		return err
+	})
+	return secret, err
+}
+
+func (a *App) managePageLinks(w http.ResponseWriter, r *http.Request, domain, path, action string) {
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("Content-Type", "application/json")
+	if action == "list" {
+		links, err := a.listPageLinks(r, domain, path)
+		if err != nil {
+			http.Error(w, "list unavailable", 503)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"protected": a.pagePasswordRuleExists(r.Context(), domain, path), "links": links})
+		return
+	}
+	if action == "history" {
+		rows, err := a.db.QueryContext(r.Context(), `SELECT e.at_time,e.path,e.address,e.agent FROM page_link_events e JOIN page_links l ON l.domain=e.domain AND l.id=e.link_id WHERE l.domain=? AND l.path=? AND l.id=? ORDER BY e.at_time DESC LIMIT 100`, domain, path, r.PostFormValue("id"))
+		if err != nil {
+			http.Error(w, "history unavailable", 503)
+			return
+		}
+		history := []pageLinkEvent{}
+		defer rows.Close()
+		for rows.Next() {
+			var event pageLinkEvent
+			if err = rows.Scan(&event.At, &event.Path, &event.Address, &event.Agent); err != nil {
+				break
+			}
+			history = append(history, event)
+		}
+		if err != nil || rows.Err() != nil {
+			http.Error(w, "history unavailable", 503)
+			return
+		}
+		for i := range history {
+			history[i].Location = a.profileIPGeography(r.Context(), history[i].Address, translationsForRequest(r)).Location
+		}
+		_ = json.NewEncoder(w).Encode(history)
+		return
+	}
+	if action != "issue" && action != "protect" && action != "reissue" && action != "revoke" && action != "remove" {
+		http.Error(w, "invalid action", 400)
+		return
+	}
+	var passwordHash string
+	var err error
+	if action == "protect" {
+		password := strings.TrimSpace(r.PostFormValue("password"))
+		if password == "" {
+			http.Error(w, "password required", 400)
+			return
+		}
+		passwordHash, err = dirprotect.Hash(password)
+		if err != nil {
+			http.Error(w, "invalid password", 400)
+			return
+		}
+	}
+	now := time.Now().UTC()
+	var expires int64
+	if action == "issue" || action == "protect" || action == "reissue" {
+		expires, err = dirprotect.LinkExpiry(r.PostFormValue("term"), now)
+		if err != nil {
+			http.Error(w, "invalid duration", 400)
+			return
+		}
+	}
+	name := strings.TrimSpace(r.PostFormValue("name"))
+	if len(name) > 256 {
+		http.Error(w, "name too long", 400)
+		return
+	}
+	if action == "protect" || action == "remove" {
+		if err = a.publicPublicationRequest("protect", domain); err != nil {
+			http.Error(w, "protection unavailable", 503)
+			return
+		}
+		defer a.publicPublicationRequest("unprotect", domain)
+	}
+	secret, err := a.changePageLink(r.Context(), domain, path, action, passwordHash, name, r.PostFormValue("id"), now, expires)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			http.Error(w, "rule or token no longer available", 409)
+		} else {
+			http.Error(w, "protection unavailable", 503)
+		}
+		return
+	}
+	if action == "protect" || action == "remove" {
+		a.writePagePasswordPrefixFile(r.Context(), domain)
+	}
+	_ = json.NewEncoder(w).Encode(map[string]string{"token": secret})
+}
+
 func (a *App) pagePasswordAction(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet && r.URL.Query().Get("page_password") == "manage" {
+		if !a.isAdminRequest(r) || !publicMenuOriginAllowed(r) {
+			http.Error(w, "forbidden", 403)
+			return
+		}
+		websocket.Handler(func(connection *websocket.Conn) {
+			defer connection.Close()
+			connection.MaxPayloadBytes = 8192
+			connection.SetDeadline(time.Now().Add(30 * time.Second))
+			var command struct{ Action, CSRF, Password, Term, Name, ID string }
+			if websocket.JSON.Receive(connection, &command) != nil {
+				return
+			}
+			if !a.isAdminRequest(r) || command.CSRF == "" || subtle.ConstantTimeCompare([]byte(command.CSRF), []byte(accountCSRF(r))) != 1 {
+				websocket.JSON.Send(connection, map[string]string{"error": "forbidden"})
+				return
+			}
+			request := r.Clone(r.Context())
+			request.PostForm = url.Values{"password": {command.Password}, "term": {command.Term}, "name": {command.Name}, "id": {command.ID}}
+			response := &aiOperationResponse{headers: make(http.Header)}
+			a.managePageLinks(response, request, a.siteDomain(r.Context(), r), cleanPath(r.URL.Path), command.Action)
+			if response.status != 200 {
+				websocket.JSON.Send(connection, map[string]string{"error": strings.TrimSpace(response.body.String())})
+				return
+			}
+			websocket.Message.Send(connection, response.body.String())
+		}).ServeHTTP(w, r)
+		return
+	}
 	if !a.isAdminRequest(r) || !adminMutationSourceAllowed(r) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
@@ -51431,6 +51960,10 @@ func (a *App) pagePasswordAction(w http.ResponseWriter, r *http.Request) {
 	domain := a.siteDomain(r.Context(), r)
 	pagePath := cleanPath(r.URL.Path)
 	action := strings.TrimSpace(r.URL.Query().Get("page_password"))
+	if r.Header.Get("Accept") == "application/json" {
+		a.managePageLinks(w, r, domain, pagePath, action)
+		return
+	}
 	switch action {
 	case "protect":
 		password := strings.TrimSpace(r.FormValue("password"))
@@ -51522,6 +52055,7 @@ func (a *App) requirePagePassword(w http.ResponseWriter, r *http.Request, domain
 		a.renderBlockedPagePasswordPrompt(w, r, domain, pagePath, hardLocked, blockedUntil)
 		return true, false
 	}
+	w.Header().Set("Cache-Control", "private, no-store")
 	if a.pagePasswordSessionValid(r, rule) {
 		return false, true
 	}
@@ -51530,6 +52064,9 @@ func (a *App) requirePagePassword(w http.ResponseWriter, r *http.Request, domain
 }
 
 func (a *App) pagePasswordSessionValid(r *http.Request, rule PagePasswordRule) bool {
+	if hasPageLinkCredential(r, rule) && publicOrdinaryRequest(r) && a.pageLinkReadAllowed(r, rule) {
+		return true
+	}
 	rule.Domain = normalizeDomainName(rule.Domain)
 	cookie, err := r.Cookie(dirprotect.CookieName(rule.Domain, rule.Path))
 	if err != nil || strings.TrimSpace(cookie.Value) == "" {
@@ -51549,15 +52086,11 @@ func (a *App) setPagePasswordRule(ctx context.Context, domain, pagePath, passwor
 	if err != nil {
 		return err
 	}
-	now := time.Now().UTC().Format(time.RFC3339)
-	_, err = a.db.ExecContext(ctx, `INSERT INTO page_password_rules(domain,path,password_hash,created_at,updated_at)
-VALUES(?,?,?,?,?)
-ON CONFLICT(domain,path) DO UPDATE SET password_hash=excluded.password_hash,updated_at=excluded.updated_at`,
-		domain, normalizedPath, passwordHash, now, now)
+	now := time.Now().UTC()
+	_, err = a.changePageLink(ctx, domain, normalizedPath, "protect", passwordHash, "", "", now, now.Add(time.Hour).Unix())
 	if err != nil {
 		return err
 	}
-	_, _ = a.db.ExecContext(ctx, `DELETE FROM page_password_sessions WHERE domain=? AND path=?`, domain, normalizedPath)
 	a.writePagePasswordPrefixFile(ctx, domain)
 	return nil
 }
@@ -51569,8 +52102,10 @@ func (a *App) removePagePasswordRule(ctx context.Context, domain, pagePath strin
 	}
 	defer a.publicPublicationRequest("unprotect", domain)
 	normalizedPath := cleanPath(pagePath)
-	_, _ = a.db.ExecContext(ctx, `DELETE FROM page_password_rules WHERE domain=? AND path=?`, domain, normalizedPath)
-	_, _ = a.db.ExecContext(ctx, `DELETE FROM page_password_sessions WHERE domain=? AND path=?`, domain, normalizedPath)
+	if err := a.accountTransaction(ctx, func(tx *sql.Tx) error { return removePageProtection(tx, domain, normalizedPath) }); err != nil {
+		log.Printf("remove page protection: %v", err)
+		return
+	}
 	a.writePagePasswordPrefixFile(ctx, domain)
 }
 
@@ -51595,7 +52130,7 @@ func (a *App) pagePasswordRuleForPath(ctx context.Context, domain, pagePath stri
 			continue
 		}
 		candidateRule.Path = cleanPath(candidateRule.Path)
-		if !dirprotect.HasProtectedPrefix(requestPath, candidateRule.Path) {
+		if !dirprotect.ProtectsPage(requestPath, candidateRule.Path) {
 			continue
 		}
 		if len(candidateRule.Path) > len(bestRule.Path) {
@@ -51681,7 +52216,15 @@ func (a *App) writePagePasswordPrefixFile(ctx context.Context, domain string) {
 	if pathErr != nil {
 		return
 	}
-	_ = os.WriteFile(realPrefixFilePath, dirprotect.PrefixFileBody(rules), 0o600)
+	temporary := realPrefixFilePath + ".sitebrush-" + randomAccessToken()
+	defer a.removeInsideStorage(temporary)
+	if err := a.writeFileInsideStorage(temporary, dirprotect.PrefixFileBody(rules), 0600); err != nil {
+		log.Printf("page protection policy: %v", err)
+		return
+	}
+	if err := a.renameInsideStorage(temporary, realPrefixFilePath); err != nil {
+		log.Printf("page protection policy: %v", err)
+	}
 }
 
 func (a *App) pagePasswordPrefixFilePath(domain string) string {
@@ -51977,15 +52520,12 @@ func (a *App) injectContextMenuForRequest(r *http.Request, domain, pagePath, htm
 		storageUsageLabel = formatFileSize(storageUsage.totalBytes()) + " / " + formatFileSize(storageUsage.LimitBytes)
 		showLogout = !a.isDemoSiteDomain(r.Context(), domain)
 	}
-	pagePasswordProtected := false
-	if isAdmin {
-		_, pagePasswordProtected = a.pagePasswordRuleForPath(r.Context(), domain, pagePath)
-	}
+
 	isServerManager := false
 	if isAdmin && strings.TrimSpace(adminEmail) != "" {
 		isServerManager = a.updateAuthorized(r)
 	}
-	menuScript := buildContextMenuScript(isAdmin, isServerManager, domainFrozen, pagePasswordProtected, showLogout, pagePath, domain, revisionID, revisionCount, storageUsageLabel, accountCSRF(r), translationsForRequest(r))
+	menuScript := buildContextMenuScript(isAdmin, isServerManager, domainFrozen, showLogout, pagePath, domain, revisionID, revisionCount, storageUsageLabel, accountCSRF(r), translationsForRequest(r))
 	menuScript += a.trialRegistrationOverlayHTML(r, domain)
 	return injectMenuScriptIntoHTML(html, menuScript)
 }
@@ -52161,7 +52701,7 @@ func siteCopyMenuTexts(translations map[string]string) map[string]string {
 	}
 }
 
-func buildContextMenuScript(isAdmin bool, isServerManager bool, isFrozen bool, pagePasswordProtected bool, showLogout bool, pagePath, domain string, revisionID int, revisionCount int, storageUsageLabel, mutationCSRFToken string, translations map[string]string) string {
+func buildContextMenuScript(isAdmin bool, isServerManager bool, isFrozen bool, showLogout bool, pagePath, domain string, revisionID int, revisionCount int, storageUsageLabel, mutationCSRFToken string, translations map[string]string) string {
 	if !isAdmin {
 		return buildGuestContextMenuScript(pagePath, domain, translations)
 	}
@@ -52190,8 +52730,7 @@ func buildContextMenuScript(isAdmin bool, isServerManager bool, isFrozen bool, p
 	copySiteLabel := template.JSEscapeString(translationOrDefault(translations, "menu_copy_site", "Copy external website"))
 	standardMenuHint := template.JSEscapeString(template.HTMLEscapeString(translationOrDefault(translations, "menu_standard_context_hint", "Browser standard menu: Ctrl + right mouse click.")))
 	deleteLabel := template.JSEscapeString(translationOrDefault(translations, "menu_delete", "Delete"))
-	protectPasswordLabel := template.JSEscapeString(translationOrDefault(translations, "menu_protect_password", "Protect with password"))
-	removePasswordProtectionLabel := template.JSEscapeString(translationOrDefault(translations, "menu_remove_password_protection", "Remove password protection"))
+	protectPasswordLabel := template.JSEscapeString(translationOrDefault(translations, "link_title", "Page protection"))
 	revisionsLabel := template.JSEscapeString(fmt.Sprintf("%s: %d", translationOrDefault(translations, "menu_revisions", "Revisions"), revisionCount))
 	filesLabel := template.JSEscapeString(translationOrDefault(translations, "menu_files", "Files"))
 	treeLabel := template.JSEscapeString(translationOrDefault(translations, "menu_tree", "Site tree"))
@@ -52212,9 +52751,7 @@ func buildContextMenuScript(isAdmin bool, isServerManager bool, isFrozen bool, p
 	treeLoadingLabel := template.JSEscapeString(translationOrDefault(translations, "tree_loading", "Loading site tree..."))
 	treeLoadErrorLabel := template.JSEscapeString(translationOrDefault(translations, "tree_load_error", "Failed to load site tree."))
 	treeCloseLabel := template.JSEscapeString(translationOrDefault(translations, "tree_close", "Close"))
-	protectPasswordPrompt := template.JSEscapeString(translationOrDefault(translations, "protect_password_prompt", "Password for this page and nested pages:"))
-	protectPasswordEmptyLabel := template.JSEscapeString(translationOrDefault(translations, "protect_password_empty", "Password is required."))
-	removePasswordProtectionPrompt := template.JSEscapeString(translationOrDefault(translations, "confirm_remove_password_protection", "Remove password protection for this page and nested pages?"))
+
 	compiledVersionLabel := template.JSEscapeString("v." + CompileVersion)
 	sitebrushHomeURL := "https://sitebrush.com"
 	serverBinaryDownloadURL := latestServerBinaryDownloadURL(runtime.GOOS, runtime.GOARCH)
@@ -52243,9 +52780,11 @@ func buildContextMenuScript(isAdmin bool, isServerManager bool, isFrozen bool, p
 			freezeActionEntry += "<li class='SiteBrushContextMenu'><button type='button' data-sitebrush-action='unfreeze' class='SiteBrushContextMenuLink SiteBrushContextMenuButton'><img src='/p/static/unlock.png' class='SiteBrushMenuIcon' alt=''>" + unfreezeLabel + "</button></li>"
 		}
 		passwordActionEntry := "<li class='SiteBrushContextMenu'><button type='button' data-sitebrush-action='protect_password' class='SiteBrushContextMenuLink SiteBrushContextMenuButton'><img src='/p/static/lock.png' class='SiteBrushMenuIcon' alt=''>" + protectPasswordLabel + "</button></li>"
-		if pagePasswordProtected {
-			passwordActionEntry = "<li class='SiteBrushContextMenu'><button type='button' data-sitebrush-action='remove_password_protection' class='SiteBrushContextMenuLink SiteBrushContextMenuButton'><img src='/p/static/unlock.png' class='SiteBrushMenuIcon' alt=''>" + removePasswordProtectionLabel + "</button></li>"
+		linkLabels := make(map[string]string)
+		for _, key := range strings.Fields("link_title link_recipient link_issue link_reissue link_revoke link_revoked link_forever link_history link_visits tree_close profile_new_password files_access_save files_copy_token_link files_access_days_placeholder files_expires billing_backup_created_at billing_backup_token_active billing_backup_token_expired ax_requests menu_remove_password_protection confirm_remove_password_protection tree_load_error") {
+			linkLabels[key] = translations[key]
 		}
+		encodedLinkLabels, _ := json.Marshal(linkLabels)
 		hostingAndSupportEntry := ""
 		if isServerManager {
 			hostingAndSupportEntry = "<li class='SiteBrushContextMenu SiteBrushSeparatedMenuItem SiteBrushPrivilegedMenuItem'><a href='?server-settings' class='SiteBrushContextMenuLink'><img src='/p/static/sitebrush-app-icon.png' class='SiteBrushMenuIcon' alt=''>" + hostingAndSupportLabel + "</a></li>"
@@ -52327,7 +52866,7 @@ func buildContextMenuScript(isAdmin bool, isServerManager bool, isFrozen bool, p
     delete: { path: "?delete=` + strconv.Itoa(revisionID) + `", message: "` + confirmDeletePrompt + `", icon: "delete" },
     freeze: { path: "?freeze", message: "` + confirmFreezePrompt + `", icon: "freeze" },
     publish: { path: "?publish", message: "` + confirmPublishPrompt + `", icon: "publish" },
-    remove_password_protection: { path: "?page_password=remove", message: "` + removePasswordProtectionPrompt + `", icon: "unlock" }
+
   };
   const confirmYesLabel = "` + confirmYesLabel + `";
   const confirmNoLabel = "` + confirmNoLabel + `";
@@ -52412,69 +52951,6 @@ func buildContextMenuScript(isAdmin bool, isServerManager bool, isFrozen bool, p
     function closeDialog() { overlayElement.remove(); }
     cancelButtonElement.addEventListener("click", closeDialog);
     confirmButtonElement.addEventListener("click", function onConfirmClick() { closeDialog(); onConfirm(); });
-  }
-  function openPasswordProtectionDialog(onConfirm) {
-    closeSitebrushMenu();
-    const overlayElement = document.createElement("div");
-    overlayElement.className = "SiteBrushConfirmOverlay";
-    const modalElement = document.createElement("div");
-    modalElement.className = "SiteBrushConfirmModal SiteBrushPasswordModal";
-    appendConfirmationIcon(modalElement, "lock");
-    const textElement = document.createElement("p");
-    textElement.className = "SiteBrushConfirmText";
-    textElement.textContent = "` + protectPasswordPrompt + `";
-    const passwordInputElement = document.createElement("input");
-    passwordInputElement.type = "password";
-    passwordInputElement.className = "SiteBrushPasswordInput";
-    passwordInputElement.autocomplete = "new-password";
-    const errorElement = document.createElement("div");
-    errorElement.className = "SiteBrushPasswordError";
-    errorElement.hidden = true;
-    errorElement.textContent = "` + protectPasswordEmptyLabel + `";
-    const actionRowElement = document.createElement("div");
-    actionRowElement.className = "SiteBrushConfirmActions";
-    const confirmButtonElement = document.createElement("button");
-    confirmButtonElement.type = "button";
-    confirmButtonElement.className = "SiteBrushConfirmButton";
-    confirmButtonElement.textContent = "` + protectPasswordLabel + `";
-    const cancelButtonElement = document.createElement("button");
-    cancelButtonElement.type = "button";
-    cancelButtonElement.className = "SiteBrushCancelButton";
-    cancelButtonElement.textContent = confirmNoLabel;
-    actionRowElement.appendChild(confirmButtonElement);
-    actionRowElement.appendChild(cancelButtonElement);
-    modalElement.appendChild(textElement);
-    modalElement.appendChild(passwordInputElement);
-    modalElement.appendChild(errorElement);
-    modalElement.appendChild(actionRowElement);
-    overlayElement.appendChild(modalElement);
-    (document.body || document.documentElement).appendChild(overlayElement);
-    function closeDialog() { overlayElement.remove(); }
-    function submitPasswordDialog() {
-      const passwordText = passwordInputElement.value || "";
-      if (passwordText.trim() === "") {
-        errorElement.hidden = false;
-        passwordInputElement.focus();
-        return;
-      }
-      closeDialog();
-      onConfirm(passwordText);
-    }
-    cancelButtonElement.addEventListener("click", closeDialog);
-    confirmButtonElement.addEventListener("click", submitPasswordDialog);
-    passwordInputElement.addEventListener("keydown", function onPasswordKeyDown(keyboardEvent) {
-      if (keyboardEvent.key === "Enter") {
-        keyboardEvent.preventDefault();
-        submitPasswordDialog();
-      }
-      if (keyboardEvent.key === "Escape") {
-        keyboardEvent.preventDefault();
-        closeDialog();
-      }
-    });
-    window.setTimeout(function focusPasswordInput() {
-      passwordInputElement.focus();
-    }, 0);
   }
   function openMovePageDialog() {
     closeSitebrushMenu();
@@ -52760,9 +53236,10 @@ func buildContextMenuScript(isAdmin bool, isServerManager bool, isFrozen bool, p
       return;
     }
     if (actionName === "protect_password") {
-      openPasswordProtectionDialog(function submitProtectedPagePassword(passwordText) {
-        submitPasswordActionForm("?page_password=protect", passwordText);
-      });
+      closeSitebrushMenu();
+      import("/p/static/page_protection.js?v=` + url.QueryEscape(CompileVersion) + `").then(function openModule(module) {
+        module.openPageProtection(currentPagePath, mutationCSRFToken, ` + string(encodedLinkLabels) + `);
+      }).catch(function showFailure() {openConfirmationDialog("` + treeLoadErrorLabel + `", function(){}, "lock");});
       return;
     }
     const selectedActionConfig = actionConfigByName[actionName];
@@ -52829,26 +53306,6 @@ func buildContextMenuScript(isAdmin bool, isServerManager bool, isFrozen bool, p
         tokenInputElement.value = publishToken;
         actionFormElement.appendChild(tokenInputElement);
       }
-      (document.body || document.documentElement).appendChild(actionFormElement);
-      actionFormElement.submit();
-    }
-    function submitPasswordActionForm(actionPath, passwordText) {
-      const actionFormElement = document.createElement("form");
-      actionFormElement.setAttribute("data-sitebrush-owned", "true");
-      actionFormElement.method = "POST";
-      actionFormElement.action = actionPath;
-      if (mutationCSRFToken !== "") {
-        const csrfInputElement = document.createElement("input");
-        csrfInputElement.type = "hidden";
-        csrfInputElement.name = "account_csrf";
-        csrfInputElement.value = mutationCSRFToken;
-        actionFormElement.appendChild(csrfInputElement);
-      }
-      const passwordInputElement = document.createElement("input");
-      passwordInputElement.type = "hidden";
-      passwordInputElement.name = "password";
-      passwordInputElement.value = passwordText;
-      actionFormElement.appendChild(passwordInputElement);
       (document.body || document.documentElement).appendChild(actionFormElement);
       actionFormElement.submit();
     }
@@ -58600,7 +59057,12 @@ func (a *App) renderDirectoryListing(w http.ResponseWriter, r *http.Request, dom
 	directoryEmptyLabel := translationOrDefault(translations, "directory_empty", "This folder is empty.")
 	cleanRequestPath := cleanPath(requestPath)
 	listingEntries := make([]directoryListingEntry, 0, len(entries))
+	currentRule := a.publicRequestDecision(r).Password
+	scoped := currentRule.Path != "" && hasPageLinkCredential(r, currentRule)
 	for _, entry := range entries {
+		if scoped && !a.pageLinkPathVisible(r, currentRule, path.Join(cleanRequestPath, entry.Name())) {
+			continue
+		}
 		entryView, ok := a.directoryListingEntryView(domain, cleanRequestPath, absoluteDirectoryPath, entry, translations)
 		if ok {
 			listingEntries = append(listingEntries, entryView)
@@ -58632,7 +59094,7 @@ func (a *App) renderDirectoryListing(w http.ResponseWriter, r *http.Request, dom
 	listing.WriteString(" ")
 	listing.WriteString(template.HTMLEscapeString(directoryEntriesLabel))
 	listing.WriteString("</p></div><div class=\"entry-list\">")
-	if cleanRequestPath != locationURLPath {
+	if cleanRequestPath != locationURLPath && (!scoped || a.pageLinkPathVisible(r, currentRule, parentPagePath(cleanRequestPath))) {
 		parentPath := parentPagePath(cleanRequestPath)
 		if parentPath == "" {
 			parentPath = locationURLPath
@@ -62816,36 +63278,9 @@ func (a *App) serveDefaultRobotsTXT(w http.ResponseWriter, r *http.Request, doma
 		http.Error(w, "invalid request host", http.StatusBadRequest)
 		return
 	}
-	rows, err := a.db.QueryContext(r.Context(), `SELECT path FROM page_password_rules WHERE domain=? ORDER BY path ASC`, domain)
-	if err != nil {
-		http.Error(w, "failed to read protected paths", http.StatusInternalServerError)
-		return
-	}
-	defer rows.Close()
-
-	protectedPaths := make([]string, 0, 8)
-	for rows.Next() {
-		var protectedPath string
-		if scanErr := rows.Scan(&protectedPath); scanErr != nil {
-			continue
-		}
-		protectedPath = cleanPath(protectedPath)
-		if protectedPath == "" {
-			continue
-		}
-		protectedPaths = append(protectedPaths, protectedPath)
-	}
-	if err := rows.Err(); err != nil {
-		http.Error(w, "failed to read protected paths", http.StatusInternalServerError)
-		return
-	}
-
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("Cache-Control", "public, max-age=3600")
 	_, _ = io.WriteString(w, "User-agent: *\nAllow: /\n")
-	for _, protectedPath := range protectedPaths {
-		_, _ = io.WriteString(w, "Disallow: "+protectedPath+"\n")
-	}
 	_, _ = io.WriteString(w, "Sitemap: "+baseURL+"/sitemap.xml\n")
 }
 
@@ -63097,6 +63532,17 @@ func (a *App) servePublishedStaticFileWithMenu(w http.ResponseWriter, r *http.Re
 		return true
 	}
 	a.logContentDelivery(w, "static-file")
+	if decision.Password.Path != "" && hasPageLinkCredential(r, decision.Password) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "private, no-store")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		if r.Method != http.MethodHead {
+			if err := a.writeLinkNavigation(w, file, r, decision.Password, pagePath); err != nil {
+				log.Printf("page navigation stream: %v", err)
+			}
+		}
+		return true
+	}
 	language := preferredLanguageCode(r.Header.Get("Accept-Language"))
 	bootstrap := publicHTMLBootstrap(decision, language, injectPublicMenu, updating)
 	if overlay := a.trialRegistrationOverlayHTML(r, domain); overlay != "" {
@@ -63178,11 +63624,10 @@ func (a *App) servePublishedStaticFileForAdmin(w http.ResponseWriter, r *http.Re
 		return true
 	}
 	revisionID, revisionCount := a.revisionMenuSummary(r.Context(), domain, pagePath)
-	_, pagePasswordProtected := a.pagePasswordRuleFromPrefixFile(domain, pagePath)
 	isServerManager := a.updateAuthorized(r)
 	storageUsage := a.storedDomainStorageUsage(r.Context(), domain)
 	storageUsageLabel := formatFileSize(storageUsage.totalBytes()) + " / " + formatFileSize(storageUsage.LimitBytes)
-	menuScript := buildContextMenuScript(true, isServerManager, false, pagePasswordProtected, !a.isDemoSiteDomain(r.Context(), domain), pagePath, domain, revisionID, revisionCount, storageUsageLabel, accountCSRF(r), translationsForRequest(r))
+	menuScript := buildContextMenuScript(true, isServerManager, false, !a.isDemoSiteDomain(r.Context(), domain), pagePath, domain, revisionID, revisionCount, storageUsageLabel, accountCSRF(r), translationsForRequest(r))
 	layoutAttribute := ""
 	if decision := a.publicRequestDecision(r); decision.Layout != "" {
 		layoutAttribute = ` data-analytics-layout="` + template.HTMLEscapeString(decision.Layout) + `"`
@@ -63901,6 +64346,7 @@ func checkSiteMigrationCompletion(database *sql.DB) error {
 	}{
 		{"site-schema-v12", steps},
 		{"site-page-tree-v16", sitePageTreeSchemaSteps(ctx, false)},
+		{"page-links-v1", pageLinkSchema()},
 		{"mail-account-events-v1", siteMailAccountEventSteps()},
 		{"owner-mail-preferences-v1", siteMailPreferenceSteps()},
 		{"site-data-v12", []migrations.Step{{ID: "legacy-data-through-12", Revision: "1"}}},
@@ -63963,6 +64409,9 @@ func checkSiteMigrationSource(ctx context.Context, database *sql.DB) error {
 		return err
 	}
 	if _, err = migrations.Check(database, "site-page-tree-v16", sitePageTreeSchemaSteps(ctx, false)); err != nil {
+		return err
+	}
+	if _, err = migrations.Check(database, "page-links-v1", pageLinkSchema()); err != nil {
 		return err
 	}
 	if _, err = migrations.Check(database, "mail-account-events-v1", siteMailAccountEventSteps()); err != nil {
@@ -66120,7 +66569,36 @@ func (a *App) refreshSelectedPublicPolicies(domains []string) (bool, []string, e
 	}
 	return ready && sealed, failed, errors.Join(failures...)
 }
+func addLinkedFileProtection(policy *publicsite.Policy, name, page string) {
+	if name == "" || page == "" {
+		return
+	}
+	if rule, ok := dirprotect.FindBestRule(policy.Domain, page, policy.Passwords); ok && !slices.Contains(policy.LinkedFileRules[name], rule) {
+		if policy.LinkedFileRules == nil {
+			policy.LinkedFileRules = make(map[string][]dirprotect.Rule)
+		}
+		policy.LinkedFileRules[name] = append(policy.LinkedFileRules[name], rule)
+	}
+}
+
 func applyFreezePolicy(policy *publicsite.Policy, point sitefreeze.Checkpoint) {
+	for _, property := range point.Properties {
+		column := 1
+		switch property.Table {
+		case "file_metadata":
+		case "resource_page_uses":
+			column = 2
+		default:
+			continue
+		}
+		for _, record := range property.Rows {
+			if len(record) > column {
+				name, _ := record[0].(string)
+				page, _ := record[column].(string)
+				addLinkedFileProtection(policy, name, page)
+			}
+		}
+	}
 	policy.Versioned = true
 	policy.PublishedVersions = make(map[string]string)
 	policy.ChrootVersions = make(map[string]string)
@@ -66473,6 +66951,21 @@ func (a *App) writePublicPolicyWithNotifier(domain string, notify func(string, s
 		return nil
 	}); err != nil {
 		return err
+	}
+	if len(policy.Passwords) > 0 {
+		policy.LinkedFileRules = make(map[string][]dirprotect.Rule)
+		for _, table := range []string{"resource_page_uses", "file_metadata"} {
+			if err = read("SELECT file_name,page_path FROM "+table+" WHERE domain=? AND page_path<>''", func(rows *sql.Rows) error {
+				var name, page string
+				if err := rows.Scan(&name, &page); err != nil {
+					return err
+				}
+				addLinkedFileProtection(&policy, name, page)
+				return nil
+			}, domainStorageName(domain)); err != nil {
+				return err
+			}
+		}
 	}
 	if err = read(`SELECT old_path,new_path FROM page_redirects WHERE domain=?`, func(rows *sql.Rows) error {
 		var redirect publicsite.Redirect
@@ -66953,6 +67446,14 @@ func (a *App) servePublicPublished(w http.ResponseWriter, r *http.Request, pause
 		w.Header().Set("Cache-Control", "private, no-cache")
 	}
 
+	if len(decision.LinkedFileRules) > 0 && decision.File.Mode != "page_password" {
+		if decision.Administrator && !paused {
+			return false
+		}
+		if !a.requireLinkedFileAccess(w, r, decision.LinkedFileRules) {
+			return true
+		}
+	}
 	if fileName == legacyPublicTrialWidgetAssetName {
 		assetRequest := r.Clone(r.Context())
 		assetRequest.URL.Path = "/p/static/site_copy.js"
@@ -67070,6 +67571,9 @@ func (a *App) servePublicPublished(w http.ResponseWriter, r *http.Request, pause
 			entries := make([]listingEntry, 0, len(decision.ChrootEntries))
 			for _, name := range decision.ChrootEntries {
 				address := url.URL{Path: strings.TrimSuffix(r.URL.Path, "/") + "/" + name}
+				if decision.Password.Path != "" && hasPageLinkCredential(r, decision.Password) && !a.pageLinkPathVisible(r, decision.Password, address.Path) {
+					continue
+				}
 				entries = append(entries, listingEntry{Name: name, URL: address.String()})
 			}
 			listing := template.Must(template.New("frozen-directory").Parse(`<!doctype html><meta charset="utf-8"><title>Directory listing</title><h1>Directory listing</h1><ul>{{range .}}<li><a href="{{.URL}}">{{.Name}}</a></li>{{end}}</ul>`))
@@ -67223,6 +67727,14 @@ func newPublicHTTPFront(application *App, secret string, stop <-chan struct{}) *
 				http.NotFound(w, r)
 			}
 			return true
+		}
+		for _, rule := range lookup.LinkedFileRules {
+			if hasPageLinkCredential(r, rule) || hasSitebrushSessionCookie(r) {
+				return false
+			}
+		}
+		if lookup.Password.Path != "" && hasPageLinkCredential(r, lookup.Password) {
+			return false
 		}
 		if lookup.PrivateTestDrive || !paused && hasSitebrushSessionCookie(r) && (lookup.Frozen || lookup.File.Mode == "page_password" || !strings.HasPrefix(r.URL.Path, "/p/") && lookup.Password.Path != "") || lookup.File.Mode == "token" {
 			return false
@@ -67692,10 +68204,9 @@ func (a *App) publicMenuSocket(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		pagePath := cleanPath(command.Path)
-		_, protected := a.pagePasswordRuleFromPrefixFile(domain, pagePath)
 		usage := a.storedDomainStorageUsage(r.Context(), domain)
 		revisionID, revisionCount := a.revisionMenuSummary(r.Context(), domain, pagePath)
-		menu := buildContextMenuScript(true, a.updateAuthorized(r), a.isDomainFrozen(r.Context(), domain), protected, !a.isDemoSiteDomain(r.Context(), domain), pagePath, domain, revisionID, revisionCount, formatFileSize(usage.totalBytes())+" / "+formatFileSize(usage.LimitBytes), accountCSRF(r), translationsForRequest(r))
+		menu := buildContextMenuScript(true, a.updateAuthorized(r), a.isDomainFrozen(r.Context(), domain), !a.isDemoSiteDomain(r.Context(), domain), pagePath, domain, revisionID, revisionCount, formatFileSize(usage.totalBytes())+" / "+formatFileSize(usage.LimitBytes), accountCSRF(r), translationsForRequest(r))
 		connection.SetWriteDeadline(time.Now().Add(5 * time.Second))
 		websocket.JSON.Send(connection, map[string]any{"admin": true, "menu": menu})
 	}).ServeHTTP(w, r)

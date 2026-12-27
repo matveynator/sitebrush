@@ -63,6 +63,7 @@ type Policy struct {
 	ServerOwner           bool
 	NoIndex               bool
 	RobotsOverride        bool
+	LinkedFileRules       map[string][]dirprotect.Rule
 	ResourcePaths         map[string]string
 	ResourceTypes         map[string]string
 	PublishedVersions     map[string]string
@@ -106,6 +107,7 @@ type Decision struct {
 	ServerOwner         bool
 	NoIndex             bool
 	RobotsOverride      bool
+	LinkedFileRules     []dirprotect.Rule
 	ResourceFile        string
 	ResourceType        string
 	ResourceVersion     string
@@ -186,7 +188,7 @@ func Write(root string, policy Policy) error {
 	}
 	// A previous policy cannot establish that Test Drive is public. Its
 	// routing version stays invalid until the owner republishes it.
-	policy.RoutingVersion = 3
+	policy.RoutingVersion = 4
 	storage, err := os.OpenRoot(root)
 	if err != nil {
 		return err
@@ -469,7 +471,7 @@ func NewCatalog(root string, stop <-chan struct{}, options ...RuntimeOptions) *C
 				if found {
 					decision.Known = true
 					decision.Domain = policy.Domain
-					if policy.RoutingVersion != 3 {
+					if policy.RoutingVersion != 4 {
 						found = false
 					} else if memory {
 						found = !blocked[policy.Domain]
@@ -830,11 +832,21 @@ func decidePolicy(query Lookup, cached cachedPolicy, serverTrust serverTrustCach
 		decision.LoadTrusted = !serverTrust.blocked && !serverBlocked && trustedIP(serverTrust.rules, query.ClientIP)
 	}
 	for _, rule := range policy.Passwords {
-		if dirprotect.HasProtectedPrefix(query.Path, rule.Path) && len(rule.Path) >= len(decision.Password.Path) {
+		if dirprotect.ProtectsPage(query.Path, rule.Path) && len(rule.Path) >= len(decision.Password.Path) {
 			decision.Password = rule
 		}
 	}
 	decision.File = cached.files[query.File]
+	resourceName := query.File
+	if resourceName == "" {
+		resourceName = decision.ResourceFile
+	}
+	if resourceName != "" {
+		if target := resolveVersionPath(resourceName, policy.FileAliases); target != "" {
+			resourceName = target
+		}
+		decision.LinkedFileRules = append([]dirprotect.Rule(nil), policy.LinkedFileRules[resourceName]...)
+	}
 	if policy.Versioned && policy.Frozen && decision.ResourceFile != "" {
 		decision.ResourceVersion = policy.FileVersions[decision.ResourceFile]
 		if decision.ResourceVersion == "" || hiddenVersionPath(policy.Hidden, "files", decision.ResourceFile) {

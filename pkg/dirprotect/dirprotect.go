@@ -43,6 +43,11 @@ func HasProtectedPrefix(pagePath, protectedPrefix string) bool {
 	return pagePath == protectedPrefix || strings.HasPrefix(pagePath, protectedPrefix+"/")
 }
 
+// Extensionless pages and their published HTML file are the same resource.
+func ProtectsPage(pagePath, root string) bool {
+	return HasProtectedPrefix(pagePath, root) || path.Ext(root) == "" && CleanPath(pagePath) == CleanPath(root)+".html"
+}
+
 func Hash(password string) (string, error) {
 	hashedBytes, err := bcrypt.GenerateFromPassword(passwordPrehash(password), bcrypt.DefaultCost)
 	if err != nil {
@@ -146,7 +151,7 @@ func FindBestRule(domain, pagePath string, rules []Rule) (Rule, bool) {
 		if candidateRule.Path == "" || candidateRule.PasswordHash == "" {
 			continue
 		}
-		if !HasProtectedPrefix(requestPath, candidateRule.Path) {
+		if !ProtectsPage(requestPath, candidateRule.Path) {
 			continue
 		}
 		if len(candidateRule.Path) > len(bestRule.Path) {
