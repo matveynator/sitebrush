@@ -36,6 +36,7 @@ import (
 	"net/http/httptest"
 	"net/http/httptrace"
 	"net/http/httputil"
+	"net/netip"
 	"net/textproto"
 	"net/url"
 	"os"
@@ -19125,6 +19126,62 @@ func TestAutomaticSSLFallbackCertificatePersistsWithPrivatePermissions(t *testin
 	}
 }
 
+type tlsTestPeer struct {
+	net.Conn
+	address net.Addr
+}
+
+func (peer tlsTestPeer) RemoteAddr() net.Addr { return peer.address }
+
+func TestHTTPSRequestsClientCertificateOnlyFromConnectorPeers(t *testing.T) {
+	_, certificate, err := generateAutomaticSSLFallbackCertificate(time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(certificate.Leaf)
+	connectors, err := aiingress.ParseOpenAI(aiingress.OfficialSnapshot())
+	if err != nil || len(connectors.OpenAI) == 0 {
+		t.Fatalf("connector snapshot: %v", err)
+	}
+	application := &App{}
+	for name, config := range map[string]*tls.Config{
+		"automatic": application.autoCertTLSConfig(certificate),
+		"public":    application.publicTLSConfig(certificate, func(string) {}),
+	} {
+		for _, version := range []uint16{tls.VersionTLS12, tls.VersionTLS13} {
+			for _, address := range []netip.Addr{netip.MustParseAddr("192.0.2.1"), connectors.OpenAI[0].Addr()} {
+				t.Run(fmt.Sprintf("%s/%x/%s", name, version, address), func(t *testing.T) {
+					clientPipe, serverPipe := net.Pipe()
+					defer clientPipe.Close()
+					defer serverPipe.Close()
+					peer := tlsTestPeer{serverPipe, net.TCPAddrFromAddrPort(netip.AddrPortFrom(address, 54321))}
+					server := tls.Server(peer, config)
+					completed := make(chan error, 1)
+					go func() { completed <- server.HandshakeContext(t.Context()) }()
+					requested := false
+					client := tls.Client(clientPipe, &tls.Config{
+						RootCAs: roots, ServerName: "localhost", MinVersion: version, MaxVersion: version,
+						GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+							requested = true
+							return &tls.Certificate{}, nil
+						},
+					})
+					if err := client.HandshakeContext(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+					if err := <-completed; err != nil {
+						t.Fatal(err)
+					}
+					if requested != (address == connectors.OpenAI[0].Addr()) {
+						t.Fatalf("client certificate requested = %v", requested)
+					}
+				})
+			}
+		}
+	}
+}
+
 func TestAutoCertTLSConfigReturnsFallbackAndOnlyObservesDomain(t *testing.T) {
 	fallbackPEM, fallbackCertificate, err := generateAutomaticSSLFallbackCertificate(time.Now())
 	if err != nil || len(fallbackPEM) == 0 {
@@ -30939,6 +30996,38 @@ func TestMCPPublicTransportSecurityAndCredentialRedaction(t *testing.T) {
 	}
 }
 
+func TestMCPUnavailableAuthorizationDoesNotTriggerReconnect(t *testing.T) {
+	application, _ := newTestApplication(t)
+	manager := aicapability.NewManager()
+	t.Cleanup(manager.Close)
+	application.aiCapabilities = manager
+	handler := application.siteHTTPHandler(http.HandlerFunc(application.route))
+	call := func() *httptest.ResponseRecorder {
+		t.Helper()
+		request := httptest.NewRequest(http.MethodPost, "https://localhost/?mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"sitebrush_get_access","arguments":{}}}`))
+		request.Header.Set("Authorization", "Bearer fixture-credential")
+		request.Header.Set("Content-Type", "application/json")
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		if response.Header().Get("X-Request-ID") == "" {
+			t.Fatal("MCP reply lacks a diagnostic request ID")
+		}
+		return response
+	}
+	if response := call(); response.Code != http.StatusUnauthorized || response.Header().Get("WWW-Authenticate") == "" {
+		t.Fatalf("invalid bearer did not request reauthentication: %d", response.Code)
+	}
+	application.aiCapabilities = aicapability.NewRoutedManager(func(string) (*aicapability.Manager, error) {
+		return nil, errors.New("private control storage detail")
+	}, nil)
+	response := call()
+	if response.Code != http.StatusServiceUnavailable || response.Header().Get("WWW-Authenticate") != "" ||
+		response.Header().Get("Retry-After") == "" || !strings.Contains(response.Body.String(), "temporarily_unavailable") ||
+		strings.Contains(response.Body.String(), "private control storage detail") {
+		t.Fatalf("unavailable authorization was misreported: %d %s", response.Code, response.Body.String())
+	}
+}
+
 func TestMCPOAuthOffersLoginAndResumesOwnerApprovalOutsideStealth(t *testing.T) {
 	application, database := newTestApplication(t)
 	application.aiCapabilities = aicapability.NewManager()
@@ -34515,7 +34604,7 @@ func TestMailCancellationTombstoneAndSMTPStartBoundary(t *testing.T) {
 		id      string
 		sending bool
 		want    string
-	}{{"queued", false, "cancelled"}, {"sending", true, "too_late"}} {
+	}{{"queued", false, "cancelled"}, {"sending", true, "requested"}} {
 		if err := application.withMailOutboxTransaction(boundary, "test-cancel-race", func(database *sql.Tx) error {
 			task := mailout.NewTask("login_code", mailout.RouteLocal, mailout.Message{From: "sender@fixture-com.sitebrush.com", To: "owner@fixture-com.sitebrush.com", Body: "secret", OriginInstallationID: "desktop", InitiatorIP: "127.0.0.1", MonitorFlowID: fixture.id}, time.Now().Add(time.Hour), nil)
 			task.ID = fixture.id
@@ -34570,6 +34659,40 @@ func TestMailCancellationTombstoneAndSMTPStartBoundary(t *testing.T) {
 		return err
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestLiveMailDeliveryWaitsForCentralRelayOutcome(t *testing.T) {
+	database, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	for _, query := range mailmonitor.SchemaQueries() {
+		if _, err := database.Exec(query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, outcome := range []struct{ stage, boundary, status string }{
+		{"accepted", "recipient_smtp", "sent"},
+		{"accepted", "smtp_relay", "sent"},
+		{"failed", "", "failed"},
+		{"cancelled", "", "cancelled"},
+	} {
+		messageID := outcome.stage + outcome.boundary
+		record := mailout.Record{Task: mailout.Task{ID: messageID, Route: mailout.RouteRelay}, Status: mailout.StatusSent}
+		check := func(status, boundary string) {
+			t.Helper()
+			report, err := liveMailDeliveryReport(t.Context(), database, record)
+			if err != nil || report["status"] != status || (boundary == "" && report["accepted_by"] != nil) || (boundary != "" && report["accepted_by"] != boundary) {
+				t.Fatalf("want %s %q, got %v (%v)", status, boundary, report, err)
+			}
+		}
+		check("forwarding", "central_relay")
+		if _, err := database.Exec(`INSERT INTO mail_monitor_events(id,installation_id,message_id,kind,stage,accepted_by,created_at) VALUES(?,'central-relay',?,'account_login_code',?,?,?)`, messageID, messageID, outcome.stage, outcome.boundary, "2026-01-01T00:00:00Z"); err != nil {
+			t.Fatal(err)
+		}
+		check(outcome.status, outcome.boundary)
 	}
 }
 

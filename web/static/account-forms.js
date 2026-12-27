@@ -45,13 +45,20 @@
   const connection = new WebSocket(endpoint);
   const statusText = panel.querySelector('[data-account-delivery-status]');
   const deliveryLog = panel.querySelector('[data-account-delivery-log]');
+  const russian = document.documentElement.lang === 'ru';
   connection.onmessage = function receiveDeliveryStatus(event) {
     try {
       const report = JSON.parse(event.data);
-      const terminal = report.status === 'sent' || report.status === 'failed';
-      panel.dataset.deliveryState = report.status === 'sent' ? 'success' : report.status === 'failed' ? 'danger' : 'warning';
+      const terminal = ['sent', 'failed', 'cancelled'].includes(report.status);
+      panel.dataset.deliveryState = report.status === 'sent' ? 'success' : terminal ? 'danger' : 'warning';
       statusText.textContent = report.status === 'sent' ? panel.dataset.sent : report.status === 'failed' ? panel.dataset.failed : panel.dataset.pending;
+      if (report.status === 'forwarding' && report.accepted_by === 'central_relay') statusText.textContent = panel.dataset.forwarding;
+      if (report.status === 'cancelled') statusText.textContent = russian ? 'Отправка отменена.' : 'Delivery cancelled.';
+      if (report.accepted_by === 'smtp_relay') statusText.textContent = russian ? 'Письмо принято SMTP-реле.' : 'The SMTP relay accepted the message.';
+      if (report.error === 'Email code expired') statusText.textContent = russian ? 'Срок действия кода истёк.' : 'The email code expired.';
       deliveryLog.textContent = 'status=' + String(report.status) + '\nattempts=' + Number(report.attempts || 0);
+      if (report.next_attempt_at && !terminal) deliveryLog.textContent += '\nnext_attempt_at=' + report.next_attempt_at;
+      if (report.accepted_by) deliveryLog.textContent += '\naccepted_by=' + report.accepted_by;
       if (report.error) deliveryLog.textContent += '\n' + report.error;
       if (report.status === 'failed' && panel.dataset.registrationDeliveryProof) {
         document.dispatchEvent(new Event('registration-delivery-failed'));

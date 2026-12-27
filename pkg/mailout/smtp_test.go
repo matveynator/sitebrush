@@ -7,6 +7,7 @@ import (
 	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -30,7 +31,7 @@ func TestSMTPCompatibility(t *testing.T) {
 	for _, scenario := range []struct {
 		name                                  string
 		advertise, rejectTLS, rejectRecipient bool
-		dropQuit                              bool
+		dropQuit, dropAcceptance              bool
 		version                               uint16
 		attempts                              int
 	}{
@@ -40,6 +41,7 @@ func TestSMTPCompatibility(t *testing.T) {
 		{name: "legacy TLS", advertise: true, version: tls.VersionTLS10, attempts: 3},
 		{name: "recipient rejected without retry", rejectRecipient: true, attempts: 1},
 		{name: "accepted DATA with lost QUIT response", dropQuit: true, attempts: 1},
+		{name: "lost DATA acceptance", dropAcceptance: true, attempts: 1},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			connections := make(chan net.Conn)
@@ -105,6 +107,9 @@ func TestSMTPCompatibility(t *testing.T) {
 									}
 								}
 								messages++
+								if scenario.dropAcceptance {
+									return
+								}
 								fmt.Fprint(connection, "250 queued\r\n")
 							case strings.HasPrefix(command, "QUIT"):
 								if scenario.dropQuit {
@@ -123,7 +128,7 @@ func TestSMTPCompatibility(t *testing.T) {
 			defer cancel()
 			err := sender.sendToEndpoint(ctx, "localhost", "localhost:25", "sender@example.org", "recipient@example.net", []byte("Subject: test\r\n\r\ncode\r\n"))
 			close(connections)
-			if (err != nil) != scenario.rejectRecipient {
+			if (err != nil) != (scenario.rejectRecipient || scenario.dropAcceptance) {
 				t.Fatalf("delivery: %v", err)
 			}
 			report := <-sender.reports
@@ -133,6 +138,10 @@ func TestSMTPCompatibility(t *testing.T) {
 			if scenario.rejectRecipient {
 				if report.Code != "550" || report.Reply != "User unknown" {
 					t.Fatalf("SMTP rejection was not retained: %+v", report)
+				}
+			} else if scenario.dropAcceptance {
+				if !errors.Is(err, ErrAcceptanceUnknown) || !IsPermanentFailure(err) || report.Stage != "acceptance" {
+					t.Fatalf("ambiguous SMTP result must stop retries: %+v, %v", report, err)
 				}
 			} else if report.Code != "250" || report.Reply != "OK" {
 				t.Fatalf("final DATA acceptance was not retained: %+v", report)

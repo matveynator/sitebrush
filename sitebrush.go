@@ -235,6 +235,8 @@ type App struct {
 	controlIncidents      chan controlIncidentRequest
 	mailRecipientDNS      mailout.RecipientResolver
 	externalMail          bool
+	smtpSubmission        mailout.Submission
+	smtpEgress            chan smtpEgressRequest
 	mailLoopbackRelay     string
 	mailLoopbackTLSRoots  *x509.CertPool
 	workspace             *sitefreeze.Gate
@@ -382,6 +384,7 @@ type systemMailDNSCheck struct {
 
 type mailDeliveryCompletion struct {
 	recipientCheckFailed bool
+	attempted            bool
 	diagnostic           string
 	record               mailout.Record
 	err                  error
@@ -4041,6 +4044,7 @@ type siteAnalyticsEvent struct {
 	ContentSource                string
 	AIClient                     string
 	AIAction                     string
+	AIResolveOwnerDomain         bool
 	OccurredAt                   time.Time
 	Duration                     time.Duration
 	ClientIP                     string
@@ -5228,6 +5232,102 @@ func (a *App) recordGmailDelivery(message mailout.Message, smtp mailout.SMTPRepo
 	a.recordMailHealth(id, "gmail-delivery", detail, true)
 }
 
+type smtpEgressRequest struct {
+	source netip.Addr
+	run    bool
+	reply  chan smtpEgressSnapshot
+}
+
+type smtpEgressSnapshot struct {
+	Running bool                  `json:"running"`
+	Report  *mailout.EgressReport `json:"report,omitempty"`
+	Owner   serverip.NetworkOwner `json:"owner"`
+}
+
+func (a *App) startSMTPEgressProcess(stop <-chan struct{}) chan smtpEgressRequest {
+	requests := make(chan smtpEgressRequest, 4)
+	go func() {
+		finished := make(chan smtpEgressSnapshot, 1)
+		var snapshot smtpEgressSnapshot
+		lastAutomatic := make(map[netip.Addr]time.Time)
+		var lastManual time.Time
+		for {
+			select {
+			case <-stop:
+				return
+			case snapshot = <-finished:
+				if snapshot.Report.State == "likely_blocked" {
+					log.Printf("MAIL outbound TCP/25 likely blocked source=%s provider=%q reachable=%d attempted=%d", snapshot.Report.Source, snapshot.Owner.Name, snapshot.Report.Reachable, snapshot.Report.Attempted)
+				}
+			case request := <-requests:
+				now := time.Now()
+				runManual := request.run && now.Sub(lastManual) >= time.Minute
+				runAutomatic := request.source.IsValid() && now.Sub(lastAutomatic[request.source]) >= 30*time.Minute
+				if !snapshot.Running && (runManual || runAutomatic) {
+					if runManual {
+						lastManual = now
+					}
+					if runAutomatic {
+						for source, checked := range lastAutomatic {
+							if now.Sub(checked) >= 30*time.Minute {
+								delete(lastAutomatic, source)
+							}
+						}
+						lastAutomatic[request.source] = now
+					}
+					snapshot.Running = true
+					go func(source netip.Addr) {
+						finished <- a.inspectSMTPEgress(stop, source)
+					}(request.source)
+				}
+				if request.reply != nil {
+					reply := snapshot
+					if snapshot.Report != nil {
+						report := *snapshot.Report
+						report.MX = slices.Clone(report.MX)
+						report.Submission = slices.Clone(report.Submission)
+						reply.Report = &report
+					}
+					request.reply <- reply
+				}
+			}
+		}
+	}()
+	return requests
+}
+
+func (a *App) inspectSMTPEgress(stop <-chan struct{}, source netip.Addr) smtpEgressSnapshot {
+	if !source.IsValid() && a.webPublicIPs != nil {
+		lookup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if domain := a.systemMailOwnerDomain(lookup); domain != "" {
+			address, _ := a.webPrimaryIP(lookup.Done(), domain)
+			source, _ = netip.ParseAddr(address)
+		}
+	}
+	report := mailout.ProbeEgress(stop, source, a.smtpSubmission)
+	owner := serverip.LookupNetworkOwner(stop, source.Unmap())
+	return smtpEgressSnapshot{Report: &report, Owner: owner}
+}
+
+func (a *App) smtpEgressStatus(stop <-chan struct{}, run bool) *smtpEgressSnapshot {
+	if a.smtpEgress == nil {
+		return nil
+	}
+	reply := make(chan smtpEgressSnapshot, 1)
+	select {
+	case a.smtpEgress <- smtpEgressRequest{run: run, reply: reply}:
+	case <-stop:
+		return nil
+	}
+	select {
+	case snapshot := <-reply:
+		return &snapshot
+	case <-stop:
+		return nil
+	}
+}
+
 func (a *App) serverControlDiagnosticsSocket(w http.ResponseWriter, r *http.Request) {
 	domain := domainFromRequest(r)
 	if a.controlIncidents == nil || !publicMenuOriginAllowed(r) || !a.updateAuthorized(r) {
@@ -5248,6 +5348,7 @@ func (a *App) serverControlDiagnosticsSocket(w http.ResponseWriter, r *http.Requ
 				Review string                 `json:"review"`
 				Close  controlIncidentClosure `json:"close"`
 				CSRF   string                 `json:"csrf"`
+				SMTP   bool                   `json:"smtp"`
 			}
 			if err := websocket.JSON.Receive(connection, &command); err != nil {
 				return
@@ -5258,9 +5359,11 @@ func (a *App) serverControlDiagnosticsSocket(w http.ResponseWriter, r *http.Requ
 			reply := struct {
 				controlIncidentResponse
 				Progress controlWriteProgress `json:"progress"`
+				SMTP     *smtpEgressSnapshot  `json:"smtp,omitempty"`
 			}{
 				a.exchangeControlIncident(controlIncidentRequest{reviewID: command.Review, closure: command.Close, reviewer: admin}, r.Context().Done()),
 				a.controlDatabase.writerProgress(r.Context().Done()),
+				a.smtpEgressStatus(r.Context().Done(), command.SMTP),
 			}
 			if err := websocket.JSON.Send(connection, reply); err != nil {
 				return
@@ -5736,6 +5839,7 @@ func (a *App) runAnalyticsEventWriter(ctx context.Context) {
 	}()
 	state := newAnalyticsAggregateState(limit / 8)
 	resolutions := make(map[string]analyticsDomainResolution)
+	var aiOwner analyticsDomainResolution
 	interval := a.analyticsFlushInterval
 	if interval <= 0 {
 		interval = time.Minute
@@ -5753,6 +5857,9 @@ func (a *App) runAnalyticsEventWriter(ctx context.Context) {
 			// Producers never wait for shutdown; accepted events have a bounded tail.
 			for len(a.analyticsEvents) > 0 {
 				event := <-a.analyticsEvents
+				if event.AIResolveOwnerDomain {
+					event.Domain = aiOwner.domain
+				}
 				// Shutdown uses known routes only; fresh lookups must not extend its grace period.
 				if a.siteDatabaseRouter != nil {
 					event.Domain = resolutions[event.Domain].domain
@@ -5780,6 +5887,15 @@ func (a *App) runAnalyticsEventWriter(ctx context.Context) {
 				state.systemEvents[domain] = []analyticsCountRow{{Label: "Incomplete: analytics queue overflow", Count: 1}}
 			}
 		case event := <-a.analyticsEvents:
+			if event.AIResolveOwnerDomain {
+				now := time.Now()
+				if !now.Before(aiOwner.expires) {
+					boundary, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+					aiOwner = analyticsDomainResolution{domain: a.serverOwnerDomain(boundary), expires: now.Add(15 * time.Second)}
+					cancel()
+				}
+				event.Domain = aiOwner.domain
+			}
 			event.Domain = a.resolveAnalyticsDomain(event.Domain, resolutions)
 			if event.Domain == "" {
 				continue
@@ -12031,10 +12147,18 @@ func runSitebrushServer(ctx context.Context, config serverRunConfig) error {
 	}()
 	if config.ExternalMail {
 		application.mailRecipientDNS = net.DefaultResolver
+		submission, err := mailout.NewSubmission(os.Getenv("SITEBRUSH_SMTP_SUBMISSION"), os.Getenv("SITEBRUSH_SMTP_SUBMISSION_USER"), os.Getenv("SITEBRUSH_SMTP_SUBMISSION_PASSWORD_FILE"))
+		if err != nil {
+			return err
+		}
+		application.smtpSubmission = submission
 	}
 	application.centralNetChanIdentity = application.startCentralNetChanIdentity(ctx.Done())
 	startBackground := func() {
 		application.startAnnouncementSubsystems(config.UpdateChild, ctx.Done())
+		if config.ExternalMail {
+			application.smtpEgress = application.startSMTPEgressProcess(ctx.Done())
+		}
 		application.mailRouting = application.startSystemMailRouteProcess(ctx.Done())
 		application.durableMailTasks = application.startDurableMailProcess(ctx.Done())
 		application.imageJobs = imageprepare.Start(ctx.Done())
@@ -13119,8 +13243,32 @@ func (a *App) serveTLSWithAutoCert(ctx context.Context, tlsListener net.Listener
 	close(serverStopped)
 }
 
+// A CertificateRequest can open a browser dialog before HTTP or WebAuthn runs.
+func withConnectorClientCertificates(config *tls.Config) *tls.Config {
+	connectors, err := aiingress.ParseOpenAI(aiingress.OfficialSnapshot())
+	if err != nil {
+		return config
+	}
+	config.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+		peer, ok := hello.Conn.RemoteAddr().(*net.TCPAddr)
+		if !ok {
+			return nil, nil
+		}
+		address := peer.AddrPort().Addr().Unmap()
+		for _, prefix := range connectors.OpenAI {
+			if prefix.Contains(address) {
+				connector := config.Clone()
+				connector.ClientAuth = tls.RequestClientCert
+				return connector, nil
+			}
+		}
+		return nil, nil
+	}
+	return config
+}
+
 func (a *App) autoCertTLSConfig(fallbackCertificate *tls.Certificate) *tls.Config {
-	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12, ClientAuth: tls.RequestClientCert}
+	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
 	tlsConfig.GetCertificate = func(clientHello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 		if a.requestTimings != nil {
 			started := time.Now()
@@ -13142,7 +13290,7 @@ func (a *App) autoCertTLSConfig(fallbackCertificate *tls.Certificate) *tls.Confi
 		}
 		return fallbackCertificate, nil
 	}
-	return tlsConfig
+	return withConnectorClientCertificates(tlsConfig)
 }
 
 func (a *App) loadOrCreateAutomaticSSLFallbackCertificate(now time.Time) (*tls.Certificate, error) {
@@ -14766,9 +14914,21 @@ func (a *App) aiIngressMiddleware(next http.Handler) http.Handler {
 		// The SQL router needs the requested site before admission reads its
 		// control database. HTTP requests do not arrive with a domain context.
 		domain := domainFromRequest(r)
+		var trace mcpTrace
+		endpoint := siteMCPEndpoint(r)
+		if endpoint == "" && r.URL.RawQuery != "" && hasQueryFlag(r, "ai_authorize") {
+			endpoint = "owner_approval"
+		}
+		if endpoint != "" {
+			trace = newMCPTrace(r, domain, endpoint)
+			trace.log(a, "admission_start", "", "")
+		}
 		if requestHostIP(r) != nil || domain == "localhost" && localAccountRequest(r) {
 			resolved, err := a.resolveAccountDomain(r.Context(), r)
 			if err != nil {
+				if trace.id != "" {
+					trace.log(a, "admission_finish", "", "site_unavailable")
+				}
 				http.Error(w, "account routing temporarily unavailable", http.StatusServiceUnavailable)
 				return
 			}
@@ -14777,6 +14937,15 @@ func (a *App) aiIngressMiddleware(next http.Handler) http.Handler {
 		}
 		r = r.WithContext(contextWithDomain(r.Context(), domain))
 		machine, owner := a.aiIngressAdmission(r)
+		if trace.id != "" {
+			trace.domain = domain
+			outcome := "denied"
+			if machine || owner {
+				outcome = "admitted"
+			}
+			trace.log(a, "admission_finish", "", outcome)
+			r = r.WithContext(context.WithValue(r.Context(), mcpTraceContextKey{}, trace))
+		}
 		// Public logging, abuse detection and referrer cookies must observe the
 		// same request as the public router, without hidden control selectors.
 		admitted := aiRequestAfterAdmission(r, machine, owner)
@@ -18901,10 +19070,12 @@ func (a *App) executeAIEditorSiteRequest(w http.ResponseWriter, r *http.Request,
 
 // Remote MCP is a boundary adapter. Site content and permissions remain owned
 // by the existing AI capability and editor processes.
-func (a *App) siteMCPRoute(w http.ResponseWriter, r *http.Request) bool {
-	machine, owner := a.aiIngressDecisionForRequest(r)
-	if !machine && !owner {
-		return false
+func siteMCPEndpoint(r *http.Request) string {
+	if r.URL.Path == "/.well-known/oauth-authorization-server" {
+		return sitemcp.OAuthPath + "server"
+	}
+	if r.URL.RawQuery == "" {
+		return ""
 	}
 	endpoint := ""
 	query := r.URL.Query()
@@ -18914,19 +19085,60 @@ func (a *App) siteMCPRoute(w http.ResponseWriter, r *http.Request) bool {
 	if operation := query.Get("oauth"); operation != "" {
 		endpoint = sitemcp.OAuthPath + operation
 	}
-	if r.URL.Path == "/.well-known/oauth-authorization-server" {
-		endpoint = sitemcp.OAuthPath + "server"
+	return endpoint
+}
+
+// Each request logs its server-issued ID and fixed protocol stages, without
+// OAuth parameters, request bodies, authorization headers or callback URLs.
+type mcpTraceContextKey struct{}
+
+type mcpTrace struct {
+	id, domain, endpoint, method string
+	started                      time.Time
+}
+
+func newMCPTrace(r *http.Request, domain, endpoint string) mcpTrace {
+	switch endpoint {
+	case sitemcp.Path, sitemcp.OAuthPath + "resource", sitemcp.OAuthPath + "server", sitemcp.OAuthPath + "register",
+		sitemcp.OAuthPath + "authorize", sitemcp.OAuthPath + "token", sitemcp.OAuthPath + "revoke", "owner_approval":
+	default:
+		endpoint = "unknown_oauth"
 	}
+	return mcpTrace{id: randomAccessToken(), domain: domain, endpoint: endpoint, method: r.Method, started: time.Now()}
+}
+
+func (trace mcpTrace) log(a *App, phase, operation, outcome string) {
+	a.logDomainEvent(trace.domain, "MCP request_id=%s endpoint=%s method=%s phase=%s operation=%s result=%s duration=%s",
+		trace.id, trace.endpoint, trace.method, phase, operation, outcome, time.Since(trace.started).Round(time.Millisecond))
+}
+
+func (a *App) mcpRequestTrace(w http.ResponseWriter, r *http.Request, domain, endpoint string) func(string, string, string) {
+	trace, exists := r.Context().Value(mcpTraceContextKey{}).(mcpTrace)
+	if !exists {
+		trace = newMCPTrace(r, domain, endpoint)
+	}
+	w.Header().Set("X-Request-ID", trace.id)
+	return func(phase, operation, outcome string) { trace.log(a, phase, operation, outcome) }
+}
+
+func (a *App) siteMCPRoute(w http.ResponseWriter, r *http.Request) bool {
+	endpoint := siteMCPEndpoint(r)
 	if endpoint == "" {
 		return false
 	}
+	machine, owner := a.aiIngressDecisionForRequest(r)
+	if !machine && !owner {
+		return false
+	}
 	domain := a.siteDomain(r.Context(), r)
-	startedAt := time.Now()
 	writer := &statusCapturingResponseWriter{ResponseWriter: w, statusCode: http.StatusOK}
 	w = writer
+	trace := a.mcpRequestTrace(w, r, domain, endpoint)
+	trace("start", "", "")
 	outcome := "transport"
+	grant := ""
 	defer func() {
-		a.logDomainEvent(domain, "MCP endpoint=%s method=%s host=%s ip=%s status=%d result=%s duration=%s", endpoint, r.Method, r.Host, accountClientIP(r), writer.statusCode, outcome, time.Since(startedAt))
+		trace("finish", grant, fmt.Sprintf("%s http_status=%d", outcome, writer.statusCode))
 	}()
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
@@ -18959,6 +19171,9 @@ func (a *App) siteMCPRoute(w http.ResponseWriter, r *http.Request) bool {
 	}
 	oauthError := func(status int, code string) {
 		outcome = code
+		if status == http.StatusServiceUnavailable {
+			w.Header().Set("Retry-After", "5")
+		}
 		writeJSON(status, map[string]string{"error": code})
 	}
 	oauthFailure := func(err error) {
@@ -19008,13 +19223,23 @@ func (a *App) siteMCPRoute(w http.ResponseWriter, r *http.Request) bool {
 		if len(authorizationFields) == 2 && strings.EqualFold(authorizationFields[0], "Bearer") {
 			bearer = authorizationFields[1]
 		}
-		options := sitemcp.Options{PublicHost: r.Host, Domain: domain, Resource: resource, Version: CompileVersion, Bearer: bearer, Manager: a.aiCapabilities, PublicDemo: publicDemo, Observe: func(clientName, operation string) {
-			client := browserstats.AIClient(clientName, r.UserAgent())
-			a.recordAIClientActivity(a.serverOwnerDomain(r.Context()), client, mcpAIAction(operation))
-		}, Invoke: func(boundary context.Context, invocation sitemcp.Invocation) (sitemcp.Result, error) {
-			return a.invokeMCPAIContent(r.WithContext(boundary), domain, invocation)
-		}}
+		options := sitemcp.Options{
+			PublicHost: r.Host, Domain: domain, Resource: resource, Version: CompileVersion, Bearer: bearer,
+			Manager: a.aiCapabilities, PublicDemo: publicDemo,
+			Observe: func(clientName, operation string) {
+				client := browserstats.AIClient(clientName, r.UserAgent())
+				action := mcpAIAction(operation)
+				if action != "" {
+					a.enqueueAnalyticsEvent(siteAnalyticsEvent{Domain: domain, AIClient: client, AIAction: action, AIResolveOwnerDomain: true, OccurredAt: time.Now().UTC()})
+				}
+			},
+			Trace: trace,
+			Invoke: func(boundary context.Context, invocation sitemcp.Invocation) (sitemcp.Result, error) {
+				return a.invokeMCPAIContent(r.WithContext(boundary), domain, invocation)
+			},
+		}
 		if publicDemo {
+			trace("validate_demo", "", "")
 			options.Authorize = func() (aicapability.Session, aicapability.Capability, error) {
 				return a.publicDemoAISession(r, domain)
 			}
@@ -19024,24 +19249,41 @@ func (a *App) siteMCPRoute(w http.ResponseWriter, r *http.Request) bool {
 				return true
 			}
 		} else {
-			session, _, err := a.aiCapabilities.ValidateOAuth(domain, resource, bearer)
-			if err != nil {
+			if bearer == "" {
 				outcome = "authorization_required"
 				sitemcp.Challenge(w, origin, 401, aicapability.StandardScopes())
 				return true
 			}
-			options.RegistrationAnalytics = a.serverRegistrationAnalyticsAllowed(r.Context(), domainFromRequest(r), session.Owner)
+			trace("validate_bearer", "", "")
+			session, _, err := a.aiCapabilities.ValidateOAuth(domain, resource, bearer)
+			if err != nil {
+				if !errors.Is(err, aicapability.ErrInvalidOAuthToken) {
+					oauthError(503, "temporarily_unavailable")
+					return true
+				}
+				outcome = "authorization_required"
+				sitemcp.Challenge(w, origin, 401, aicapability.StandardScopes())
+				return true
+			}
+			policyBoundary, cancel := context.WithTimeout(r.Context(), time.Second)
+			options.RegistrationAnalytics = a.serverRegistrationAnalyticsAllowed(policyBoundary, domainFromRequest(r), session.Owner)
+			if policyBoundary.Err() != nil {
+				trace("registration_analytics_policy", "", "timed_out")
+			}
+			cancel()
 		}
 		if uploadstream.IsMCPPost(r) {
 			if err := uploadstream.BoundIdle(w, r); err == nil {
 				defer uploadstream.ClearReadDeadline(w)
 			}
 		}
+		trace("dispatch", "", "")
 		sitemcp.NewHandler(options).ServeHTTP(w, r)
 		return true
 	}
 	if endpoint == sitemcp.OAuthPath+"authorize" {
 		if !publicDemo && !a.isAdminRequest(r) {
+			outcome = "login_required"
 			httpsecurity.RedirectLocal(w, r, loginURLForRequest(r), http.StatusSeeOther)
 			return true
 		}
@@ -19055,6 +19297,7 @@ func (a *App) siteMCPRoute(w http.ResponseWriter, r *http.Request) bool {
 			return true
 		}
 		clientID := query.Get("client_id")
+		trace("oauth_client_lookup", "", "")
 		if _, err := a.aiCapabilities.OAuthClient(domain, clientID); err != nil {
 			if err.Error() != "invalid_client" {
 				oauthFailure(err)
@@ -19065,6 +19308,7 @@ func (a *App) siteMCPRoute(w http.ResponseWriter, r *http.Request) bool {
 				return true
 			}
 		}
+		trace("oauth_begin", "", "")
 		pairing, err := a.aiCapabilities.BeginOAuth(domain, aicapability.OAuthAuthorization{ClientID: clientID, RedirectURI: query.Get("redirect_uri"), Resource: resource, State: query.Get("state"), Challenge: query.Get("code_challenge"), Scopes: strings.Fields(query.Get("scope"))})
 		if err != nil {
 			oauthFailure(err)
@@ -19087,9 +19331,11 @@ func (a *App) siteMCPRoute(w http.ResponseWriter, r *http.Request) bool {
 				oauthFailure(err)
 				return true
 			}
+			outcome = "demo_callback"
 			http.Redirect(w, r, callback, http.StatusSeeOther)
 			return true
 		}
+		outcome = "owner_approval_required"
 		httpsecurity.RedirectLocal(w, r, "/?ai_authorize="+url.QueryEscape(pairing.VerificationCode), http.StatusSeeOther)
 		return true
 	}
@@ -19122,11 +19368,13 @@ func (a *App) siteMCPRoute(w http.ResponseWriter, r *http.Request) bool {
 				return true
 			}
 		}
+		trace("register_client", "", "")
 		client, err := a.aiCapabilities.RegisterOAuthClient(domain, aicapability.OAuthClient{Name: registration.Name, RedirectURIs: registration.RedirectURIs})
 		if err != nil {
 			oauthFailure(err)
 			return true
 		}
+		outcome = "client_registered"
 		writeJSON(201, map[string]any{"client_id": client.ID, "client_name": client.Name, "redirect_uris": client.RedirectURIs, "token_endpoint_auth_method": "none", "grant_types": []string{"authorization_code", "refresh_token"}, "response_types": []string{"code"}})
 		return true
 	}
@@ -19135,11 +19383,13 @@ func (a *App) siteMCPRoute(w http.ResponseWriter, r *http.Request) bool {
 		return true
 	}
 	if endpoint == sitemcp.OAuthPath+"revoke" {
+		trace("revoke", "", "")
 		if err := a.aiCapabilities.RevokeOAuth(domain, r.PostForm.Get("client_id"), r.PostForm.Get("token")); err != nil {
 			oauthError(503, "temporarily_unavailable")
 			return true
 		}
 		w.WriteHeader(200)
+		outcome = "revoked"
 		return true
 	}
 	if endpoint != sitemcp.OAuthPath+"token" {
@@ -19147,6 +19397,11 @@ func (a *App) siteMCPRoute(w http.ResponseWriter, r *http.Request) bool {
 		return true
 	}
 	if r.PostForm.Get("resource") != resource {
+		reason := "resource_mismatch"
+		if r.PostForm.Get("resource") == "" {
+			reason = "resource_missing"
+		}
+		trace("token_target_rejected", "", reason)
 		oauthError(400, "invalid_target")
 		return true
 	}
@@ -19154,8 +19409,12 @@ func (a *App) siteMCPRoute(w http.ResponseWriter, r *http.Request) bool {
 	var err error
 	switch r.PostForm.Get("grant_type") {
 	case "authorization_code":
+		grant = "authorization_code"
+		trace("exchange_token", grant, "")
 		tokens, err = a.aiCapabilities.ExchangeOAuthCode(domain, r.PostForm.Get("client_id"), resource, r.PostForm.Get("redirect_uri"), r.PostForm.Get("code"), r.PostForm.Get("code_verifier"))
 	case "refresh_token":
+		grant = "refresh_token"
+		trace("exchange_token", grant, "")
 		tokens, err = a.aiCapabilities.RefreshOAuth(domain, r.PostForm.Get("client_id"), resource, r.PostForm.Get("refresh_token"))
 	default:
 		oauthError(400, "unsupported_grant_type")
@@ -19165,6 +19424,7 @@ func (a *App) siteMCPRoute(w http.ResponseWriter, r *http.Request) bool {
 		oauthFailure(err)
 		return true
 	}
+	outcome = "token_issued"
 	writeJSON(200, tokens)
 	return true
 }
@@ -19509,27 +19769,36 @@ func (a *App) aiProtocolEndpoint(w http.ResponseWriter, r *http.Request, domain 
 }
 
 func (a *App) aiPairingApproval(w http.ResponseWriter, r *http.Request) {
+	domain := a.siteDomain(r.Context(), r)
+	trace := a.mcpRequestTrace(w, r, domain, "owner_approval")
+	trace("start", "", "")
+	outcome := "approval_page"
+	defer func() { trace("finish", "", outcome) }()
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Content-Security-Policy", "frame-ancestors 'none'; form-action 'self'")
 	if r.Method != http.MethodGet && r.Method != http.MethodPost {
+		outcome = "method_not_allowed"
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 	if !a.isAdminRequest(r) {
+		outcome = "login_required"
 		httpsecurity.RedirectLocal(w, r, loginURLForRequest(r), http.StatusSeeOther)
 		return
 	}
-	domain := a.siteDomain(r.Context(), r)
 	owner, found := a.currentAdminEmailForDomain(r, domain)
 	if !found || a.aiCapabilities == nil {
+		outcome = "approval_unavailable"
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
 	verificationCode := strings.TrimSpace(r.URL.Query().Get("ai_authorize"))
+	trace("load_approval", "", "")
 	pairing, err := a.aiCapabilities.PairingForApproval(domain, verificationCode)
 	if err != nil {
+		outcome = "invalid_approval"
 		http.Error(w, "AI connection request expired or is invalid", http.StatusBadRequest)
 		return
 	}
@@ -19541,11 +19810,13 @@ func (a *App) aiPairingApproval(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPost {
 		r.Body = http.MaxBytesReader(w, r.Body, 8192)
 		if !sessionCSRFMutationAllowed(r) || !adminMutationSourceAllowed(r) {
+			outcome = "invalid_approval_source"
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
 		allow := r.FormValue("decision") == "allow"
 		if !allow && r.FormValue("decision") != "deny" {
+			outcome = "invalid_decision"
 			http.Error(w, "invalid decision", http.StatusBadRequest)
 			return
 		}
@@ -19555,19 +19826,24 @@ func (a *App) aiPairingApproval(w http.ResponseWriter, r *http.Request) {
 				scopes = append(scopes, scope)
 			}
 		}
+		trace("save_approval", "", "")
 		if err := a.aiCapabilities.DecidePairing(domain, owner, verificationCode, allow, scopes); err != nil {
+			outcome = "approval_failed"
 			http.Error(w, "cannot approve AI connection request", http.StatusBadRequest)
 			return
 		}
 		callback, callbackErr := a.aiCapabilities.OAuthApprovalRedirect(domain, verificationCode)
 		if callbackErr != nil {
+			outcome = "callback_failed"
 			http.Error(w, "AI authorization expired or is invalid", http.StatusBadRequest)
 			return
 		}
 		if callback != "" {
+			outcome = "callback_redirect"
 			http.Redirect(w, r, callback, http.StatusSeeOther)
 			return
 		}
+		outcome = "device_approval_saved"
 		httpsecurity.RedirectLocal(w, r, "/?ai_authorize="+url.QueryEscape(verificationCode), http.StatusSeeOther)
 		return
 	}
@@ -20739,6 +21015,46 @@ func (a *App) registrationForDelivery(r *http.Request, handle string) (EmailConf
 	return confirmation, err == nil
 }
 
+func liveMailDeliveryReport(ctx context.Context, database *sql.DB, record mailout.Record) (map[string]any, error) {
+	payload := map[string]any{"id": record.ID, "status": record.Status, "attempts": record.Attempts}
+	if !record.NextAttempt.IsZero() {
+		payload["next_attempt_at"] = record.NextAttempt.UTC().Format(time.RFC3339)
+	}
+	if record.Status == mailout.StatusFailed {
+		payload["error"] = "delivery failed; SMTP " + smtpStatusCodeFromError(errors.New(record.LastError))
+		switch record.LastError {
+		case mailout.ExpiredCode, mailout.ExpiredDelivery, mailout.AcceptanceUnknown:
+			payload["error"] = record.LastError
+		}
+	}
+	if record.Status == mailout.StatusSent {
+		payload["accepted_by"] = mailAcceptanceBoundary(record.Route)
+	}
+	if record.Status == mailout.StatusSent && record.Route == mailout.RouteRelay {
+		// The origin outbox ends at handoff. Only a synchronized event from the
+		// central installation can report the downstream SMTP outcome.
+		var stage, acceptedBy, smtpCode string
+		err := database.QueryRowContext(ctx, `SELECT stage,accepted_by,smtp_code FROM mail_monitor_events
+			WHERE installation_id='central-relay' AND message_id=? AND (stage IN ('failed','cancelled')
+			OR (stage='accepted' AND accepted_by IN ('recipient_smtp','smtp_relay'))) ORDER BY created_at DESC,id DESC LIMIT 1`, record.ID).Scan(&stage, &acceptedBy, &smtpCode)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			payload["status"] = "forwarding"
+		case err != nil:
+			return nil, err
+		case stage == "accepted":
+			payload["accepted_by"] = acceptedBy
+		default:
+			payload["status"] = stage
+			delete(payload, "accepted_by")
+			if stage == "failed" && smtpCode != "" {
+				payload["error"] = "SMTP " + smtpCode
+			}
+		}
+	}
+	return payload, nil
+}
+
 func (a *App) mailDeliveryWebSocket(w http.ResponseWriter, r *http.Request) {
 	currentEmail, isAdmin := a.currentAdminEmail(r)
 	proof := strings.TrimSpace(r.URL.Query().Get("login_challenge"))
@@ -20764,7 +21080,7 @@ func (a *App) mailDeliveryWebSocket(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	messageID := strings.TrimSpace(r.URL.Query().Get("id"))
-	var initialRecord mailout.Record
+	var payload map[string]any
 	err := a.withServerControlDatabaseRead(r.Context(), "mail-delivery-websocket", func(database *sql.DB) error {
 		if messageID == "latest" && expectedKind == "email_confirm" && proof != "" {
 			rows, queryErr := database.QueryContext(r.Context(), `SELECT message_id FROM mail_outbox WHERE recipient=? AND kind=? ORDER BY created_at DESC`, currentEmail, expectedKind)
@@ -20794,16 +21110,17 @@ func (a *App) mailDeliveryWebSocket(w http.ResponseWriter, r *http.Request) {
 				return sql.ErrNoRows
 			}
 		}
-		var found bool
-		var lookupErr error
-		initialRecord, found, lookupErr = mailout.ByID(r.Context(), database, messageID)
+		initialRecord, found, lookupErr := mailout.ByID(r.Context(), database, messageID)
 		if lookupErr != nil {
 			return lookupErr
 		}
-		if !found || !strings.EqualFold(strings.TrimSpace(initialRecord.Message.To), strings.TrimSpace(currentEmail)) || (proof != "" && (initialRecord.Kind != expectedKind || !strings.Contains(initialRecord.Message.Body, proof))) {
+		proofMatches := proof == "" || initialRecord.Kind == expectedKind && (strings.Contains(initialRecord.Message.Body, proof) ||
+			expectedKind == "account_login_code" && initialRecord.ID == accountLoginDeliveryID(proof))
+		if !found || !strings.EqualFold(strings.TrimSpace(initialRecord.Message.To), strings.TrimSpace(currentEmail)) || !proofMatches {
 			return sql.ErrNoRows
 		}
-		return nil
+		payload, lookupErr = liveMailDeliveryReport(r.Context(), database, initialRecord)
+		return lookupErr
 	})
 	if err != nil {
 		http.Error(w, "mail delivery status is unavailable", http.StatusNotFound)
@@ -20817,17 +21134,9 @@ func (a *App) mailDeliveryWebSocket(w http.ResponseWriter, r *http.Request) {
 	defer connection.WriteClose()
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
-	record := initialRecord
 	for {
-		payload := map[string]any{"id": record.ID, "status": record.Status, "attempts": record.Attempts}
-		if !record.NextAttempt.IsZero() {
-			payload["next_attempt_at"] = record.NextAttempt.UTC().Format(time.RFC3339)
-		}
-		if record.Status == mailout.StatusFailed {
-			payload["error"] = "delivery failed; SMTP " + smtpStatusCodeFromError(errors.New(record.LastError))
-		}
 		payloadJSON, _ := json.Marshal(payload)
-		if connection.WriteText(payloadJSON) != nil || record.Status == mailout.StatusSent || record.Status == mailout.StatusFailed {
+		if connection.WriteText(payloadJSON) != nil || payload["status"] == mailout.StatusSent || payload["status"] == mailout.StatusFailed || payload["status"] == mailout.StatusCancelled {
 			return
 		}
 		select {
@@ -20835,12 +21144,14 @@ func (a *App) mailDeliveryWebSocket(w http.ResponseWriter, r *http.Request) {
 			return
 		case <-ticker.C:
 			lookupErr := a.withServerControlDatabaseRead(r.Context(), "mail-delivery-websocket-refresh", func(database *sql.DB) error {
-				var found bool
-				var err error
-				record, found, err = mailout.ByID(r.Context(), database, messageID)
-				if err == nil && !found {
-					err = sql.ErrNoRows
+				record, found, err := mailout.ByID(r.Context(), database, messageID)
+				if err != nil {
+					return err
 				}
+				if !found {
+					return sql.ErrNoRows
+				}
+				payload, err = liveMailDeliveryReport(r.Context(), database, record)
 				return err
 			})
 			if lookupErr != nil {
@@ -22238,6 +22549,7 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 	ip := accountClientIP(r)
 	outcome := accountauth.Outcome{}
 	token := strings.TrimSpace(r.FormValue("login_challenge"))
+	resendCode := r.FormValue("login_resend") == "1"
 	totpChallenge := strings.TrimSpace(r.FormValue("totp_challenge"))
 	email := strings.TrimSpace(r.FormValue("email"))
 	pendingTOTPChallenge := ""
@@ -22245,6 +22557,20 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 	err := a.accountTransaction(r.Context(), func(transaction *sql.Tx) error {
 		var transactionErr error
 		switch {
+		case token != "" && resendCode:
+			now := time.Now()
+			var recipient, returnPath, language string
+			lookupErr := transaction.QueryRowContext(r.Context(), `SELECT email,return_path,language FROM account_login_codes WHERE token=? AND domain=? AND client_ip=? AND created_at>? AND attempts<5`,
+				token, domain, ip, now.Add(-accountauth.CodeTTL).Unix()).Scan(&recipient, &returnPath, &language)
+			if errors.Is(lookupErr, sql.ErrNoRows) {
+				outcome.Status = "invalid"
+				return nil
+			}
+			if lookupErr != nil {
+				return lookupErr
+			}
+			outcome, transactionErr = accountauth.Challenge(r.Context(), transaction, domain, recipient, ip, returnPath, language, now)
+			return transactionErr
 		case token != "":
 			outcome, transactionErr = accountauth.Verify(r.Context(), transaction, domain, token, r.FormValue("login_code"), ip, time.Now())
 			return transactionErr
@@ -22314,20 +22640,34 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 		if recipient == "" {
 			recipient = email
 		}
-		result := a.sendServiceEmailNow(r.Context(), r, "account_login_code", domain, recipient, outcome.Code, outcome.Language, link, "")
-		status := translationsForRequest(r)["auth_code_sent"]
+		result := a.sendServiceEmailNow(r.Context(), r, "account_login_code", domain, recipient, outcome.Code, outcome.Language, link, accountLoginDeliveryID(outcome.Token))
+		status := ""
 		if result.Err != nil {
 			status = translationsForRequest(r)["auth_delivery_failed"]
 		}
 		a.renderAccountCode(w, r, outcome.Token, recipient, status, result)
 	case "code_existing":
-		a.renderAccountCode(w, r, outcome.Token, outcome.Email, translationsForRequest(r)["auth_code_sent"])
+		status := ""
+		if resendCode {
+			status = translationsForRequest(r)["auth_send_limited"]
+		}
+		if a.durableMailTasks != nil {
+			a.renderAccountCode(w, r, outcome.Token, outcome.Email, status, emailDeliveryResult{
+				ID: accountLoginDeliveryID(outcome.Token), Message: mailout.Message{To: outcome.Email}, Pending: true,
+			})
+		} else {
+			a.renderAccountCode(w, r, outcome.Token, outcome.Email, firstNonEmpty(status, translationsForRequest(r)["auth_code_sent"]))
+		}
 	case "invalid_totp":
 		w.WriteHeader(http.StatusUnauthorized)
 		a.renderAccountTOTP(w, r, totpChallenge, translationsForRequest(r)["auth_totp_invalid"])
 	case "limited":
 		w.Header().Set("Retry-After", strconv.Itoa(int(accountauth.CodeSendCooldown/time.Second)))
 		w.WriteHeader(http.StatusTooManyRequests)
+		if resendCode && token != "" {
+			a.renderAccountCode(w, r, token, "", translationsForRequest(r)["auth_send_limited"])
+			return
+		}
 		a.renderLoginPage(w, r, "/", email, translationsForRequest(r)["auth_send_limited"], "warning", time.Time{}, false)
 	default:
 		if token != "" || hasQueryFlag(r, "email_login") || r.FormValue("password") == "" {
@@ -22605,6 +22945,13 @@ func (a *App) writeAtomicStorageFile(filename string, content []byte) error {
 		return err
 	}
 	return a.renameInsideStorage(temporary, filename)
+}
+
+func accountLoginDeliveryID(token string) string {
+	// The random challenge keys a separate public identifier for the outbox.
+	digest := hmac.New(sha256.New, []byte(token))
+	_, _ = digest.Write([]byte("sitebrush/account-login-mail/v1"))
+	return hex.EncodeToString(digest.Sum(nil)[:16])
 }
 
 func (a *App) renderAccountCode(w http.ResponseWriter, r *http.Request, token, email, status string, delivery ...emailDeliveryResult) {
@@ -39367,7 +39714,7 @@ func (a *App) sendServiceEmailNow(ctx context.Context, r *http.Request, codeKind
 	if err := a.mailInitiatorAllowed(ctx, message); err != nil {
 		return emailDeliveryResult{Message: message, Err: err}
 	}
-	if a.durableMailTasks != nil {
+	if a.durableMailTasks != nil || a.smtpSubmission.Address() != "" {
 		return a.sendEmailNow(ctx, message)
 	}
 	route := a.serviceMailRoute(ctx, domain, languageCode)
@@ -39523,10 +39870,18 @@ func (a *App) sendEmailNow(ctx context.Context, message mailout.Message) emailDe
 	if a.durableMailTasks != nil {
 		route := a.currentSystemMailRoute(ctx)
 		message.From = route.from
+		task := mailout.NewTask(message.Kind, route.route, message, mailExpirationForKind(message.Kind, time.Now().UTC()), nil)
+		if message.Kind == "account_login_code" {
+			if message.MonitorFlowID != "" {
+				task.ID = message.MonitorFlowID
+			}
+			err := a.submitDurableMailTask(ctx.Done(), task)
+			return emailDeliveryResult{ID: task.ID, Message: message, Route: route.route, Pending: err == nil, Err: err}
+		}
 		resultChannel := make(chan mailout.Result, 1)
 		observerDone := make(chan struct{})
 		defer close(observerDone)
-		task := mailout.NewTask(message.Kind, route.route, message, mailExpirationForKind(message.Kind, time.Now().UTC()), resultChannel)
+		task.Reply = resultChannel
 		task.Done = observerDone
 		if err := a.submitDurableMailTask(ctx.Done(), task); err != nil {
 			return emailDeliveryResult{ID: task.ID, Message: message, Route: route.route, Err: err}
@@ -39549,6 +39904,12 @@ func (a *App) sendEmailNow(ctx context.Context, message mailout.Message) emailDe
 		}
 	}
 	sender := a.defaultEmailSender()
+	route := mailout.RouteLocal
+	if a.externalMail && a.smtpSubmission.Address() != "" {
+		sender = a.smtpSubmission.Send
+		message.From = serviceMailRelayFromAddress("sitebrush.com")
+		route = mailout.RouteSubmission
+	}
 	sendCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	err := sender(sendCtx, message)
@@ -39557,8 +39918,8 @@ func (a *App) sendEmailNow(ctx context.Context, message mailout.Message) emailDe
 			diagnosticlog.SafeLogValue(message.To), diagnosticlog.SafeLogValue(emailAddressDomain(message.To)), fmt.Sprintf("type=%T smtp=%s", err, smtpStatusCodeFromError(err)))
 		return emailDeliveryResult{Message: message, Err: err}
 	}
-	log.Printf("email delivery accepted recipient=%q recipient_domain=%s accepted_by=recipient_smtp", diagnosticlog.SafeLogValue(message.To), diagnosticlog.SafeLogValue(emailAddressDomain(message.To)))
-	return emailDeliveryResult{Message: message, Route: mailout.RouteLocal}
+	log.Printf("email delivery accepted recipient=%q recipient_domain=%s accepted_by=%s", diagnosticlog.SafeLogValue(message.To), diagnosticlog.SafeLogValue(emailAddressDomain(message.To)), mailAcceptanceBoundary(route))
+	return emailDeliveryResult{Message: message, Route: route}
 }
 
 func (a *App) startDurableMailProcess(stop <-chan struct{}) chan mailout.Task {
@@ -39653,6 +40014,11 @@ func (a *App) runDurableMailProcess(stop <-chan struct{}, tasks <-chan mailout.T
 						return cancelErr
 					}
 					if cancelled {
+						if cancellation == "requested" && dueRecord.Route != mailout.RouteRelay {
+							if err := store.CompleteCommand(context.Background(), dueRecord.Message.OriginInstallationID, dueRecord.ID, "cancelled"); err != nil {
+								return err
+							}
+						}
 						return appendMailMonitorTask(context.Background(), database, dueRecord.Task, "cancelled", dueRecord.Attempts, "", nil)
 					}
 					return nil
@@ -39673,74 +40039,10 @@ func (a *App) runDurableMailProcess(stop <-chan struct{}, tasks <-chan mailout.T
 
 			activeDeliveries++
 			go func(record mailout.Record) {
-				transportReports := make(chan string, 16)
-				smtpReports := make(chan mailout.SMTPReport, 1)
-				record.Message.Reports = smtpReports
-				finished := make(chan error, 1)
-				completion := mailDeliveryCompletion{record: record}
-				checkErr := a.checkMailRecipient(stop, record.Message, false)
-				completion.recipientCheckFailed = checkErr != nil
-				go func() {
-					if checkErr != nil {
-						finished <- checkErr
-						return
-					}
-					if err := a.withMailOutboxTransaction(context.Background(), "mail-outbox-attempt", func(database *sql.Tx) error {
-						return appendMailMonitorTask(context.Background(), database, record.Task, "attempt", record.Attempts+1, "", nil)
-					}); err != nil {
-						finished <- err
-						return
-					}
-					finished <- a.deliverMailRecord(stop, record, transportReports)
-				}()
-				for {
-					select {
-					case <-stop:
-						return
-					case details := <-transportReports:
-						completion.transport = details
-					case completion.err = <-finished:
-						for draining := true; draining; {
-							select {
-							case details := <-transportReports:
-								completion.transport = details
-							default:
-								draining = false
-							}
-						}
-						var smtpReport mailout.SMTPReport
-						select {
-						case report := <-smtpReports:
-							smtpReport = report
-							failure := report.Failure
-							var recipientError mailout.RecipientRouteError
-							if errors.As(completion.err, &recipientError) {
-								failure = recipientError.Reason
-							}
-							completion.diagnostic = (mailmonitor.Diagnostic{SMTPServer: report.Server, SMTPCode: report.Code, SMTPStage: report.Stage, SMTPReply: report.Reply, Failure: failure}).String()
-							if details := report.TransportDetails(); details != "" {
-								completion.transport = details
-							}
-						default:
-						}
-						if record.Route == mailout.RouteLocal && smtpReport.Stage != "" {
-							domain := emailAddressDomain(record.Message.To)
-							var refusal mailout.RecipientRouteError
-							if errors.As(completion.err, &refusal) && refusal.Reason == mailout.RecipientConnectionRefused {
-								a.recordMailHealth("mail-recipient-port-"+domain, "mail-recipient", domain+" · "+refusal.Reason+" · "+smtpReport.Server, true)
-							} else if completion.err == nil {
-								a.recordMailHealth("mail-recipient-port-"+domain, "mail-recipient", domain, false)
-							}
-							if smtpReport.Code != "" || completion.err == nil {
-								a.recordGmailDelivery(record.Message, smtpReport, completion.err)
-							}
-						}
-						select {
-						case completions <- completion:
-						case <-stop:
-						}
-						return
-					}
+				completion := a.attemptMailDelivery(stop, record)
+				select {
+				case completions <- completion:
+				case <-stop:
 				}
 			}(dueRecord)
 		}
@@ -39836,12 +40138,49 @@ func (a *App) runDurableMailProcess(stop <-chan struct{}, tasks <-chan mailout.T
 			activeDeliveries--
 			now := time.Now().UTC()
 			attempts := completion.record.Attempts
-			if !completion.recipientCheckFailed {
+			if completion.attempted {
 				attempts++
 			}
 			result := mailout.Result{ID: completion.record.ID, Attempts: attempts}
+			nextAttempt := now.Add(mailout.RetryDelayWithJitter(max(1, attempts)))
+			if completion.recipientCheckFailed {
+				nextAttempt = now.Add(time.Minute)
+			}
 			terminal := false
 			writeErr := a.withMailOutboxTransaction(context.Background(), "mail-outbox-complete", func(database *sql.Tx) error {
+				if completion.record.Route != mailout.RouteRelay {
+					store := mailmonitor.Store{DB: database}
+					origin := firstNonEmpty(completion.record.Message.OriginInstallationID, completion.record.InstallationID, "local")
+					cancelStatus, err := store.CancelStatus(context.Background(), origin, result.ID)
+					if err != nil {
+						return err
+					}
+					if cancelStatus == "requested" {
+						if completion.err != nil && !errors.Is(completion.err, mailout.ErrAcceptanceUnknown) {
+							terminal, result.Status = true, mailout.StatusCancelled
+							if err := mailout.CancelSending(context.Background(), database, result.ID, attempts); err != nil {
+								return err
+							}
+							if err := store.CompleteCommand(context.Background(), origin, result.ID, "cancelled"); err != nil {
+								return err
+							}
+							return appendMailMonitorTask(context.Background(), database, completion.record.Task, "cancelled", attempts, "", nil)
+						}
+						if err := store.CompleteCommand(context.Background(), origin, result.ID, "too_late"); err != nil {
+							return err
+						}
+						if err := appendMailMonitorTask(context.Background(), database, completion.record.Task, "cancel_too_late", attempts, "", nil); err != nil {
+							return err
+						}
+					}
+				}
+				if completion.err != nil && !mailout.IsPermanentFailure(completion.err) && !nextAttempt.Before(completion.record.ExpiresAt) {
+					if err := appendMailMonitorTask(context.Background(), database, completion.record.Task, "attempt_failed", attempts, "", completion.err, completion.transport, completion.diagnostic); err != nil {
+						return err
+					}
+					completion.err = expiredMail(completion.record.Kind)
+					completion.diagnostic = ""
+				}
 				switch {
 				case completion.err == nil:
 					terminal = true
@@ -39855,7 +40194,7 @@ func (a *App) runDurableMailProcess(stop <-chan struct{}, tasks <-chan mailout.T
 						}
 					}
 					return appendMailMonitorTask(context.Background(), database, completion.record.Task, "accepted", attempts, mailAcceptanceBoundary(completion.record.Route), completion.err, completion.transport, completion.diagnostic)
-				case mailout.IsPermanentFailure(completion.err), !now.Before(completion.record.ExpiresAt):
+				case mailout.IsPermanentFailure(completion.err):
 					terminal = true
 					result.Status = mailout.StatusFailed
 					result.Err = completion.err
@@ -39870,13 +40209,7 @@ func (a *App) runDurableMailProcess(stop <-chan struct{}, tasks <-chan mailout.T
 					return appendMailMonitorTask(context.Background(), database, completion.record.Task, "failed", attempts, "", completion.err, completion.transport, completion.diagnostic)
 				default:
 					result.Status = mailout.StatusPending
-					result.NextAttempt = now.Add(mailout.RetryDelayWithJitter(max(1, attempts)))
-					if completion.recipientCheckFailed {
-						result.NextAttempt = now.Add(time.Minute)
-					}
-					if result.NextAttempt.After(completion.record.ExpiresAt) {
-						result.NextAttempt = completion.record.ExpiresAt
-					}
+					result.NextAttempt = nextAttempt
 					if err := mailout.MarkPending(context.Background(), database, completion.record.ID, attempts, result.NextAttempt, safeMailDeliveryError(completion.err)); err != nil {
 						return err
 					}
@@ -39897,30 +40230,15 @@ func (a *App) runDurableMailProcess(stop <-chan struct{}, tasks <-chan mailout.T
 						diagnosticlog.SafeLogValue(completion.record.Message.To),
 						diagnosticlog.SafeLogValue(emailAddressDomain(completion.record.Message.To)),
 						mailAcceptanceBoundary(completion.record.Route), diagnosticlog.SafeLogValue(completion.transport))
-				} else {
+				} else if result.Status == mailout.StatusFailed {
 					a.reportHostingSnapshotAsync(context.Background())
 					a.logMailSummary(completion.record, "failed", completion.transport, completion.err)
-					mailDiagnosticLog("MAIL failed id=%s kind=%s route=%s attempts=%d recipient=%q recipient_domain=%s error=%s %s",
-						diagnosticlog.SafeLogValue(completion.record.ID),
-						diagnosticlog.SafeLogValue(completion.record.Kind),
-						diagnosticlog.SafeLogValue(completion.record.Route),
-						attempts,
-						diagnosticlog.SafeLogValue(completion.record.Message.To),
-						diagnosticlog.SafeLogValue(emailAddressDomain(completion.record.Message.To)),
-						fmt.Sprintf("type=%T smtp=%s", completion.err, smtpStatusCodeFromError(completion.err)), diagnosticlog.SafeLogValue(completion.transport))
+					logMailDeliveryFailure(completion, result)
 				}
 				notifyTerminal(result)
 			} else {
 				a.reportHostingSnapshotAsync(context.Background())
-				mailDiagnosticLog("MAIL retry scheduled id=%s kind=%s route=%s attempts=%d recipient=%q recipient_domain=%s next_attempt_at=%s error=%s %s",
-					diagnosticlog.SafeLogValue(completion.record.ID),
-					diagnosticlog.SafeLogValue(completion.record.Kind),
-					diagnosticlog.SafeLogValue(completion.record.Route),
-					attempts,
-					diagnosticlog.SafeLogValue(completion.record.Message.To),
-					diagnosticlog.SafeLogValue(emailAddressDomain(completion.record.Message.To)),
-					result.NextAttempt.Format(time.RFC3339),
-					fmt.Sprintf("type=%T smtp=%s", completion.err, smtpStatusCodeFromError(completion.err)), diagnosticlog.SafeLogValue(completion.transport))
+				logMailDeliveryFailure(completion, result)
 			}
 			startDueDeliveries()
 		case <-ticker.C:
@@ -39959,6 +40277,108 @@ func (a *App) runDurableMailProcess(stop <-chan struct{}, tasks <-chan mailout.T
 			})
 		}
 	}
+}
+
+func (a *App) attemptMailDelivery(stop <-chan struct{}, record mailout.Record) mailDeliveryCompletion {
+	result := mailDeliveryCompletion{record: record}
+	if !time.Now().Before(record.ExpiresAt) {
+		result.err = expiredMail(record.Kind)
+		return result
+	}
+	result.err = a.checkMailRecipient(stop, record.Message, false)
+	result.recipientCheckFailed = result.err != nil
+	if result.err != nil {
+		return result
+	}
+	result.err = a.withMailOutboxTransaction(context.Background(), "mail-outbox-attempt", func(database *sql.Tx) error {
+		if !time.Now().Before(record.ExpiresAt) {
+			return expiredMail(record.Kind)
+		}
+		if record.Route != mailout.RouteRelay {
+			origin := firstNonEmpty(record.Message.OriginInstallationID, record.InstallationID, "local")
+			status, err := (mailmonitor.Store{DB: database}).CancelStatus(context.Background(), origin, record.ID)
+			if err != nil {
+				return err
+			}
+			if status == "requested" {
+				return mailout.PermanentError{Err: errors.New("mail delivery cancelled")}
+			}
+		}
+		return appendMailMonitorTask(context.Background(), database, record.Task, "attempt", record.Attempts+1, "", nil)
+	})
+	if result.err != nil {
+		return result
+	}
+	result.attempted = true
+	transportReports := make(chan string, 16)
+	smtpReports := make(chan mailout.SMTPReport, 1)
+	messageRecord := record
+	messageRecord.Message.Reports = smtpReports
+	result.err = a.deliverMailRecord(stop, messageRecord, transportReports)
+	for len(transportReports) > 0 {
+		result.transport = <-transportReports
+	}
+	select {
+	case report := <-smtpReports:
+		failure := report.Failure
+		var recipientError mailout.RecipientRouteError
+		if errors.As(result.err, &recipientError) && failure == "" {
+			failure = recipientError.Reason
+		}
+		result.diagnostic = (mailmonitor.Diagnostic{SMTPServer: report.Server, SMTPCode: report.Code, SMTPStage: report.Stage, SMTPReply: report.Reply, Failure: failure}).String()
+		if details := report.TransportDetails(); details != "" {
+			result.transport = details
+		}
+		if record.Route == mailout.RouteLocal {
+			if result.err != nil && report.Stage == "connect" {
+				a.requestSMTPEgress(report.Source)
+			}
+			domain := emailAddressDomain(record.Message.To)
+			if recipientError.Reason == mailout.RecipientConnectionRefused {
+				a.recordMailHealth("mail-recipient-port-"+domain, "mail-recipient", domain+" · "+recipientError.Reason+" · "+report.Server, true)
+			} else if result.err == nil {
+				a.recordMailHealth("mail-recipient-port-"+domain, "mail-recipient", domain, false)
+			}
+			if report.Code != "" || result.err == nil {
+				a.recordGmailDelivery(record.Message, report, result.err)
+			}
+		}
+	default:
+	}
+	return result
+}
+
+func (a *App) requestSMTPEgress(rawSource string) {
+	source, err := netip.ParseAddr(rawSource)
+	if err != nil {
+		return
+	}
+	select {
+	case a.smtpEgress <- smtpEgressRequest{source: source.Unmap()}:
+	default:
+	}
+}
+
+func expiredMail(kind string) error {
+	switch kind {
+	case "account_login_code", "login_code", "password_change_code":
+		return mailout.PermanentError{Err: errors.New(mailout.ExpiredCode)}
+	default:
+		return mailout.PermanentError{Err: errors.New(mailout.ExpiredDelivery)}
+	}
+}
+
+func logMailDeliveryFailure(completion mailDeliveryCompletion, result mailout.Result) {
+	diagnostic := (mailmonitor.Event{Detail: completion.diagnostic}).Diagnostic()
+	nextAttempt := ""
+	if !result.NextAttempt.IsZero() {
+		nextAttempt = result.NextAttempt.Format(time.RFC3339)
+	}
+	log.Printf("MAIL status=%s id=%s kind=%s route=%s attempts=%d stage=%s smtp=%s reason=%q next_attempt_at=%q %s",
+		result.Status, diagnosticlog.SafeLogValue(result.ID), diagnosticlog.SafeLogValue(completion.record.Kind),
+		diagnosticlog.SafeLogValue(completion.record.Route), result.Attempts, diagnostic.SMTPStage, diagnostic.SMTPCode,
+		firstNonEmpty(diagnostic.SMTPReply, diagnostic.Failure, mailDeliveryFailure(completion.err)), nextAttempt,
+		diagnosticlog.SafeLogValue(completion.transport))
 }
 
 func (a *App) checkMailRecipient(stop <-chan struct{}, message mailout.Message, newMail bool) error {
@@ -40040,10 +40460,14 @@ func (a *App) submitDurableMailTask(stop <-chan struct{}, task mailout.Task) err
 }
 
 func mailAcceptanceBoundary(route string) string {
-	if route == mailout.RouteRelay {
+	switch route {
+	case mailout.RouteRelay:
 		return "central_relay"
+	case mailout.RouteSubmission:
+		return "smtp_relay"
+	default:
+		return "recipient_smtp"
 	}
-	return "recipient_smtp"
 }
 
 func mailMonitorDomainForMessage(message mailout.Message) string {
@@ -40152,7 +40576,7 @@ func appendMailMonitorTask(ctx context.Context, database mailmonitor.Database, t
 	if err := store.Append(ctx, event); err != nil {
 		return err
 	}
-	if stage == "queued" && task.InstallationID != "" && task.Route == mailout.RouteLocal {
+	if stage == "queued" && task.InstallationID != "" && task.Route != mailout.RouteRelay {
 		event.Stage = "relay_accepted"
 		event.AcceptedBy = "central_relay"
 		if err := store.Append(ctx, event); err != nil {
@@ -40290,9 +40714,13 @@ func (a *App) deliverMailRecord(stop <-chan struct{}, record mailout.Record, tra
 	}
 
 	if !time.Now().UTC().Before(record.ExpiresAt) {
-		return mailout.PermanentError{Err: errors.New("mail delivery expired")}
+		return expiredMail(record.Kind)
 	}
-	deliveryContext, cancel := context.WithTimeout(context.Background(), 50*time.Second)
+	deadline := time.Now().Add(50 * time.Second)
+	if record.ExpiresAt.Before(deadline) {
+		deadline = record.ExpiresAt
+	}
+	deliveryContext, cancel := context.WithDeadline(context.Background(), deadline)
 	defer cancel()
 	go func() {
 		select {
@@ -40316,6 +40744,13 @@ func (a *App) deliverMailRecord(stop <-chan struct{}, record mailout.Record, tra
 	}
 	if record.Route == mailout.RouteRelay {
 		return a.sendMailoutTaskThroughNetChan(deliveryContext, record, transportReports...)
+	}
+	if record.Route == mailout.RouteSubmission {
+		if !a.externalMail {
+			return errExternalMailDisabled
+		}
+		reportMailTransport(transportReports, "transport=smtp_submission")
+		return a.smtpSubmission.Send(deliveryContext, record.Message)
 	}
 	reportMailTransport(transportReports, "transport=smtp")
 	return a.defaultEmailSender(transportReports...)(deliveryContext, record.Message)
@@ -40442,6 +40877,9 @@ func (a *App) startSystemMailRouteProcess(stop <-chan struct{}) chan systemMailR
 }
 
 func (a *App) currentSystemMailRoute(ctx context.Context) systemMailRouteSnapshot {
+	if a.externalMail && a.smtpSubmission.Address() != "" {
+		return systemMailRouteSnapshot{route: mailout.RouteSubmission, domain: "sitebrush.com", from: serviceMailRelayFromAddress("sitebrush.com"), checkedAt: time.Now().UTC()}
+	}
 	if a.mailRouting == nil {
 		return a.inspectSystemMailRoute(nil)
 	}
@@ -44541,10 +44979,19 @@ func (a *App) deliverAcceptedServiceMail(ctx context.Context, request serviceMai
 		metadata.OriginInstallationID = request.InstallationID
 		message.SetMetadata(metadata)
 	}
+	route := mailout.RouteLocal
+	if a.externalMail && a.smtpSubmission.Address() != "" {
+		route = mailout.RouteSubmission
+		message.From = serviceMailRelayFromAddress("sitebrush.com")
+	}
 	if a.durableMailTasks == nil {
 		sendContext, cancel := context.WithTimeout(ctx, 45*time.Second)
 		defer cancel()
-		return emailDeliveryResult{ID: request.MessageID, Message: message, Err: a.defaultEmailSender()(sendContext, message)}
+		sender := a.defaultEmailSender()
+		if route == mailout.RouteSubmission {
+			sender = a.smtpSubmission.Send
+		}
+		return emailDeliveryResult{ID: request.MessageID, Message: message, Route: route, Err: sender(sendContext, message)}
 	}
 	expiresAt, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(request.ExpiresAt))
 	if err != nil {
@@ -44557,7 +45004,7 @@ func (a *App) deliverAcceptedServiceMail(ctx context.Context, request serviceMai
 		ID:             strings.TrimSpace(request.MessageID),
 		InstallationID: strings.TrimSpace(request.InstallationID),
 		Kind:           strings.TrimSpace(request.CodeKind),
-		Route:          mailout.RouteLocal,
+		Route:          route,
 		Message:        message,
 		CreatedAt:      time.Now().UTC(),
 		ExpiresAt:      expiresAt.UTC(),
@@ -44945,6 +45392,13 @@ func safeMailDeliveryError(err error) error {
 	if err == nil {
 		return nil
 	}
+	switch err.Error() {
+	case mailout.ExpiredCode, mailout.ExpiredDelivery:
+		return err
+	}
+	if errors.Is(err, mailout.ErrAcceptanceUnknown) {
+		return mailout.ErrAcceptanceUnknown
+	}
 	var recipientError mailout.RecipientRouteError
 	if errors.As(err, &recipientError) {
 		switch recipientError.Reason {
@@ -44956,6 +45410,15 @@ func safeMailDeliveryError(err error) error {
 }
 
 func mailDeliveryFailure(err error) string {
+	if err != nil {
+		switch err.Error() {
+		case mailout.ExpiredCode, mailout.ExpiredDelivery:
+			return err.Error()
+		}
+	}
+	if report := mailout.SMTPFailure(err); report.Stage != "" {
+		return firstNonEmpty(report.Reply, report.Failure, "Delivery failed")
+	}
 	var recipientError mailout.RecipientRouteError
 	if errors.As(err, &recipientError) {
 		return recipientError.Reason
@@ -45036,6 +45499,10 @@ func profileEmailDeliveryViewForResult(translations map[string]string, result em
 			view.Summary = translationOrDefault(translations, "recover_status_relay_accepted", "The central mail relay accepted the recovery email. Final delivery is not yet confirmed; check the inbox and spam folder.")
 			view.Description = view.Summary
 			view.Log += "\naccepted_by=central_relay"
+		} else if result.Route == mailout.RouteSubmission {
+			view.Summary = translationOrDefault(translations, "mail_monitor_stage_smtp_relay_accepted", "Accepted by SMTP relay")
+			view.Description = view.Summary
+			view.Log += "\naccepted_by=smtp_relay"
 		}
 		if strings.TrimSpace(result.Warning) != "" {
 			view.Kind = "warning"
@@ -64927,6 +65394,9 @@ func cancelStoredMail(ctx context.Context, database *sql.Tx, origin, messageID s
 		}
 		return "requested", nil
 	}
+	if record.Status == mailout.StatusSending {
+		return "requested", appendMailMonitorTask(ctx, database, record.Task, "cancel_requested", record.Attempts, "", nil)
+	}
 	cancelled, err := mailout.Cancel(ctx, database, messageID)
 	if err != nil {
 		return "", err
@@ -66851,7 +67321,7 @@ func mcpAIAction(operation string) string {
 
 // Certificate selection is shared by the real listener and connection benchmarks.
 func (a *App) publicTLSConfig(fallback *tls.Certificate, observe func(string)) *tls.Config {
-	return &tls.Config{MinVersion: tls.VersionTLS12, ClientAuth: tls.RequestClientCert, GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+	return withConnectorClientCertificates(&tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 		if a.requestTimings != nil {
 			started := time.Now()
 			defer func() { a.requestTimings.Record(requesttiming.Certificate, time.Since(started)) }()
@@ -66861,7 +67331,7 @@ func (a *App) publicTLSConfig(fallback *tls.Certificate, observe func(string)) *
 		}
 		observe(normalizeDomainName(hello.ServerName))
 		return fallback, nil
-	}}
+	}})
 }
 
 func startPublicSiteBoundary(ctx context.Context, storagePath string, config serverRunConfig) (*publicsite.Front, func(), string, error) {

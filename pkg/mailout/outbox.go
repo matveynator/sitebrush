@@ -20,13 +20,16 @@ const (
 	StatusFailed    = "failed"
 	StatusCancelled = "cancelled"
 
-	RouteLocal = "local"
-	RouteRelay = "relay"
+	RouteLocal      = "local"
+	RouteRelay      = "relay"
+	RouteSubmission = "submission"
 )
 
 const (
 	DefaultRetention  = 7 * 24 * time.Hour
 	TerminalRetention = 30 * 24 * time.Hour
+	ExpiredDelivery   = "Mail delivery expired"
+	ExpiredCode       = "Email code expired"
 )
 
 // Task transfers responsibility for one durable delivery to the mail process.
@@ -163,7 +166,7 @@ func NormalizeTask(task Task) (Task, error) {
 	if task.Kind == "" {
 		task.Kind = "system"
 	}
-	if task.Route != RouteLocal && task.Route != RouteRelay {
+	if task.Route != RouteLocal && task.Route != RouteRelay && task.Route != RouteSubmission {
 		return Task{}, fmt.Errorf("unknown mail route %q", task.Route)
 	}
 	if err := ValidateRecipient(task.Message.To); err != nil {
@@ -270,6 +273,12 @@ func Cancel(ctx context.Context, database Database, messageID string) (bool, err
 	}
 	count, err := result.RowsAffected()
 	return count == 1, err
+}
+
+// CancelSending is used after a delivery worker has returned without acceptance.
+func CancelSending(ctx context.Context, database Database, messageID string, attempts int) error {
+	_, err := database.ExecContext(ctx, `UPDATE mail_outbox SET status='cancelled',attempts=?,body='',html_body='',next_attempt_at='',last_error='cancelled by administrator' WHERE message_id=? AND status='sending'`, attempts, messageID)
+	return err
 }
 
 func MarkPending(ctx context.Context, database Database, messageID string, attempts int, nextAttempt time.Time, deliveryError error) error {
