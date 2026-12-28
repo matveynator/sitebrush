@@ -83,12 +83,12 @@ One Binary
 
 **Linux, macOS, FreeBSD, OpenBSD** (as root):
 ```sh
-curl -fsSL https://sitebrush.com | sh
+curl https://sitebrush.com/install.sh | sh
 ```
 
 **Windows** (PowerShell as Administrator):
 ```powershell
-irm https://sitebrush.com | iex
+irm https://sitebrush.com/windows.ps1 | iex
 ```
 
 ### Quick start
