@@ -41696,6 +41696,67 @@ func TestScopedPageLinksIndependentRecipients(t *testing.T) {
 	}
 	read("/p/scan.pdf", "", nil, 401)
 	read("/document.pdf", "", nil, 401)
+	t.Run("unlock attachment alias", func(t *testing.T) {
+		const alias = "/document.pdf"
+		unlock := func(password string) *httptest.ResponseRecorder {
+			form := url.Values{"password": {password}}
+			request := httptest.NewRequest(http.MethodPost, "https://"+domain+alias+"?page_password_unlock", strings.NewReader(form.Encode()))
+			request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			response := httptest.NewRecorder()
+			app.route(response, request)
+			return response
+		}
+		if response := unlock("another password"); response.Code != http.StatusUnauthorized || len(response.Result().Cookies()) != 0 {
+			t.Fatalf("neighbor password: status %d, cookies %d", response.Code, len(response.Result().Cookies()))
+		}
+		response := unlock("sample")
+		cookies := response.Result().Cookies()
+		if response.Code != http.StatusFound || response.Header().Get("Location") != alias || len(cookies) != 1 {
+			t.Fatalf("unlock: status %d, location %q, cookies %d", response.Code, response.Header().Get("Location"), len(cookies))
+		}
+		request := httptest.NewRequest(http.MethodGet, "https://"+domain+alias, nil)
+		request.AddCookie(cookies[0])
+		attachment := httptest.NewRecorder()
+		if !app.servePublicPublished(attachment, request, false) || attachment.Code != http.StatusOK || attachment.Body.String() != "linked scan" {
+			t.Fatalf("attachment after unlock: status %d", attachment.Code)
+		}
+	})
+	t.Run("download requires page and file credentials", func(t *testing.T) {
+		const name = "report.pdf"
+		if _, err := db.Exec(`INSERT INTO resource_page_uses(domain,file_name,original_uri,page_path) VALUES(?,?,?,?)`, domain, name, "", patient); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`INSERT INTO file_access_rules(domain,file_name,access_mode,token,expires_at) VALUES(?,?,'token','download','')`, domain, name); err != nil {
+			t.Fatal(err)
+		}
+		if err := app.writeFileInsideStorage(filepath.Join(app.domainFilesDirForDomain(domain), name), []byte("report"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		for _, test := range []struct {
+			method, query string
+			cookie        *http.Cookie
+			want          int
+		}{
+			{http.MethodGet, "?token=download", doctorSession, 200},
+			{http.MethodHead, "?token=download", doctorSession, 200},
+			{http.MethodGet, "?token=download", nil, 401},
+			{http.MethodGet, "?token=wrong", doctorSession, 403},
+			{http.MethodGet, "", doctorSession, 403},
+			{http.MethodPost, "?token=download", doctorSession, 401},
+			{http.MethodGet, "?token=download&edit", doctorSession, 401},
+		} {
+			request := httptest.NewRequest(test.method, "https://"+domain+"/p/"+name+test.query, nil)
+			request = request.WithContext(contextWithDomain(request.Context(), domain))
+			if test.cookie != nil {
+				request.AddCookie(test.cookie)
+			}
+			response := httptest.NewRecorder()
+			app.servePublicAsset(response, request)
+			if response.Code != test.want || test.want == 200 && test.method == http.MethodGet && response.Body.String() != "report" {
+				t.Errorf("%s %s with cookie=%t: status %d, want %d", test.method, test.query, test.cookie != nil, response.Code, test.want)
+			}
+		}
+	})
 	read(patient, agent, nil, 200)
 	_, grant, err := app.lookupPageLink(domain, doctor, false)
 	if err != nil {

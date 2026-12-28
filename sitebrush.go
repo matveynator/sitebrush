@@ -50864,10 +50864,10 @@ ON CONFLICT(domain,file_name) DO UPDATE SET access_mode=excluded.access_mode,tok
 	return err
 }
 
-func (a *App) requireLinkedFileAccess(w http.ResponseWriter, r *http.Request, rules []PagePasswordRule) bool {
+func (a *App) requireLinkedFileAccess(w http.ResponseWriter, r *http.Request, rules []PagePasswordRule, tokenDownload bool) bool {
 	w.Header().Set("Cache-Control", "private, no-store")
 	for _, rule := range rules {
-		if a.pagePasswordSessionValid(r, rule) {
+		if a.pageReadSessionValid(r, rule, tokenDownload) {
 			return true
 		}
 	}
@@ -50953,7 +50953,7 @@ func (a *App) serveAssetFile(w http.ResponseWriter, r *http.Request, domain, fil
 			http.Error(w, "file policy unavailable", 503)
 			return
 		}
-		if len(linked) > 0 && !a.isAdminRequest(r) && !a.requireLinkedFileAccess(w, r, linked) {
+		if len(linked) > 0 && !a.isAdminRequest(r) && !a.requireLinkedFileAccess(w, r, linked, rule.AccessMode == "token") {
 			return
 		}
 	}
@@ -51708,22 +51708,22 @@ func (a *App) exchangePageLink(w http.ResponseWriter, r *http.Request) {
 	httpsecurity.RedirectLocal(w, r, r.URL.EscapedPath(), http.StatusSeeOther)
 }
 
-func (a *App) pageLinkPathVisible(r *http.Request, rule PagePasswordRule, pathname string) bool {
+func (a *App) pageLinkPathVisible(r *http.Request, domain string, rule PagePasswordRule, pathname string) bool {
 	if a.publicCatalog == nil {
-		required, ok := a.pagePasswordRuleFromPrefixFile(rule.Domain, pathname)
+		required, ok := a.pagePasswordRuleFromPrefixFile(domain, pathname)
 		return !ok || required == rule
 	}
-	decision := a.publicCatalog.LookupRequest(publicsite.Lookup{Host: rule.Domain, Path: cleanPath(pathname), File: publicAssetFileNameFromPath(pathname, rule.Domain)}, r.Context().Done())
+	decision := a.publicCatalog.LookupRequest(publicsite.Lookup{Host: domain, Path: cleanPath(pathname), File: publicAssetFileNameFromPath(pathname, domain)}, r.Context().Done())
 	return decision.Found && !decision.Hidden && !decision.PageHidden && (decision.Password.Path == "" || decision.Password == rule) && (len(decision.LinkedFileRules) == 0 || slices.Contains(decision.LinkedFileRules, rule))
 }
 
-func (a *App) writeLinkNavigation(w io.Writer, src io.Reader, r *http.Request, rule PagePasswordRule, pagePath string) error {
+func (a *App) writeLinkNavigation(w io.Writer, src io.Reader, r *http.Request, domain string, rule PagePasswordRule, pagePath string) error {
 	address := url.URL{Scheme: requestScheme(r), Host: r.Host, Path: pagePath}
 	visible := func(destination *url.URL) bool {
-		if !strings.EqualFold(destination.Hostname(), address.Hostname()) && !strings.EqualFold(destination.Hostname(), rule.Domain) {
+		if !strings.EqualFold(destination.Hostname(), address.Hostname()) && !strings.EqualFold(destination.Hostname(), domain) {
 			return true
 		}
-		return a.pageLinkPathVisible(r, rule, destination.Path)
+		return a.pageLinkPathVisible(r, domain, rule, destination.Path)
 	}
 	return dirprotect.WriteNavigation(w, src, address, visible)
 }
@@ -51770,7 +51770,7 @@ func (a *App) readLinkedPage(r *http.Request, domain, path string) sitemcp.Resul
 	}
 	a.observePageLink(r, domain, link.ID)
 	var filtered strings.Builder
-	if err := a.writeLinkNavigation(&filtered, bytes.NewReader(body), r, rule, path); err != nil {
+	if err := a.writeLinkNavigation(&filtered, bytes.NewReader(body), r, domain, rule, path); err != nil {
 		return sitemcp.Result{Status: 503}
 	}
 	return sitemcp.Result{Status: 200, Payload: map[string]string{"path": path, "html": filtered.String()}}
@@ -52210,6 +52210,13 @@ func (a *App) pagePasswordAction(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) pagePasswordUnlock(w http.ResponseWriter, r *http.Request, domain, pagePath string) {
+	// Match the published alias's attachment check before its own path protection.
+	decision := a.publicRequestDecision(r)
+	if decision.ResourceFile != "" && len(decision.LinkedFileRules) > 0 {
+		if !a.requireLinkedFileAccess(w, r, decision.LinkedFileRules, false) {
+			return
+		}
+	}
 	rule, found := a.pagePasswordRuleFromPrefixFile(domain, pagePath)
 	if !found {
 		rule, found = a.pagePasswordRuleForPath(r.Context(), domain, pagePath)
@@ -52285,7 +52292,11 @@ func (a *App) requirePagePassword(w http.ResponseWriter, r *http.Request, domain
 }
 
 func (a *App) pagePasswordSessionValid(r *http.Request, rule PagePasswordRule) bool {
-	if hasPageLinkCredential(r, rule) && publicOrdinaryRequest(r) && a.pageLinkReadAllowed(r, rule) {
+	return a.pageReadSessionValid(r, rule, false)
+}
+
+func (a *App) pageReadSessionValid(r *http.Request, rule PagePasswordRule, tokenDownload bool) bool {
+	if hasPageLinkCredential(r, rule) && publicReadRequest(r, tokenDownload) && a.pageLinkReadAllowed(r, rule) {
 		return true
 	}
 	rule.Domain = normalizeDomainName(rule.Domain)
@@ -52847,14 +52858,7 @@ func siteCopyMenuConfigJSON(pagePath string, translations map[string]string) str
 }
 
 func siteCopyMenuConfigByteList(pagePath string, translations map[string]string) string {
-	// Decimal byte literals contain only digits and commas, so translated text can
-	// never cross the JavaScript syntax boundary. The browser decodes the bytes as UTF-8 JSON.
-	jsonBytes := []byte(siteCopyMenuConfigJSON(pagePath, translations))
-	byteValues := make([]string, 0, len(jsonBytes))
-	for _, value := range jsonBytes {
-		byteValues = append(byteValues, strconv.Itoa(int(value)))
-	}
-	return strings.Join(byteValues, ",")
+	return menuJSONByteList([]byte(siteCopyMenuConfigJSON(pagePath, translations)))
 }
 
 func siteCopyMenuTexts(translations map[string]string) map[string]string {
@@ -53459,7 +53463,7 @@ func buildContextMenuScript(isAdmin bool, isServerManager bool, isFrozen bool, s
     if (actionName === "protect_password") {
       closeSitebrushMenu();
       import("/p/static/page_protection.js?v=` + url.QueryEscape(CompileVersion) + `").then(function openModule(module) {
-        module.openPageProtection(currentPagePath, mutationCSRFToken, ` + string(encodedLinkLabels) + `);
+        module.openPageProtection(currentPagePath, mutationCSRFToken, JSON.parse(new TextDecoder().decode(Uint8Array.from([` + menuJSONByteList(encodedLinkLabels) + `]))));
       }).catch(function showFailure() {openConfirmationDialog("` + treeLoadErrorLabel + `", function(){}, "lock");});
       return;
     }
@@ -59281,7 +59285,7 @@ func (a *App) renderDirectoryListing(w http.ResponseWriter, r *http.Request, dom
 	currentRule := a.publicRequestDecision(r).Password
 	scoped := currentRule.Path != "" && hasPageLinkCredential(r, currentRule)
 	for _, entry := range entries {
-		if scoped && !a.pageLinkPathVisible(r, currentRule, path.Join(cleanRequestPath, entry.Name())) {
+		if scoped && !a.pageLinkPathVisible(r, domain, currentRule, path.Join(cleanRequestPath, entry.Name())) {
 			continue
 		}
 		entryView, ok := a.directoryListingEntryView(domain, cleanRequestPath, absoluteDirectoryPath, entry, translations)
@@ -59315,7 +59319,7 @@ func (a *App) renderDirectoryListing(w http.ResponseWriter, r *http.Request, dom
 	listing.WriteString(" ")
 	listing.WriteString(template.HTMLEscapeString(directoryEntriesLabel))
 	listing.WriteString("</p></div><div class=\"entry-list\">")
-	if cleanRequestPath != locationURLPath && (!scoped || a.pageLinkPathVisible(r, currentRule, parentPagePath(cleanRequestPath))) {
+	if cleanRequestPath != locationURLPath && (!scoped || a.pageLinkPathVisible(r, domain, currentRule, parentPagePath(cleanRequestPath))) {
 		parentPath := parentPagePath(cleanRequestPath)
 		if parentPath == "" {
 			parentPath = locationURLPath
@@ -60957,6 +60961,11 @@ func unfreezeMenuLabels(translations map[string]string) map[string]string {
 }
 func unfreezeMenuLabelsByteList(translations map[string]string) string {
 	encoded, _ := json.Marshal(unfreezeMenuLabels(translations))
+	return menuJSONByteList(encoded)
+}
+
+// Decimal byte literals keep translated text outside the JavaScript syntax boundary.
+func menuJSONByteList(encoded []byte) string {
 	numbers := make([]string, len(encoded))
 	for index, character := range encoded {
 		numbers[index] = strconv.Itoa(int(character))
@@ -63758,7 +63767,7 @@ func (a *App) servePublishedStaticFileWithMenu(w http.ResponseWriter, r *http.Re
 		w.Header().Set("Cache-Control", "private, no-store")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		if r.Method != http.MethodHead {
-			if err := a.writeLinkNavigation(w, file, r, decision.Password, pagePath); err != nil {
+			if err := a.writeLinkNavigation(w, file, r, domain, decision.Password, pagePath); err != nil {
 				log.Printf("page navigation stream: %v", err)
 			}
 		}
@@ -67535,6 +67544,11 @@ func (a *App) publicAdminIPAllowed(domain, clientIP string) bool {
 	return a.publicCatalog.Lookup(publicsite.Lookup{Host: domain, ClientIP: clientIP}).AdminAllowed
 }
 func publicOrdinaryRequest(r *http.Request) bool {
+	return publicReadRequest(r, false)
+}
+
+// Only the stateful download handler can check the independent file token.
+func publicReadRequest(r *http.Request, tokenDownload bool) bool {
 	if r.Header.Get("Upgrade") != "" || isBrowserAnalyticsRequest(r) || r.URL.Path == "/.well-known/oauth-authorization-server" || strings.HasPrefix(r.URL.Path, "/.well-known/acme-challenge/") {
 		return false
 	}
@@ -67543,11 +67557,8 @@ func publicOrdinaryRequest(r *http.Request) bool {
 		return false
 	}
 	query := r.URL.Query()
-	if isSitebrushControllerQuery(query) {
-		return false
-	}
 	for flag := range query {
-		if sitebrushControlQueryFlag(flag) || flag == "sitebrush_menu_ws" || flag == "token" {
+		if sitebrushControlQueryFlag(flag) || flag == "sitebrush_menu_ws" || (flag == "token" && !tokenDownload) {
 			return false
 		}
 	}
@@ -67671,7 +67682,7 @@ func (a *App) servePublicPublished(w http.ResponseWriter, r *http.Request, pause
 		if decision.Administrator && !paused {
 			return false
 		}
-		if !a.requireLinkedFileAccess(w, r, decision.LinkedFileRules) {
+		if !a.requireLinkedFileAccess(w, r, decision.LinkedFileRules, false) {
 			return true
 		}
 	}
@@ -67792,7 +67803,7 @@ func (a *App) servePublicPublished(w http.ResponseWriter, r *http.Request, pause
 			entries := make([]listingEntry, 0, len(decision.ChrootEntries))
 			for _, name := range decision.ChrootEntries {
 				address := url.URL{Path: strings.TrimSuffix(r.URL.Path, "/") + "/" + name}
-				if decision.Password.Path != "" && hasPageLinkCredential(r, decision.Password) && !a.pageLinkPathVisible(r, decision.Password, address.Path) {
+				if decision.Password.Path != "" && hasPageLinkCredential(r, decision.Password) && !a.pageLinkPathVisible(r, domain, decision.Password, address.Path) {
 					continue
 				}
 				entries = append(entries, listingEntry{Name: name, URL: address.String()})
