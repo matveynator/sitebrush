@@ -39960,7 +39960,7 @@ func (a *App) runDurableMailProcess(stop <-chan struct{}, tasks <-chan mailout.T
 	activeDeliveries := 0
 
 	startDueDeliveries := func() {
-		if err := a.withMailOutboxTransaction(context.Background(), "mail-policy-cancel-pending", func(database *sql.Tx) error { return cancelBlockedMail(context.Background(), database) }); err != nil {
+		if err := a.cancelPendingBlockedMail(); err != nil {
 			log.Printf("MAIL policy application failed error=%s", diagnosticlog.SafeLogValue(err.Error()))
 			return
 		}
@@ -66593,8 +66593,31 @@ func (a *App) recordMailRejection(r *http.Request, kind, detail string) {
 	}
 }
 
+const blockedPendingMailFrom = ` FROM mail_outbox o INNER JOIN mail_outbox_metadata m ON o.message_id=m.message_id WHERE o.status='pending' AND m.initiator_ip<>'' AND EXISTS(SELECT 1 FROM mail_ip_blocks b WHERE b.ip=m.initiator_ip AND (b.scope='global' OR b.origin_id=m.origin_id))`
+
+func (a *App) cancelPendingBlockedMail() error {
+	ctx := context.Background()
+	pending := false
+	err := a.withServerControlDatabaseRead(ctx, "mail-policy-pending-check", func(database *sql.DB) error {
+		var match int
+		err := database.QueryRowContext(ctx, "SELECT 1"+blockedPendingMailFrom+" LIMIT 1").Scan(&match)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		pending = err == nil
+		return err
+	})
+	if err != nil || !pending {
+		return err
+	}
+	// The writer rechecks current policy before cancelling any message.
+	return a.withMailOutboxTransaction(ctx, "mail-policy-cancel-pending", func(database *sql.Tx) error {
+		return cancelBlockedMail(ctx, database)
+	})
+}
+
 func cancelBlockedMail(ctx context.Context, database *sql.Tx) error {
-	rows, err := database.QueryContext(ctx, `SELECT o.message_id FROM mail_outbox o INNER JOIN mail_outbox_metadata m ON o.message_id=m.message_id WHERE o.status='pending' AND m.initiator_ip<>'' AND EXISTS(SELECT 1 FROM mail_ip_blocks b WHERE b.ip=m.initiator_ip AND (b.scope='global' OR b.origin_id=m.origin_id)) LIMIT 256`)
+	rows, err := database.QueryContext(ctx, "SELECT o.message_id"+blockedPendingMailFrom+" LIMIT 256")
 	if err != nil {
 		return err
 	}
