@@ -32989,93 +32989,8 @@ func (a *App) hostingAndSupportPanelView(r *http.Request, snapshot hostingAndSup
 	} else {
 		expenseServers = simplifiedExpenseServerViews(selectedPanelServers, snapshot.Clients)
 	}
-	selectedMailServer := strings.TrimSpace(query.Get("mail_server"))
-	selectedMailServerFound := false
-	for _, server := range expenseServers {
-		if server.Server.ID == selectedMailServer {
-			selectedMailServerFound = true
-			break
-		}
-	}
-	if !selectedMailServerFound {
-		selectedMailServer = ""
-	}
-	mailDays, _ := strconv.Atoi(query.Get("mail_days"))
-	if mailDays != 1 && mailDays != 7 && mailDays != 30 && mailDays != 90 {
-		mailDays = 90
-	}
-	mailStage := strings.TrimSpace(query.Get("mail_stage"))
-	switch mailStage {
-	case "", "mail_blocked", "mail_unblocked", "transport_sent", "queued", "attempt", "retry", "accepted", "failed", "cancelled", "cancel_requested", "cancel_too_late", "relay_accepted", "registration_requested", "registration_verified", "registration_complete", "registration_failed", "registration_rejected", "recovery_requested", "recovery_complete", "recovery_failed", "recovery_skipped", "recovery_mail_failed":
-	default:
-		mailStage = ""
-	}
-	mailKind := strings.TrimSpace(query.Get("mail_kind"))
-	if len(mailKind) > 60 {
-		mailKind = ""
-	}
-	mailRecipient := strings.TrimSpace(query.Get("mail_recipient"))
-	if len(mailRecipient) > 254 {
-		mailRecipient = ""
-	}
-	for serverIndex := range expenseServers {
-		expenseServers[serverIndex].MailSelected = (selectedMailServer != "" && selectedMailServer == expenseServers[serverIndex].Server.ID) || (selectedMailServer == "" && serverIndex == 0)
-		expenseServers[serverIndex].MailSecurityURL = "?" + url.Values{"analytics": {""}, "tab": {"security"}, "mail_server": {expenseServers[serverIndex].Server.ID}}.Encode() + "#mail-security"
-	}
-	mailNow := time.Now().UTC()
 	if readErr := a.withServerControlDatabaseRead(r.Context(), "hosting-panel-mail-monitor", func(database *sql.DB) error {
-		store := mailmonitor.Store{DB: database}
-		for serverIndex := range expenseServers {
-			serverID := expenseServers[serverIndex].Server.ID
-			if serverID == "" {
-				continue
-			}
-			displayServerID := serverID
-			if expenseServers[serverIndex].Server.Local {
-				serverID = "local"
-			}
-			var err error
-			expenseServers[serverIndex].MailLastDay, err = store.JournalCounts(r.Context(), serverID, mailNow.Add(-24*time.Hour))
-			if err != nil {
-				return err
-			}
-			expenseServers[serverIndex].MailLast90Days, err = store.JournalCounts(r.Context(), serverID, mailNow.Add(-mailmonitor.Retention))
-			if err != nil {
-				return err
-			}
-			expenseServers[serverIndex].MailAvailable = true
-			if !expenseServers[serverIndex].Server.Local {
-				expenseServers[serverIndex].MailReceivedAt, err = store.LastReceived(r.Context(), serverID)
-				if err != nil {
-					return err
-				}
-				expenseServers[serverIndex].MailAvailable = expenseServers[serverIndex].MailReceivedAt != ""
-			}
-			if !mailJournalSecurityView(r) || !expenseServers[serverIndex].MailSelected {
-				continue
-			}
-			expenseServers[serverIndex].MailExpanded = true
-			expenseServers[serverIndex].MailFilterDays = mailDays
-			expenseServers[serverIndex].MailFilterStage = mailStage
-			expenseServers[serverIndex].MailFilterKind = mailKind
-			expenseServers[serverIndex].MailFilterRecipient = mailRecipient
-			mailFilter := mailmonitor.Filter{InstallationID: serverID, Since: mailNow.Add(-time.Duration(mailDays) * 24 * time.Hour), Stage: mailStage, Kind: mailKind, Recipient: mailRecipient, Limit: 50}
-			_, count, err := store.Journal(r.Context(), mailFilter)
-			if err != nil {
-				return err
-			}
-			pagination := mailMonitorPage(r, displayServerID, serverIndex, count, mailDays, mailFilter)
-			expenseServers[serverIndex].MailPagination = pagination
-			mailFilter.Offset = (pagination.Page - 1) * 50
-			expenseServers[serverIndex].MailOperations, _, err = store.Journal(r.Context(), mailFilter)
-			for index := range expenseServers[serverIndex].MailOperations {
-				expenseServers[serverIndex].MailOperations[index].PrepareDeliveryView()
-			}
-			if err != nil {
-				return err
-			}
-		}
-		return nil
+		return loadMailServerJournal(database, r, expenseServers)
 	}); readErr != nil {
 		for serverIndex := range expenseServers {
 			expenseServers[serverIndex].MailAvailable = false
@@ -66287,13 +66202,160 @@ func (a *App) mailJournalIPDetails(r *http.Request, snapshot map[string]any) map
 	return locations
 }
 
+func loadMailServerJournal(database *sql.DB, r *http.Request, expenseServers []simplifiedExpenseServerView) error {
+	query := r.URL.Query()
+	selectedMailServer := strings.TrimSpace(query.Get("mail_server"))
+	selectedMailServerFound := false
+	for _, server := range expenseServers {
+		if server.Server.ID == selectedMailServer {
+			selectedMailServerFound = true
+			break
+		}
+	}
+	if !selectedMailServerFound {
+		selectedMailServer = ""
+	}
+	mailDays, _ := strconv.Atoi(query.Get("mail_days"))
+	if mailDays != 1 && mailDays != 7 && mailDays != 30 && mailDays != 90 {
+		mailDays = 90
+	}
+	mailStage := strings.TrimSpace(query.Get("mail_stage"))
+	switch mailStage {
+	case "", "mail_blocked", "mail_unblocked", "transport_sent", "queued", "attempt", "retry", "accepted", "failed", "cancelled", "cancel_requested", "cancel_too_late", "relay_accepted", "registration_requested", "registration_verified", "registration_complete", "registration_failed", "registration_rejected", "recovery_requested", "recovery_complete", "recovery_failed", "recovery_skipped", "recovery_mail_failed":
+	default:
+		mailStage = ""
+	}
+	mailKind := strings.TrimSpace(query.Get("mail_kind"))
+	if len(mailKind) > 60 {
+		mailKind = ""
+	}
+	mailRecipient := strings.TrimSpace(query.Get("mail_recipient"))
+	if len(mailRecipient) > 254 {
+		mailRecipient = ""
+	}
+	for serverIndex := range expenseServers {
+		expenseServers[serverIndex].MailSelected = (selectedMailServer != "" && selectedMailServer == expenseServers[serverIndex].Server.ID) || (selectedMailServer == "" && serverIndex == 0)
+		expenseServers[serverIndex].MailSecurityURL = "?" + url.Values{"analytics": {""}, "tab": {"security"}, "mail_server": {expenseServers[serverIndex].Server.ID}}.Encode() + "#mail-security"
+	}
+	mailNow := time.Now().UTC()
+	store := mailmonitor.Store{DB: database}
+	for serverIndex := range expenseServers {
+		serverID := expenseServers[serverIndex].Server.ID
+		if serverID == "" {
+			continue
+		}
+		displayServerID := serverID
+		if expenseServers[serverIndex].Server.Local {
+			serverID = "local"
+		}
+		var err error
+		expenseServers[serverIndex].MailLastDay, err = store.JournalCounts(r.Context(), serverID, mailNow.Add(-24*time.Hour))
+		if err != nil {
+			return err
+		}
+		expenseServers[serverIndex].MailLast90Days, err = store.JournalCounts(r.Context(), serverID, mailNow.Add(-mailmonitor.Retention))
+		if err != nil {
+			return err
+		}
+		expenseServers[serverIndex].MailAvailable = true
+		if !expenseServers[serverIndex].Server.Local {
+			expenseServers[serverIndex].MailReceivedAt, err = store.LastReceived(r.Context(), serverID)
+			if err != nil {
+				return err
+			}
+			expenseServers[serverIndex].MailAvailable = expenseServers[serverIndex].MailReceivedAt != ""
+		}
+		if !mailJournalSecurityView(r) || !expenseServers[serverIndex].MailSelected {
+			continue
+		}
+		expenseServers[serverIndex].MailExpanded = true
+		expenseServers[serverIndex].MailFilterDays = mailDays
+		expenseServers[serverIndex].MailFilterStage = mailStage
+		expenseServers[serverIndex].MailFilterKind = mailKind
+		expenseServers[serverIndex].MailFilterRecipient = mailRecipient
+		mailFilter := mailmonitor.Filter{InstallationID: serverID, Since: mailNow.Add(-time.Duration(mailDays) * 24 * time.Hour), Stage: mailStage, Kind: mailKind, Recipient: mailRecipient, Limit: 50}
+		_, count, err := store.Journal(r.Context(), mailFilter)
+		if err != nil {
+			return err
+		}
+		pagination := mailMonitorPage(r, displayServerID, serverIndex, count, mailDays, mailFilter)
+		expenseServers[serverIndex].MailPagination = pagination
+		mailFilter.Offset = (pagination.Page - 1) * 50
+		expenseServers[serverIndex].MailOperations, _, err = store.Journal(r.Context(), mailFilter)
+		for index := range expenseServers[serverIndex].MailOperations {
+			expenseServers[serverIndex].MailOperations[index].PrepareDeliveryView()
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Journal refreshes need installation identities only. Reading them directly
+// keeps billing, quota collection and site databases outside this polling path.
+func (a *App) mailJournalServers(database *sql.DB, r *http.Request) ([]simplifiedExpenseServerView, bool, error) {
+	ctx := r.Context()
+	var servers []simplifiedExpenseServerView
+	store := hostingandsupport.Store{DB: database}
+	localID, err := store.LocalInstallationID(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	domain, _ := store.OwnerDomain(ctx)
+	central := normalizeDomainName(domain) == "sitebrush.com"
+	local := hostingandsupport.ServerView{ID: firstNonEmpty(localID, "local"), Name: firstNonEmpty(normalizeDomainName(domain), "SiteBrush.com"), Local: true}
+	servers = append(servers, simplifiedExpenseServerView{Server: local})
+	if !central || !a.hostingAndSupportCanShowCentralServers(ctx, domain, store.SitebrushComKey(ctx)) {
+		return servers, central, nil
+	}
+	selected := strings.TrimSpace(r.URL.Query().Get("installation"))
+	all := mailJournalSecurityView(r)
+	if !all && (selected == "" || selected == local.ID) {
+		return servers, central, nil
+	}
+	query := "SELECT installation_id,COALESCE(server_domain,'') FROM client_hostings"
+	var args []any
+	if !all {
+		query += " WHERE installation_id=?"
+		args = append(args, selected)
+	}
+	rows, err := database.QueryContext(ctx, query+" ORDER BY server_domain,installation_id", args...)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, name string
+		if err := rows.Scan(&id, &name); err != nil {
+			return nil, false, err
+		}
+		if id == "" || id == local.ID || id == "local:"+normalizeDomainName(domain) {
+			continue
+		}
+		if !all {
+			servers = servers[:0]
+		}
+		servers = append(servers, simplifiedExpenseServerView{Server: hostingandsupport.ServerView{ID: id, Name: firstNonEmpty(name, id)}})
+	}
+	return servers, central, rows.Err()
+}
+
 func (a *App) mailJournalSnapshot(r *http.Request) (map[string]any, error) {
-	snapshot, err := a.expensesView(r.Context(), r)
+	var servers []simplifiedExpenseServerView
+	var central bool
+	err := a.withServerControlDatabaseRead(r.Context(), "mail-journal", func(database *sql.DB) error {
+		var err error
+		servers, central, err = a.mailJournalServers(database, r)
+		if err != nil {
+			return err
+		}
+		return loadMailServerJournal(database, r, servers)
+	})
 	if err != nil {
 		return nil, err
 	}
-	servers, _ := snapshot["ExpenseServers"].([]simplifiedExpenseServerView)
-	result := map[string]any{"Servers": servers, "Central": a.systemMailOwnerDomain(r.Context()) == "sitebrush.com"}
+	result := map[string]any{"Servers": servers, "Central": central}
 	if !mailJournalSecurityView(r) {
 		return result, nil
 	}
