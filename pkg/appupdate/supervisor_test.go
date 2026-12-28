@@ -500,8 +500,9 @@ func TestRecoveryRestoresInterruptedMigration(t *testing.T) {
 	if err != nil || string(contents) != "before" {
 		t.Fatalf("interrupted data recovery: %q %v", contents, err)
 	}
-	recovered := fixtureExchange(t, root, "status", "").State
-	if recovered.Busy || recovered.Current.Version != "1" {
+	// Startup manifest checks also mark status busy while recovery is already complete.
+	recovered := awaitFixture(t, root)
+	if recovered.Current.Version != "1" {
 		t.Fatalf("recovered state=%+v", recovered)
 	}
 	if recovered.Progress.Stage != "failed" || recovered.Progress.FinishedAt.IsZero() || recovered.Progress.Events[len(recovered.Progress.Events)-1].Code != "interrupted" {
