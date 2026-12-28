@@ -41607,6 +41607,7 @@ func TestScopedPageLinksIndependentRecipients(t *testing.T) {
 	stop := make(chan struct{})
 	defer close(stop)
 	app.publicCatalog = publicsite.NewCatalog(app.storagePath, stop)
+	app.analyticsFlushInterval = 20 * time.Millisecond
 	app.pageLinkEvents = make(chan pageLinkEvent, 64)
 	done := make(chan struct{})
 	go func() { defer close(done); app.recordPageLinkEvents(stop) }()
@@ -41753,7 +41754,7 @@ func TestScopedPageLinksIndependentRecipients(t *testing.T) {
 		}
 		complete := len(links) == 3
 		for _, link := range links {
-			complete = complete && link.Visits > 0 && link.Requests > link.Visits
+			complete = complete && link.Visits >= 2 && link.UniqueVisitors == 1
 		}
 		if complete {
 			break
@@ -41817,5 +41818,88 @@ func TestPageProtectionMenuWebSocket(t *testing.T) {
 	}
 	if listing := command("list", accountCSRF(req)); listing["protected"] != true || listing["token"] != nil {
 		t.Fatal("invalid link listing")
+	}
+}
+
+func TestPageLinkPanelAndBatchedVisitorCounts(t *testing.T) {
+	app := newPartitionedTestApplication(t)
+	const domain = "localhost"
+	ctx := contextWithSiteDatabaseCreation(contextWithDomain(context.Background(), domain))
+	if _, err := app.db.ExecContext(ctx, `INSERT INTO users(domain,email,password,is_admin) VALUES(?,?,?,1)`, domain, "owner@example.org", "test"); err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest("GET", "https://localhost/case", nil).WithContext(ctx)
+	call := func(action string, form url.Values) map[string]any {
+		t.Helper()
+		r := request.Clone(ctx)
+		r.PostForm = form
+		w := httptest.NewRecorder()
+		app.managePageLinks(w, r, domain, "/case", action)
+		if w.Code != 200 {
+			t.Fatal(action, w.Code, w.Body.String())
+		}
+		var reply map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &reply); err != nil {
+			t.Fatal(err)
+		}
+		return reply
+	}
+	draft := call("preview", nil)
+	id := draft["id"].(string)
+	token := draft["token"].(string)
+	if _, _, err := app.lookupPageLink(domain, token, false); err == nil {
+		t.Fatal("preview was already active")
+	}
+	if issued := call("protect", url.Values{"password": {"sample"}, "draft_id": {id}}); issued["token"] != token {
+		t.Fatal("saved link differs from preview")
+	}
+	if _, grant, err := app.lookupPageLink(domain, token, false); err != nil || grant.Expires != 0 {
+		t.Fatal("new link must be indefinite", err)
+	}
+	shown := call("show", nil)["links"].([]any)[0].(map[string]any)
+	if shown["Token"] != token {
+		t.Fatal("reopening advanced mode lost the issued token")
+	}
+	friend := call("issue", url.Values{"name": {"Friend"}})["token"].(string)
+	replacement := call("reissue", url.Values{"id": {id}, "term": {"7"}})["token"].(string)
+	if replacement == token {
+		t.Fatal("duration change kept old token")
+	}
+	if _, _, err := app.lookupPageLink(domain, token, false); err == nil {
+		t.Fatal("old token still active")
+	}
+	_, grant, err := app.lookupPageLink(domain, friend, false)
+	if err != nil {
+		t.Fatal("other recipient lost access")
+	}
+	app.pageLinkEvents = make(chan pageLinkEvent, 4)
+	for _, identity := range []struct{ ip, agent string }{{"192.0.2.1:1234", "browser"}, {"192.0.2.1:5678", "browser"}, {"192.0.2.2:2345", "agent"}, {"192.0.2.2:2345", "other browser"}} {
+		request.RemoteAddr = identity.ip
+		request.Header.Set("User-Agent", identity.agent)
+		app.observePageLink(request, domain, grant.ID)
+	}
+	// A full queue must return even with no consumer running.
+	returned := make(chan struct{})
+	go func() { app.observePageLink(request, domain, grant.ID); close(returned) }()
+	select {
+	case <-returned:
+	case <-time.After(time.Second):
+		t.Fatal("full statistics queue blocked reader")
+	}
+	stopped := make(chan struct{})
+	close(stopped)
+	app.recordPageLinkEvents(stopped)
+	links, err := app.listPageLinks(request, domain, "/case")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, link := range links {
+		if link.ID == grant.ID && (link.Visits != 4 || link.UniqueVisitors != 3) {
+			t.Fatalf("visits=%d unique=%d", link.Visits, link.UniqueVisitors)
+		}
+	}
+	addresses := call("addresses", url.Values{"id": {grant.ID}})["addresses"].([]any)
+	if len(addresses) != 2 || addresses[0] != "192.0.2.1" || addresses[1] != "192.0.2.2" {
+		t.Fatal("visitor IP addresses", addresses)
 	}
 }

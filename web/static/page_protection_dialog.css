@@ -1,0 +1,44 @@
+:host { all:initial; font-family:var(--theme-font-sans); color:var(--theme-foreground); }
+* { box-sizing:border-box; }
+dialog {
+  width:min(440px, calc(100vw - 32px)); max-height:calc(100dvh - 40px); overflow:auto;
+  margin:auto; padding:24px; color:var(--theme-card-foreground); background:var(--theme-card);
+  border:1px solid var(--theme-border); border-radius:var(--theme-radius); box-shadow:var(--shadow);
+  font:14px/1.45 var(--theme-font-sans);
+}
+dialog::backdrop { background:rgb(0 0 0 / 45%); }
+fieldset { margin:0; border:0; padding:0; min-width:0; }
+header { display:flex; align-items:center; gap:12px; margin-bottom:20px; }
+header img { width:32px; height:32px; object-fit:contain; }
+h2,h3,p { margin:0; }
+h2 { font-size:20px; line-height:1.3; font-weight:600; }
+h3 { font-size:15px; font-weight:600; }
+label { display:grid; gap:5px; font-weight:500; }
+small { font-size:12px; color:var(--theme-muted-foreground); overflow-wrap:anywhere; }
+summary { cursor:pointer; padding:8px 0; font-weight:500; }
+summary:focus-visible { outline:2px solid var(--theme-ring); outline-offset:2px; }
+.advanced { margin-top:12px; }
+.advanced > div,.grant { display:grid; gap:10px; }
+.grant { border-top:1px solid var(--theme-border); padding:14px 0 8px; }
+.grant > small { margin-top:-5px; }
+.token-row,.actions,footer { display:flex; align-items:center; gap:8px; }
+.token-row { margin-top:-7px; }
+.token-row input { flex:1; font-variant-ligatures:none; }
+.token-row button { flex:none; }
+.actions,footer { flex-wrap:wrap; }
+footer { justify-content:flex-end; margin-top:18px; }
+.addresses,.archive { font-size:13px; overflow-wrap:anywhere; }
+.ip-list { display:flex; flex-wrap:wrap; gap:4px 12px; }
+.ip-list code { font-size:12px; }
+.remove { justify-self:start; }
+.error { color:var(--theme-destructive); }
+.error:not(:empty) { margin-top:12px; }
+[hidden] { display:none !important; }
+
+.advanced > div,.grant,label { min-width:0; grid-template-columns:minmax(0,1fr); }
+button { max-width:100%; overflow-wrap:anywhere; cursor:pointer; }
+@media (max-width:380px) {
+  dialog { padding:16px; }
+  .token-row { flex-wrap:wrap; }
+  .token-row input { flex-basis:100%; }
+}

@@ -1,5 +1,13 @@
 {
   "en": {
+    "link_token": "Token",
+    "link_advanced": "Advanced options",
+    "link_name_hint": "Give each link a name so you can see who used it and revoke just that person’s access.",
+    "link_add": "Add a link for someone else",
+    "link_default": "Page link",
+    "link_pending": "Save the password to activate this link.",
+    "link_rotate_hint": "Changing the duration replaces this link. Other links keep working.",
+    "link_term": "Valid for",
     "link_title": "Page protection",
     "link_recipient": "Recipient",
     "link_issue": "Issue link",
@@ -2028,6 +2036,14 @@
     "site_copy_use_found": "Use downloaded content"
   },
   "fr": {
+    "link_token": "Jeton",
+    "link_advanced": "Options avancées",
+    "link_name_hint": "Nommez chaque lien pour identifier son destinataire, consulter ses visites et révoquer son accès séparément.",
+    "link_add": "Ajouter un lien pour une autre personne",
+    "link_default": "Lien de la page",
+    "link_pending": "Enregistrez le mot de passe pour activer le lien.",
+    "link_rotate_hint": "Changer la durée remplace ce lien. Les autres liens restent valides.",
+    "link_term": "Durée",
     "link_title": "Protection de la page",
     "link_recipient": "Destinataire",
     "link_issue": "Créer un lien",
@@ -3724,6 +3740,14 @@
     "site_copy_use_found": "Utiliser le contenu téléchargé"
   },
   "ru": {
+    "link_token": "Токен",
+    "link_advanced": "Расширенный режим",
+    "link_name_hint": "По названию удобно понять, кому вы дали ссылку, посмотреть её посещения и отозвать доступ только этому получателю.",
+    "link_add": "Добавить ссылку для другого человека",
+    "link_default": "Ссылка на страницу",
+    "link_pending": "Ссылка заработает после сохранения пароля.",
+    "link_rotate_hint": "При смене срока эта ссылка заменится новой. Остальные ссылки продолжат работать.",
+    "link_term": "Срок действия",
     "link_title": "Защита страницы",
     "link_recipient": "Получатель",
     "link_issue": "Создать ссылку",
@@ -5752,6 +5776,14 @@
     "site_copy_use_found": "Использовать скачанное"
   },
   "ja": {
+    "link_token": "トークン",
+    "link_advanced": "詳細設定",
+    "link_name_hint": "リンクに名前を付けると、渡した相手と訪問数を確認し、その相手のアクセスだけを取り消せます。",
+    "link_add": "別の人に渡すリンクを追加",
+    "link_default": "ページへのリンク",
+    "link_pending": "パスワードを保存するとリンクが有効になります。",
+    "link_rotate_hint": "有効期間を変更するとこのリンクが更新されます。他のリンクは引き続き使えます。",
+    "link_term": "有効期間",
     "link_title": "ページ保護",
     "link_recipient": "受取人",
     "link_issue": "リンクを発行",
@@ -7444,6 +7476,14 @@
     "site_copy_use_found": "ダウンロード済みの内容を使用"
   },
   "it": {
+    "link_token": "Gettone",
+    "link_advanced": "Opzioni avanzate",
+    "link_name_hint": "Dai un nome al link per riconoscere il destinatario, vedere le visite e revocare solo il suo accesso.",
+    "link_add": "Aggiungi link per un’altra persona",
+    "link_default": "Link alla pagina",
+    "link_pending": "Salva la password per attivare il link.",
+    "link_rotate_hint": "Cambiare la durata sostituisce questo link. Gli altri restano validi.",
+    "link_term": "Durata",
     "link_title": "Protezione pagina",
     "link_recipient": "Destinatario",
     "link_issue": "Crea link",
@@ -9136,6 +9176,14 @@
     "site_copy_use_found": "Usa i contenuti scaricati"
   },
   "sv": {
+    "link_token": "Tecken",
+    "link_advanced": "Avancerade alternativ",
+    "link_name_hint": "Namnge länken så att du kan se vem den tillhör, följa besöken och återkalla just den mottagarens åtkomst.",
+    "link_add": "Lägg till länk för en annan person",
+    "link_default": "Sidlänk",
+    "link_pending": "Spara lösenordet för att aktivera länken.",
+    "link_rotate_hint": "Om du ändrar giltighetstiden ersätts länken. Övriga länkar fortsätter att fungera.",
+    "link_term": "Giltighetstid",
     "link_title": "Sidskydd",
     "link_recipient": "Mottagare",
     "link_issue": "Skapa länk",
@@ -10828,6 +10876,14 @@
     "site_copy_use_found": "Använd hämtat innehåll"
   },
   "fi": {
+    "link_token": "Merkki",
+    "link_advanced": "Lisäasetukset",
+    "link_name_hint": "Nimeä linkki, jotta tunnistat vastaanottajan, näet käynnit ja voit perua vain hänen pääsynsä.",
+    "link_add": "Lisää linkki toiselle henkilölle",
+    "link_default": "Sivun linkki",
+    "link_pending": "Aktivoi linkki tallentamalla salasana.",
+    "link_rotate_hint": "Voimassaoloajan muuttaminen korvaa tämän linkin. Muut linkit toimivat edelleen.",
+    "link_term": "Voimassaoloaika",
     "link_title": "Sivun suojaus",
     "link_recipient": "Vastaanottaja",
     "link_issue": "Luo linkki",
@@ -12520,6 +12576,14 @@
     "site_copy_use_found": "Käytä ladattua sisältöä"
   },
   "mn": {
+    "link_token": "Жетон",
+    "link_advanced": "Нэмэлт тохиргоо",
+    "link_name_hint": "Холбоосоо нэрлэвэл хэнд өгснөө таньж, зочилсон тоог нь хараад зөвхөн тухайн хүний эрхийг цуцлах боломжтой.",
+    "link_add": "Өөр хүнд зориулж холбоос нэмэх",
+    "link_default": "Хуудасны холбоос",
+    "link_pending": "Холбоосыг идэвхжүүлэхийн тулд нууц үгээ хадгална уу.",
+    "link_rotate_hint": "Хугацааг өөрчилбөл энэ холбоос солигдоно. Бусад холбоос хэвийн ажиллана.",
+    "link_term": "Хүчинтэй хугацаа",
     "link_title": "Хуудасны хамгаалалт",
     "link_recipient": "Хүлээн авагч",
     "link_issue": "Холбоос үүсгэх",
@@ -14212,6 +14276,14 @@
     "site_copy_use_found": "Татсан агуулгыг ашиглах"
   },
   "zh": {
+    "link_token": "代币",
+    "link_advanced": "高级选项",
+    "link_name_hint": "为链接命名，方便识别接收者、查看访问次数，以及单独撤销此人的访问权限。",
+    "link_add": "为其他人添加链接",
+    "link_default": "页面链接",
+    "link_pending": "保存密码后，此链接即可使用。",
+    "link_rotate_hint": "更改有效期将替换此链接，其他链接仍然有效。",
+    "link_term": "有效期",
     "link_title": "页面保护",
     "link_recipient": "接收者",
     "link_issue": "创建链接",
@@ -15904,6 +15976,14 @@
     "site_copy_use_found": "使用已下载的内容"
   },
   "he": {
+    "link_token": "אֲסִימוֹן",
+    "link_advanced": "אפשרויות מתקדמות",
+    "link_name_hint": "שם הקישור עוזר לזהות את הנמען, לראות את הביקורים ולבטל רק את הגישה שלו.",
+    "link_add": "הוספת קישור לאדם נוסף",
+    "link_default": "קישור לדף",
+    "link_pending": "שמירת הסיסמה תפעיל את הקישור.",
+    "link_rotate_hint": "שינוי משך התוקף מחליף את הקישור הזה. שאר הקישורים ימשיכו לפעול.",
+    "link_term": "משך תוקף",
     "link_title": "הגנת דף",
     "link_recipient": "נמען",
     "link_issue": "יצירת קישור",
@@ -17596,6 +17676,14 @@
     "site_copy_use_found": "שימוש בתוכן שהורד"
   },
   "fa": {
+    "link_token": "نشانه",
+    "link_advanced": "گزینه‌های پیشرفته",
+    "link_name_hint": "برای پیوند نامی بگذارید تا گیرنده را بشناسید، تعداد بازدیدها را ببینید و فقط دسترسی او را لغو کنید.",
+    "link_add": "افزودن پیوند برای شخص دیگر",
+    "link_default": "پیوند صفحه",
+    "link_pending": "برای فعال شدن پیوند، گذرواژه را ذخیره کنید.",
+    "link_rotate_hint": "تغییر مدت اعتبار این پیوند را جایگزین می‌کند. پیوندهای دیگر همچنان کار می‌کنند.",
+    "link_term": "مدت اعتبار",
     "link_title": "محافظت صفحه",
     "link_recipient": "گیرنده",
     "link_issue": "ایجاد پیوند",
@@ -19288,6 +19376,14 @@
     "site_copy_use_found": "استفاده از محتوای دریافت‌شده"
   },
   "de": {
+    "link_token": "Token",
+    "link_advanced": "Erweiterte Optionen",
+    "link_name_hint": "Benennen Sie jeden Link, um seine Nutzung zu sehen und den Zugriff einzelner Empfänger zu widerrufen.",
+    "link_add": "Link für eine weitere Person hinzufügen",
+    "link_default": "Seitenlink",
+    "link_pending": "Speichern Sie das Passwort, um den Link zu aktivieren.",
+    "link_rotate_hint": "Eine neue Laufzeit ersetzt diesen Link. Andere Links bleiben gültig.",
+    "link_term": "Gültigkeitsdauer",
     "link_title": "Seitenschutz",
     "link_recipient": "Empfänger",
     "link_issue": "Link erstellen",
@@ -20980,6 +21076,14 @@
     "site_copy_use_found": "Heruntergeladene Inhalte verwenden"
   },
   "tr": {
+    "link_token": "Jeton",
+    "link_advanced": "Gelişmiş seçenekler",
+    "link_name_hint": "Alıcıyı tanımak, ziyaretleri görmek ve yalnızca o kişinin erişimini kaldırmak için bağlantıya ad verin.",
+    "link_add": "Başka biri için bağlantı ekle",
+    "link_default": "Sayfa bağlantısı",
+    "link_pending": "Bağlantıyı etkinleştirmek için parolayı kaydedin.",
+    "link_rotate_hint": "Süreyi değiştirdiğinizde bu bağlantı yenilenir. Diğer bağlantılar çalışmaya devam eder.",
+    "link_term": "Geçerlilik süresi",
     "link_title": "Sayfa koruması",
     "link_recipient": "Alıcı",
     "link_issue": "Bağlantı oluştur",
@@ -22672,6 +22776,14 @@
     "site_copy_use_found": "İndirilen içeriği kullan"
   },
   "kk": {
+    "link_token": "Жетон",
+    "link_advanced": "Кеңейтілген режим",
+    "link_name_hint": "Сілтемеге атау берсеңіз, оны кімге бергеніңізді және кіру санын көріп, тек сол адамның рұқсатын тоқтата аласыз.",
+    "link_add": "Басқа адамға сілтеме қосу",
+    "link_default": "Бет сілтемесі",
+    "link_pending": "Сілтемені іске қосу үшін құпиясөзді сақтаңыз.",
+    "link_rotate_hint": "Мерзімді өзгерткенде осы сілтеме жаңарады. Басқа сілтемелер жұмыс істей береді.",
+    "link_term": "Жарамдылық мерзімі",
     "link_title": "Бетті қорғау",
     "link_recipient": "Алушы",
     "link_issue": "Сілтеме жасау",
@@ -24364,6 +24476,14 @@
     "site_copy_use_found": "Жүктелген мазмұнды пайдалану"
   },
   "es": {
+    "link_token": "Simbólico",
+    "link_advanced": "Opciones avanzadas",
+    "link_name_hint": "Ponle un nombre a cada enlace para reconocer al destinatario, ver sus visitas y revocar solo su acceso.",
+    "link_add": "Añadir un enlace para otra persona",
+    "link_default": "Enlace de la página",
+    "link_pending": "Guarda la contraseña para activar el enlace.",
+    "link_rotate_hint": "Cambiar la duración sustituye este enlace. Los demás siguen funcionando.",
+    "link_term": "Duración",
     "link_title": "Protección de página",
     "link_recipient": "Destinatario",
     "link_issue": "Crear enlace",
@@ -26056,6 +26176,14 @@
     "site_copy_use_found": "Usar el contenido descargado"
   },
   "pt": {
+    "link_token": "Ficha",
+    "link_advanced": "Opções avançadas",
+    "link_name_hint": "Dê um nome a cada link para identificar o destinatário, ver as visitas e revogar apenas o acesso dele.",
+    "link_add": "Adicionar link para outra pessoa",
+    "link_default": "Link da página",
+    "link_pending": "Salve a senha para ativar o link.",
+    "link_rotate_hint": "Alterar a duração substitui este link. Os outros continuam válidos.",
+    "link_term": "Duração",
     "link_title": "Proteção da página",
     "link_recipient": "Destinatário",
     "link_issue": "Criar link",

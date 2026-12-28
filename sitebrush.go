@@ -179,7 +179,7 @@ const sitebrushHTTPWriteTimeout = 0
 const sitebrushHTTPIdleTimeout = 65 * time.Second
 const sitebrushHTTPReadHeaderTimeout = 5 * time.Second
 const sitebrushHTTP10KeepAliveBufferLimit = 1024 * 1024
-const currentSiteDatabaseSchemaVersion = 18
+const currentSiteDatabaseSchemaVersion = 19
 const siteSchema1036Version = 15
 const legacySiteDataSchemaVersion = 13
 const siteDatabaseStartupMigrationTimeout = 30 * time.Second
@@ -2593,7 +2593,7 @@ func siteTableSubsystem(table string) string {
 	switch table {
 	case "pages", "published_pages", "page_redirects", "page_template_scopes", "domain_storage_usage", "revisions", "file_metadata", "page_pending_deletions", "site_freeze_points", "site_freeze_state", "site_hidden_assets", "resource_origins", "resource_page_uses", "resource_public_paths", "site_indexing_state", "page_import_sources":
 		return "content"
-	case "analytics_events", "analytics_reports", "analytics_configuration":
+	case "page_link_visitors", "analytics_events", "analytics_reports", "analytics_configuration":
 		return "analytics"
 	}
 	if strings.HasPrefix(table, "crawler_") || strings.HasPrefix(table, "whole_site_import") || strings.HasPrefix(table, "import_") || table == "sitebrush_migrations" || table == "application_migration_steps" || table == "site_partition_layout" || table == "site_partition_ready" {
@@ -2612,7 +2612,7 @@ func siteQuerySubsystem(query string) string {
 		switch word {
 		case "pages", "published_pages", "page_redirects", "page_template_scopes", "domain_storage_usage", "revisions", "file_metadata", "page_pending_deletions", "site_freeze_points", "site_freeze_state", "site_hidden_assets", "resource_origins", "resource_page_uses", "resource_public_paths", "site_indexing_state", "page_import_sources":
 			owner = "content"
-		case "analytics_events", "analytics_reports", "analytics_configuration", "checkpoints":
+		case "page_link_visitors", "analytics_events", "analytics_reports", "analytics_configuration", "checkpoints":
 			owner = "analytics"
 		case "users", "sessions", "auth_ip_failures", "domain_aliases", "domain_states", "domain_ssl_settings", "page_links", "page_link_events", "page_password_rules", "page_password_sessions", "domain_chroot_locations", "domain_backup_tokens", "ai_provider_user_credentials", "admin_stealth_modes", "file_access_rules", "email_confirmations", "owner_mail_preferences", "mail_account_events", "ai_security_state", "ai_provider_policy":
 			owner = "control"
@@ -2810,6 +2810,32 @@ func (router *perSiteDBRouter) startSiteSubsystems(root, domain string, content 
 			return err
 		}
 		return nil
+	}); err != nil {
+		return err
+	}
+	// Copy legacy totals once. All subsequent visit writes belong to analytics.
+	if err := content.analytics.Migrate(context.Background(), domain, func(ctx context.Context, database *sql.DB, domain string) error {
+		return migrations.Run(database, "page-link-analytics", []migrations.Step{
+			migrations.SQL("visitors", pageLinkVisitorSchema),
+			{ID: "import-control-totals", Revision: "1", Apply: func(tx *sql.Tx) error {
+				rows, err := content.control.QueryContext(ctx, `SELECT domain,link_id,address,visitor,visits FROM page_link_visitors WHERE domain=?`, domain)
+				if err != nil {
+					return err
+				}
+				defer rows.Close()
+				for rows.Next() {
+					var event pageLinkEvent
+					var count int64
+					if err := rows.Scan(&event.Domain, &event.ID, &event.Address, &event.Visitor, &count); err != nil {
+						return err
+					}
+					if _, err := tx.Exec(`INSERT INTO page_link_visitors(domain,link_id,address,visitor,visits) VALUES(?,?,?,?,?) ON CONFLICT(domain,link_id,address,visitor) DO NOTHING`, event.Domain, event.ID, event.Address, event.Visitor, count); err != nil {
+						return err
+					}
+				}
+				return rows.Err()
+			}},
+		})
 	}); err != nil {
 		return err
 	}
@@ -5786,7 +5812,8 @@ func (a *App) startAnalyticsWorkers(ctx context.Context) {
 		return
 	}
 	a.pageLinkEvents = make(chan pageLinkEvent, 512)
-	go a.recordPageLinkEvents(ctx.Done())
+	linkStatsDone := make(chan struct{})
+	go func() { defer close(linkStatsDone); a.recordPageLinkEvents(ctx.Done()) }()
 	var closeStore func()
 	if a.siteDatabaseRouter != nil && a.siteDatabaseRouter.partitioned {
 		a.analyticsStorage = siteAnalyticsRepository{application: a}
@@ -5819,6 +5846,7 @@ func (a *App) startAnalyticsWorkers(ctx context.Context) {
 		<-ctx.Done()
 		<-browserFinished
 		<-securityFinished
+		<-linkStatsDone
 		close(quotaStop)
 		<-quotaDone
 	}()
@@ -12628,8 +12656,10 @@ func buildEmbeddedStaticAssetCache(staticFiles fs.FS) (map[string]embeddedStatic
 	if err != nil {
 		return nil, err
 	}
-	if err = embedUnfreezeSharedStyles(assets); err != nil {
-		return nil, err
+	for _, dialog := range []string{"unfreeze", "page_protection"} {
+		if err = embedDialogSharedStyles(assets, dialog); err != nil {
+			return nil, err
+		}
 	}
 	refreshScript, readErr := fs.ReadFile(staticFiles, "public_menu.js")
 	if readErr != nil {
@@ -12679,12 +12709,12 @@ func buildEmbeddedStaticAssetCache(staticFiles fs.FS) (map[string]embeddedStatic
 
 // The isolated dialog uses the same theme and controls as server pages. Bundle
 // them once at startup so opening it needs no extra stylesheet round trip.
-func embedUnfreezeSharedStyles(assets map[string]embeddedStaticAsset) error {
+func embedDialogSharedStyles(assets map[string]embeddedStaticAsset, dialog string) error {
 	var stylesheet strings.Builder
-	for _, filename := range []string{"admin_theme.css", "admin_controls.css", "unfreeze_dialog.css"} {
+	for _, filename := range []string{"admin_theme.css", "admin_controls.css", dialog + "_dialog.css"} {
 		asset, found := assets[filename]
 		if !found {
-			return fmt.Errorf("unfreeze stylesheet is missing: %s", filename)
+			return fmt.Errorf("dialog stylesheet is missing: %s", filename)
 		}
 		content := string(asset.body)
 		if filename == "admin_theme.css" {
@@ -12696,17 +12726,17 @@ func embedUnfreezeSharedStyles(assets map[string]embeddedStaticAsset) error {
 		stylesheet.WriteString(content)
 		stylesheet.WriteByte('\n')
 	}
-	script, found := assets["unfreeze.js"]
-	placeholder := []byte(`"SITEBRUSH_UNFREEZE_SHARED_STYLES"`)
+	script, found := assets[dialog+".js"]
+	placeholder := []byte(`"SITEBRUSH_` + strings.ToUpper(dialog) + `_SHARED_STYLES"`)
 	if !found || !bytes.Contains(script.body, placeholder) {
-		return errors.New("unfreeze script has no shared stylesheet placeholder")
+		return fmt.Errorf("%s script has no shared stylesheet placeholder", dialog)
 	}
 	encoded, err := json.Marshal(stylesheet.String())
 	if err != nil {
 		return err
 	}
 	script.body = bytes.Replace(script.body, placeholder, encoded, 1)
-	assets["unfreeze.js"] = script
+	assets[dialog+".js"] = script
 	return nil
 }
 
@@ -51546,24 +51576,46 @@ func (a *App) currentAdminEmailForDomain(r *http.Request, domain string) (string
 	return email, true
 }
 
+const pageLinkVisitorSchema = `CREATE TABLE IF NOT EXISTS page_link_visitors(domain TEXT NOT NULL,link_id TEXT NOT NULL,address TEXT NOT NULL,visitor TEXT NOT NULL,visits INTEGER NOT NULL,PRIMARY KEY(domain,link_id,address,visitor))`
+
 func pageLinkSchema() []migrations.Step {
 	return []migrations.Step{
 		migrations.SQL("page-links", `CREATE TABLE IF NOT EXISTS page_links(id TEXT PRIMARY KEY,domain TEXT NOT NULL,path TEXT NOT NULL,binding TEXT NOT NULL,name TEXT NOT NULL,link_hash TEXT NOT NULL UNIQUE,browser_hash TEXT NOT NULL UNIQUE,created INTEGER NOT NULL,expires INTEGER NOT NULL,revoked INTEGER NOT NULL DEFAULT 0)`),
 		migrations.SQL("page-link-events", `CREATE TABLE IF NOT EXISTS page_link_events(domain TEXT NOT NULL,link_id TEXT NOT NULL,at_time INTEGER NOT NULL,path TEXT NOT NULL,address TEXT NOT NULL,agent TEXT NOT NULL,visit INTEGER NOT NULL)`),
 		migrations.SQL("page-link-event-index", `CREATE INDEX IF NOT EXISTS idx_page_link_events ON page_link_events(domain,link_id,at_time)`),
+		migrations.SQL("page-link-visitors", pageLinkVisitorSchema),
+		{ID: "page-link-visit-totals", Revision: "1", Apply: func(tx *sql.Tx) error {
+			rows, err := tx.Query(`SELECT domain,link_id,address,agent,SUM(visit) FROM page_link_events WHERE visit>0 GROUP BY domain,link_id,address,agent`)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var domain, id, address, agent string
+				var visits int64
+				if err := rows.Scan(&domain, &id, &address, &agent, &visits); err != nil {
+					return err
+				}
+				if _, err := tx.Exec(`INSERT INTO page_link_visitors(domain,link_id,address,visitor,visits) VALUES(?,?,?,?,?)`, domain, id, address, pageLinkVisitor(id, address, agent), visits); err != nil {
+					return err
+				}
+			}
+			return rows.Err()
+		}},
 	}
 }
 
-type pageLinkEvent struct {
-	Domain, ID                     string `json:"-"`
-	Path, Address, Agent, Location string
-	At                             int64
-	Visit                          int
+type pageLinkEvent struct{ Domain, ID, Address, Visitor string }
+
+func pageLinkVisitor(id, address, agent string) string {
+	return dirprotect.LinkDigest(strings.Join([]string{id, address, agent}, "\x00"))
 }
 
 type pageLinkView struct {
-	ID, Name                                                 string
-	Created, Expires, Revoked, First, Last, Visits, Requests int64
+	Token                                             string `json:",omitempty"`
+	verifier                                          string
+	ID, Name                                          string
+	Created, Expires, Revoked, Visits, UniqueVisitors int64
 }
 
 func queryPageLink(r *http.Request) string {
@@ -51626,11 +51678,10 @@ func (a *App) pageLinkReadAllowed(r *http.Request, required PagePasswordRule) bo
 	if err != nil || rule != required {
 		return false
 	}
-	visit := 0
-	if !browser && publicAssetFileNameFromPath(r.URL.Path, required.Domain) == "" && pageContentKind(r.URL.Path, "") == "html" {
-		visit = 1
+	decision, _ := r.Context().Value(publicDecisionContextKey{}).(publicsite.Decision)
+	if r.Method == http.MethodGet && publicAssetFileNameFromPath(r.URL.Path, required.Domain) == "" && pageContentKind(r.URL.Path, "") == "html" && decision.ResourceFile == "" {
+		a.observePageLink(r, required.Domain, link.ID)
 	}
-	a.observePageLink(r, required.Domain, link.ID, visit)
 	return true
 }
 
@@ -51654,7 +51705,6 @@ func (a *App) exchangePageLink(w http.ResponseWriter, r *http.Request) {
 		cookie.Expires = time.Unix(link.Expires, 0)
 	}
 	httpsecurity.SetSensitiveCookie(w, r, cookie)
-	a.observePageLink(r, domain, link.ID, 1)
 	httpsecurity.RedirectLocal(w, r, r.URL.EscapedPath(), http.StatusSeeOther)
 }
 
@@ -51718,9 +51768,7 @@ func (a *App) readLinkedPage(r *http.Request, domain, path string) sitemcp.Resul
 	if len(body) > maximum {
 		return sitemcp.Result{Status: 413}
 	}
-	observation := r.Clone(r.Context())
-	observation.URL.Path = path
-	a.observePageLink(observation, domain, link.ID, 1)
+	a.observePageLink(r, domain, link.ID)
 	var filtered strings.Builder
 	if err := a.writeLinkNavigation(&filtered, bytes.NewReader(body), r, rule, path); err != nil {
 		return sitemcp.Result{Status: 503}
@@ -51728,8 +51776,9 @@ func (a *App) readLinkedPage(r *http.Request, domain, path string) sitemcp.Resul
 	return sitemcp.Result{Status: 200, Payload: map[string]string{"path": path, "html": filtered.String()}}
 }
 
-func (a *App) observePageLink(r *http.Request, domain, id string, visit int) {
-	event := pageLinkEvent{Domain: domain, ID: id, Path: analyticsBoundedString(cleanPath(r.URL.Path), 2048), Address: clientIPAddress(r), Agent: analyticsBoundedString(r.UserAgent(), 512), At: time.Now().Unix(), Visit: visit}
+func (a *App) observePageLink(r *http.Request, domain, id string) {
+	address := clientIPAddress(r)
+	event := pageLinkEvent{Domain: domain, ID: id, Address: address, Visitor: pageLinkVisitor(id, address, analyticsBoundedString(r.UserAgent(), 512))}
 	select {
 	case a.pageLinkEvents <- event:
 	default:
@@ -51737,21 +51786,125 @@ func (a *App) observePageLink(r *http.Request, domain, id string, visit int) {
 }
 
 func (a *App) recordPageLinkEvents(stop <-chan struct{}) {
+	const maximumBatch = 128
+	batches := make(chan map[pageLinkEvent]int64, 1)
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		for batch := range batches {
+			byDomain := make(map[string][]any)
+			for event, count := range batch {
+				byDomain[event.Domain] = append(byDomain[event.Domain], event.Domain, event.ID, event.Address, event.Visitor, count)
+			}
+			for domain, args := range byDomain {
+				placeholders := strings.TrimSuffix(strings.Repeat("(?,?,?,?,?),", len(args)/5), ",")
+				// Only the fixed parameter groups enter the query. Visitor identities are bound arguments.
+				_, err := a.db.ExecContext(contextWithDomain(context.Background(), domain), `INSERT INTO page_link_visitors(domain,link_id,address,visitor,visits) VALUES `+placeholders+` ON CONFLICT(domain,link_id,address,visitor) DO UPDATE SET visits=visits+excluded.visits`, args...)
+				if err != nil {
+					log.Printf("page access statistics: %v", err)
+				}
+			}
+		}
+	}()
+	interval := a.analyticsFlushInterval
+	if interval <= 0 {
+		interval = 5 * time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	pending := make(map[pageLinkEvent]int64)
+	flush := func() {
+		if len(pending) > 0 {
+			batches <- pending
+			pending = make(map[pageLinkEvent]int64)
+		}
+	}
+	add := func(event pageLinkEvent) {
+		pending[event]++
+		if len(pending) >= maximumBatch {
+			flush()
+		}
+	}
 	for {
 		select {
-		case <-stop:
-			return
 		case event := <-a.pageLinkEvents:
-			_, err := a.db.ExecContext(contextWithDomain(context.Background(), event.Domain), `INSERT INTO page_link_events(domain,link_id,at_time,path,address,agent,visit) VALUES(?,?,?,?,?,?,?)`, event.Domain, event.ID, event.At, event.Path, event.Address, event.Agent, event.Visit)
-			if err != nil {
-				log.Printf("page access statistics: %v", err)
+			add(event)
+		case <-ticker.C:
+			flush()
+		case <-stop:
+			for remaining := len(a.pageLinkEvents); remaining > 0; remaining-- {
+				add(<-a.pageLinkEvents)
 			}
+			flush()
+			close(batches)
+			<-finished
+			return
 		}
 	}
 }
 
+// A fully written key is installed once, even when two site owners open the
+// panel concurrently. Only the authenticated management endpoint needs it.
+func (a *App) pageLinkOwnerKey() ([]byte, error) {
+	directory := filepath.Join(a.storageRootDir(), "keys")
+	if err := a.mkdirAllInsideStorage(directory, 0700); err != nil {
+		return nil, err
+	}
+	jail, relative, err := a.storageJailForPath(directory)
+	if err != nil {
+		return nil, err
+	}
+	root, err := jail.OpenRoot()
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	keys, err := root.OpenRoot(relative)
+	if err != nil {
+		return nil, err
+	}
+	defer keys.Close()
+	const filename = "page-links.key"
+	key, err := keys.ReadFile(filename)
+	if errors.Is(err, fs.ErrNotExist) {
+		temporary := "page-links-" + dirprotect.NewLinkID()
+		generated := make([]byte, 32)
+		rand.Read(generated)
+		if err = keys.WriteFile(temporary, generated, 0600); err != nil {
+			return nil, err
+		}
+		defer keys.Remove(temporary)
+		if err = keys.Link(temporary, filename); err != nil && !errors.Is(err, fs.ErrExist) {
+			return nil, err
+		}
+		key, err = keys.ReadFile(filename)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(key) != 32 {
+		return nil, errors.New("invalid page link owner key")
+	}
+	return key, nil
+}
+
+func (a *App) preparePageLink(domain, path, draftID string) (string, string, error) {
+	if draftID == "" {
+		draftID = dirprotect.NewLinkID()
+	}
+	nonce, err := hex.DecodeString(draftID)
+	if err != nil || len(nonce) != 32 {
+		return "", "", errors.New("invalid draft identifier")
+	}
+	key, err := a.pageLinkOwnerKey()
+	if err != nil {
+		return "", "", err
+	}
+	return draftID, dirprotect.OwnerLink(key, domain, path, draftID), nil
+}
+
 func (a *App) listPageLinks(r *http.Request, domain, path string) ([]pageLinkView, error) {
-	rows, err := a.db.QueryContext(r.Context(), `SELECT l.id,l.name,l.created,l.expires,l.revoked,COALESCE(MIN(e.at_time),0),COALESCE(MAX(e.at_time),0),COALESCE(SUM(e.visit),0),COUNT(e.link_id) FROM page_links l JOIN page_password_rules r ON l.domain=r.domain AND l.path=r.path AND l.binding=r.password_hash LEFT JOIN page_link_events e ON e.domain=l.domain AND e.link_id=l.id WHERE l.domain=? AND l.path=? GROUP BY l.id,l.name,l.created,l.expires,l.revoked ORDER BY l.created,l.id`, domain, path)
+	rows, err := a.db.QueryContext(r.Context(), `SELECT l.id,l.name,l.created,l.expires,l.revoked,l.link_hash FROM page_links l JOIN page_password_rules r ON l.domain=r.domain AND l.path=r.path AND l.binding=r.password_hash WHERE l.domain=? AND l.path=? ORDER BY l.created,l.id`, domain, path)
 	if err != nil {
 		return nil, err
 	}
@@ -51759,12 +51912,46 @@ func (a *App) listPageLinks(r *http.Request, domain, path string) ([]pageLinkVie
 	links := []pageLinkView{}
 	for rows.Next() {
 		var link pageLinkView
-		if err := rows.Scan(&link.ID, &link.Name, &link.Created, &link.Expires, &link.Revoked, &link.First, &link.Last, &link.Visits, &link.Requests); err != nil {
+		if err := rows.Scan(&link.ID, &link.Name, &link.Created, &link.Expires, &link.Revoked, &link.verifier); err != nil {
 			return nil, err
 		}
 		links = append(links, link)
 	}
-	return links, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close()
+	for group := range slices.Chunk(links, 128) {
+		args := []any{domain}
+		positions := make(map[string]int, len(group))
+		for i, link := range group {
+			args = append(args, link.ID)
+			positions[link.ID] = i
+		}
+		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(group)), ",")
+		totals, err := a.db.QueryContext(r.Context(), `SELECT link_id,SUM(visits),COUNT(*) FROM page_link_visitors WHERE domain=? AND link_id IN (`+placeholders+`) GROUP BY link_id`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for totals.Next() {
+			var id string
+			var visits, unique int64
+			if err = totals.Scan(&id, &visits, &unique); err != nil {
+				break
+			}
+			index := positions[id]
+			group[index].Visits = visits
+			group[index].UniqueVisitors = unique
+		}
+		if err == nil {
+			err = totals.Err()
+		}
+		totals.Close()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return links, nil
 }
 
 func removePageProtection(tx *sql.Tx, domain, path string) error {
@@ -51778,7 +51965,7 @@ func removePageProtection(tx *sql.Tx, domain, path string) error {
 	return err
 }
 
-func (a *App) changePageLink(ctx context.Context, domain, path, action, passwordHash, name, id string, now time.Time, expires int64) (string, error) {
+func (a *App) changePageLink(ctx context.Context, domain, path, action, passwordHash, name, id, draftID string, now time.Time, expires int64) (string, error) {
 	secret := ""
 	err := a.accountTransaction(ctx, func(tx *sql.Tx) error {
 		var binding string
@@ -51820,8 +52007,12 @@ func (a *App) changePageLink(ctx context.Context, domain, path, action, password
 				return nil
 			}
 		}
-		secret = dirprotect.NewLink()
-		_, err = tx.Exec(`INSERT INTO page_links(id,domain,path,binding,name,link_hash,browser_hash,created,expires) VALUES(?,?,?,?,?,?,?,?,?)`, randomAccessToken(), domain, path, binding, name, dirprotect.LinkDigest(secret), dirprotect.LinkDigest(dirprotect.BrowserCredential(secret)), now.Unix(), expires)
+		newID, issued, err := a.preparePageLink(domain, path, draftID)
+		if err != nil {
+			return err
+		}
+		secret = issued
+		_, err = tx.Exec(`INSERT INTO page_links(id,domain,path,binding,name,link_hash,browser_hash,created,expires) VALUES(?,?,?,?,?,?,?,?,?)`, newID, domain, path, binding, name, dirprotect.LinkDigest(secret), dirprotect.LinkDigest(dirprotect.BrowserCredential(secret)), now.Unix(), expires)
 		return err
 	})
 	return secret, err
@@ -51831,38 +52022,68 @@ func (a *App) managePageLinks(w http.ResponseWriter, r *http.Request, domain, pa
 	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("Content-Type", "application/json")
-	if action == "list" {
+	if action == "addresses" {
+		id := r.PostFormValue("id")
+		var found int
+		if err := a.db.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM page_links l JOIN page_password_rules r ON r.domain=l.domain AND r.path=l.path AND r.password_hash=l.binding WHERE l.domain=? AND l.path=? AND l.id=?`, domain, path, id).Scan(&found); err != nil || found != 1 {
+			http.Error(w, "unavailable", 404)
+			return
+		}
+		rows, err := a.db.QueryContext(r.Context(), `SELECT DISTINCT address FROM page_link_visitors WHERE domain=? AND link_id=? AND address>? ORDER BY address LIMIT 21`, domain, id, r.PostFormValue("after"))
+		if err != nil {
+			http.Error(w, "statistics unavailable", 503)
+			return
+		}
+		defer rows.Close()
+		addresses := []string{}
+		for rows.Next() {
+			var address string
+			if err := rows.Scan(&address); err != nil {
+				http.Error(w, "statistics unavailable", 503)
+				return
+			}
+			addresses = append(addresses, address)
+		}
+		if err := rows.Err(); err != nil {
+			http.Error(w, "statistics unavailable", 503)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"addresses": addresses[:min(20, len(addresses))], "more": len(addresses) > 20})
+		return
+	}
+	if action == "preview" {
+		id, token, err := a.preparePageLink(domain, path, "")
+		if err != nil {
+			http.Error(w, "preview unavailable", 503)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"id": id, "token": token})
+		return
+	}
+
+	if action == "list" || action == "show" {
 		links, err := a.listPageLinks(r, domain, path)
 		if err != nil {
 			http.Error(w, "list unavailable", 503)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"protected": a.pagePasswordRuleExists(r.Context(), domain, path), "links": links})
-		return
-	}
-	if action == "history" {
-		rows, err := a.db.QueryContext(r.Context(), `SELECT e.at_time,e.path,e.address,e.agent FROM page_link_events e JOIN page_links l ON l.domain=e.domain AND l.id=e.link_id WHERE l.domain=? AND l.path=? AND l.id=? ORDER BY e.at_time DESC LIMIT 100`, domain, path, r.PostFormValue("id"))
-		if err != nil {
-			http.Error(w, "history unavailable", 503)
-			return
-		}
-		history := []pageLinkEvent{}
-		defer rows.Close()
-		for rows.Next() {
-			var event pageLinkEvent
-			if err = rows.Scan(&event.At, &event.Path, &event.Address, &event.Agent); err != nil {
-				break
+		if action == "show" && len(links) > 0 {
+			key, err := a.pageLinkOwnerKey()
+			if err != nil {
+				http.Error(w, "links unavailable", 503)
+				return
 			}
-			history = append(history, event)
+			for i, link := range links {
+				if link.Revoked != 0 || link.Expires != 0 && link.Expires <= time.Now().Unix() {
+					continue
+				}
+				candidate := dirprotect.OwnerLink(key, domain, path, link.ID)
+				if dirprotect.LinkDigest(candidate) == link.verifier {
+					links[i].Token = candidate
+				}
+			}
 		}
-		if err != nil || rows.Err() != nil {
-			http.Error(w, "history unavailable", 503)
-			return
-		}
-		for i := range history {
-			history[i].Location = a.profileIPGeography(r.Context(), history[i].Address, translationsForRequest(r)).Location
-		}
-		_ = json.NewEncoder(w).Encode(history)
+		_ = json.NewEncoder(w).Encode(map[string]any{"protected": a.pagePasswordRuleExists(r.Context(), domain, path), "links": links})
 		return
 	}
 	if action != "issue" && action != "protect" && action != "reissue" && action != "revoke" && action != "remove" {
@@ -51904,7 +52125,7 @@ func (a *App) managePageLinks(w http.ResponseWriter, r *http.Request, domain, pa
 		}
 		defer a.publicPublicationRequest("unprotect", domain)
 	}
-	secret, err := a.changePageLink(r.Context(), domain, path, action, passwordHash, name, r.PostFormValue("id"), now, expires)
+	secret, err := a.changePageLink(r.Context(), domain, path, action, passwordHash, name, r.PostFormValue("id"), r.PostFormValue("draft_id"), now, expires)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			http.Error(w, "rule or token no longer available", 409)
@@ -51929,7 +52150,7 @@ func (a *App) pagePasswordAction(w http.ResponseWriter, r *http.Request) {
 			defer connection.Close()
 			connection.MaxPayloadBytes = 8192
 			connection.SetDeadline(time.Now().Add(30 * time.Second))
-			var command struct{ Action, CSRF, Password, Term, Name, ID string }
+			var command struct{ Action, CSRF, Password, Term, Name, ID, DraftID, After string }
 			if websocket.JSON.Receive(connection, &command) != nil {
 				return
 			}
@@ -51938,7 +52159,7 @@ func (a *App) pagePasswordAction(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			request := r.Clone(r.Context())
-			request.PostForm = url.Values{"password": {command.Password}, "term": {command.Term}, "name": {command.Name}, "id": {command.ID}}
+			request.PostForm = url.Values{"password": {command.Password}, "term": {command.Term}, "name": {command.Name}, "id": {command.ID}, "draft_id": {command.DraftID}, "after": {command.After}}
 			response := &aiOperationResponse{headers: make(http.Header)}
 			a.managePageLinks(response, request, a.siteDomain(r.Context(), r), cleanPath(r.URL.Path), command.Action)
 			if response.status != 200 {
@@ -52087,7 +52308,7 @@ func (a *App) setPagePasswordRule(ctx context.Context, domain, pagePath, passwor
 		return err
 	}
 	now := time.Now().UTC()
-	_, err = a.changePageLink(ctx, domain, normalizedPath, "protect", passwordHash, "", "", now, now.Add(time.Hour).Unix())
+	_, err = a.changePageLink(ctx, domain, normalizedPath, "protect", passwordHash, "", "", "", now, 0)
 	if err != nil {
 		return err
 	}
@@ -52781,7 +53002,7 @@ func buildContextMenuScript(isAdmin bool, isServerManager bool, isFrozen bool, s
 		}
 		passwordActionEntry := "<li class='SiteBrushContextMenu'><button type='button' data-sitebrush-action='protect_password' class='SiteBrushContextMenuLink SiteBrushContextMenuButton'><img src='/p/static/lock.png' class='SiteBrushMenuIcon' alt=''>" + protectPasswordLabel + "</button></li>"
 		linkLabels := make(map[string]string)
-		for _, key := range strings.Fields("link_title link_recipient link_issue link_reissue link_revoke link_revoked link_forever link_history link_visits tree_close profile_new_password files_access_save files_copy_token_link files_access_days_placeholder files_expires billing_backup_created_at billing_backup_token_active billing_backup_token_expired ax_requests menu_remove_password_protection confirm_remove_password_protection tree_load_error") {
+		for _, key := range strings.Fields("account_next_page domain_settings_inactive files_copied analytics_unique_visitors analytics_unique_visitors_hint edit_cancel link_token link_advanced link_name_hint link_add link_default link_pending link_rotate_hint link_term billing_password domain_settings_copy_link link_title link_recipient link_issue link_reissue link_revoke link_revoked link_forever link_visits tree_close edit_save files_access_days_placeholder billing_backup_token_expired menu_remove_password_protection confirm_remove_password_protection") {
 			linkLabels[key] = translations[key]
 		}
 		encodedLinkLabels, _ := json.Marshal(linkLabels)

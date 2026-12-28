@@ -22,119 +22,270 @@ function protectionRequest(pagePath, command) {
 }
 
 export function openPageProtection(pagePath, csrf, labels) {
-  const overlay = document.createElement("div");
-  overlay.className = "SiteBrushConfirmOverlay";
-  overlay.dataset.sitebrushOwned = "true";
-  const modal = document.createElement("section");
-  modal.className = "SiteBrushConfirmModal SiteBrushPasswordModal";
-  modal.style.cssText = "width:min(36rem,94vw);max-height:88vh;overflow:auto;overflow-wrap:anywhere";
-  modal.setAttribute("role", "dialog");
-  modal.setAttribute("aria-label", labels.link_title);
-  overlay.append(modal);
-  document.body.append(overlay);
-  const model = {protected:false, links:[], token:"", busy:false};
-  function element(parent, tag, content) {
+  const existing = document.getElementById("SiteBrushPageProtection");
+  if (existing) return;
+  const host = document.createElement("div");
+  host.id = "SiteBrushPageProtection";
+  host.dataset.sitebrushOwned = "true";
+  const shadow = host.attachShadow({mode:"open"});
+  const stylesheet = document.createElement("style");
+  stylesheet.textContent = "SITEBRUSH_PAGE_PROTECTION_SHARED_STYLES";
+  shadow.append(stylesheet);
+  document.body.append(host);
+
+  const model = {protected:false, links:[], draft:null, selectedID:"", busy:false};
+  function element(parent, tag, content = "", className = "") {
     const control = document.createElement(tag);
+    if (className) control.className = className;
     if (content) control.textContent = content;
     parent.append(control);
     return control;
   }
-  element(modal, "h3", labels.link_title);
-  element(modal, "p", pagePath);
-  const controls = element(modal, "fieldset");
-  const password = element(controls, "input");
-  password.className = "SiteBrushPasswordInput";
+  const dialog = element(shadow, "dialog", "", "technical-page");
+  dialog.setAttribute("aria-labelledby", "protection-title");
+  const form = element(dialog, "form");
+  const controls = element(form, "fieldset");
+  const header = element(controls, "header");
+  const lock = element(header, "img");
+  lock.src = "/p/static/lock.png";
+  lock.alt = "";
+  const heading = element(header, "div");
+  element(heading, "h2", labels.link_title).id = "protection-title";
+  element(heading, "small", pagePath);
+  const passwordLabel = element(controls, "label", labels.billing_password);
+  const password = element(passwordLabel, "input");
   password.type = "password";
   password.autocomplete = "new-password";
-  password.placeholder = labels.profile_new_password;
-  const recipient = element(controls, "input");
-  recipient.className = "SiteBrushPasswordInput";
-  recipient.placeholder = labels.link_recipient;
-  const term = element(controls, "select");
-  function duration(count, unit) {
-    return new Intl.NumberFormat(document.documentElement.lang || navigator.language, {style:"unit", unit, unitDisplay:"long"}).format(count);
+  const advanced = element(controls, "details", "", "advanced");
+  element(advanced, "summary", labels.link_advanced);
+  const panel = element(advanced, "div");
+  const feedback = element(form, "p", "", "error");
+  feedback.setAttribute("role", "status");
+  const footer = element(controls, "footer");
+  button(footer, labels.tree_close, () => dialog.close());
+  const save = element(footer, "button", labels.edit_save, "btn btn-primary");
+  save.type = "submit";
+  dialog.addEventListener("close", () => host.remove());
+  dialog.addEventListener("cancel", event => { if (model.busy) event.preventDefault(); });
+
+  function request(action, fields = {}) {
+    return protectionRequest(pagePath, {action, csrf, ...fields});
   }
-  for (const [code, caption] of [["hour",duration(1,"hour")],["1",duration(1,"day")],["7",duration(7,"day")],["30",duration(30,"day")],["days",labels.files_access_days_placeholder],["forever",labels.link_forever]]) {
-    element(term, "option", caption).value = code;
-  }
-  const days = element(controls, "input");
-  days.type = "number";
-  days.min = "1";
-  days.value = "1";
-  days.hidden = true;
-  term.onchange = () => {days.hidden = term.value !== "days";};
-  const alert = element(modal, "p");
-  alert.setAttribute("role", "status");
-  function button(parent, caption, action) {
-    const control = element(parent, "button", caption);
-    control.type = "button";
-    control.className = "SiteBrushConfirmButton";
-    control.onclick = async function run() {
-      if (model.busy) return;
-      model.busy = true;
-      controls.disabled = true;
-      alert.textContent = "";
-      try { await action(); }
-      catch (error) { alert.textContent = labels.tree_load_error + " " + error.message; }
-      finally { model.busy = false; controls.disabled = false; }
-    };
-    return control;
-  }
-  function request(action, extra = {}) {
-    return protectionRequest(pagePath, {action, csrf, ...extra});
-  }
-  async function change(action, id, name) {
-    const reply = await request(action, {id, name, password:action === "protect" ? password.value : "", term:term.value === "days" ? days.value : term.value});
-    password.value = "";
-    model.token = reply.token || "";
-    renderLink();
-    await refresh();
-  }
-  button(controls, labels.files_access_save, () => change("protect", "", recipient.value));
-  const issue = button(controls, labels.link_issue, () => change("issue", "", recipient.value));
-  const remove = button(controls, labels.menu_remove_password_protection, async () => {
-    if (window.confirm(labels.confirm_remove_password_protection)) await change("remove", "", "");
-  });
-  const issued = element(modal, "div");
-  function renderLink() {
-    issued.replaceChildren();
-    if (!model.token) return;
-    const url = new URL(pagePath, location.origin);
-    url.searchParams.set("token", model.token);
-    const address = element(issued, "input");
-    address.readOnly = true;
-    address.value = url.href;
-    address.className = "SiteBrushPasswordInput";
-    button(issued, labels.files_copy_token_link, () => navigator.clipboard.writeText(address.value));
-  }
-  const listing = element(modal, "div");
-  const date = seconds => seconds ? new Date(seconds * 1000).toLocaleString() : "—";
-  function render() {
-    issue.hidden = remove.hidden = !model.protected;
-    listing.replaceChildren();
-    for (const grant of model.links) {
-      const row = element(listing, "section");
-      const status = grant.Revoked ? labels.link_revoked : grant.Expires && grant.Expires * 1000 <= Date.now() ? labels.billing_backup_token_expired : labels.billing_backup_token_active;
-      element(row, "strong", (grant.Name || grant.ID) + " · " + status);
-      element(row, "p", labels.billing_backup_created_at + " " + date(grant.Created) + " · " + labels.files_expires + " " + (grant.Expires ? date(grant.Expires) : labels.link_forever));
-      element(row, "p", labels.link_visits + " " + grant.Visits + " · " + labels.ax_requests + " " + grant.Requests + " · " + date(grant.First) + " — " + date(grant.Last));
-      if (!grant.Revoked) {
-        button(row, labels.link_revoke, () => change("revoke", grant.ID, grant.Name));
-        button(row, labels.link_reissue, () => change("reissue", grant.ID, grant.Name));
-      }
-      const history = element(row, "div");
-      button(row, labels.link_history, async () => {
-        const records = await request("history", {id:grant.ID});
-        history.replaceChildren();
-        for (const record of records) element(history, "p", [date(record.At), record.Path, record.Address, record.Location, record.Agent].join(" · "));
-      });
+  async function run(operation) {
+    if (model.busy) return;
+    model.busy = true;
+    controls.disabled = true;
+    feedback.textContent = "";
+    try {
+      await operation();
+    } catch (error) {
+      feedback.textContent = error.message;
+    } finally {
+      model.busy = false;
+      controls.disabled = false;
     }
   }
-  async function refresh() {
-    Object.assign(model, await request("list"));
-    render();
+  function button(parent, caption, operation, className = "btn btn-outline-secondary") {
+    const control = element(parent, "button", caption, className);
+    control.type = "button";
+    control.onclick = () => run(operation);
+    return control;
   }
-  button(modal, labels.tree_close, () => overlay.remove());
-  render();
-  refresh().catch(error => {alert.textContent = labels.tree_load_error + " " + error.message;});
+  function active(grant) {
+    return !grant.Revoked && (!grant.Expires || grant.Expires * 1000 > Date.now());
+  }
+  async function newDraft() {
+    const preview = await request("preview");
+    model.draft = {ID:preview.id, Token:preview.token, Name:"", term:"forever"};
+  }
+  async function loadLinks(selectedToken) {
+    Object.assign(model, await request("show"));
+    if (selectedToken) model.selectedID = model.links.find(grant => grant.Token === selectedToken)?.ID || "";
+    if (!model.links.some(active) && !model.draft) await newDraft();
+    renderPanel();
+  }
+  advanced.ontoggle = () => {
+    if (advanced.open) run(() => loadLinks());
+  };
+  form.onsubmit = event => {
+    event.preventDefault();
+    run(async () => {
+      if (!password.value.trim()) { password.focus(); password.reportValidity(); return; }
+      const draft = model.draft;
+      await request("protect", {password:password.value, term:draft?.term || "forever",
+        name:draft?.Name || "", draftID:draft?.ID || ""});
+      password.value = "";
+      if (!advanced.open) { dialog.close(); return; }
+      if (!model.protected) model.draft = null;
+      await loadLinks();
+    });
+  };
+  function formatTerm(count, unit) {
+    return new Intl.NumberFormat(navigator.language, {style:"unit", unit, unitDisplay:"long"}).format(count);
+  }
+  function grantTerm(grant) {
+    if (!grant.Expires) return "forever";
+    const seconds = grant.Expires - grant.Created;
+    return seconds === 3600 ? "hour" : String(Math.round(seconds / 86400));
+  }
+  function expiryControl(parent, grant, draft) {
+    const group = element(parent, "label", labels.link_term);
+    const select = element(group, "select");
+    const presets = [["forever",labels.link_forever],["hour",formatTerm(1,"hour")],
+      ...[1,7,30].map(days => [String(days),formatTerm(days,"day")]),["days",labels.files_access_days_placeholder]];
+    for (const [code, caption] of presets) element(select, "option", caption).value = code;
+    const term = draft ? grant.term : grantTerm(grant);
+    select.value = presets.some(([code]) => code === term) ? term : "days";
+    const custom = element(group, "input");
+    custom.type = "number";
+    custom.min = "1";
+    custom.max = "2147483647";
+    custom.hidden = select.value !== "days";
+    custom.value = custom.hidden ? "" : term;
+    async function changeTerm(next) {
+      if (next === term) return;
+      await run(async () => {
+        if (draft) {
+          const preview = await request("preview");
+          model.draft = {...grant, ID:preview.id, Token:preview.token, term:next};
+        } else {
+          const reply = await request("reissue", {id:grant.ID, name:grant.Name, term:next});
+          await loadLinks(reply.token);
+          return;
+        }
+        await loadLinks();
+      });
+      if (feedback.textContent) renderPanel();
+    }
+    select.onchange = () => {
+      custom.hidden = select.value !== "days";
+      if (custom.hidden) changeTerm(select.value);
+      else custom.focus();
+    };
+    custom.onchange = () => {
+      if (custom.value && custom.reportValidity()) changeTerm(custom.value);
+    };
+  }
+  function renderToken(grant, draft) {
+    const card = element(panel, "section", "", "grant");
+    if (draft) {
+      const field = element(card, "label", labels.link_recipient);
+      const name = element(field, "input");
+      name.type = "text";
+      name.maxLength = 100;
+      name.value = grant.Name;
+      name.oninput = () => { grant.Name = name.value; };
+      element(card, "small", labels.link_name_hint);
+    } else {
+      if (model.links.filter(active).length === 1) element(card, "h3", grant.Name || labels.link_default);
+    }
+    if (grant.Token) {
+      const tokenLabel = element(card, "label", labels.link_token);
+      const row = element(card, "div", "", "token-row");
+      const token = element(row, "input", "", "token");
+      token.type = "text";
+      token.readOnly = true;
+      token.value = grant.Token;
+      token.onclick = () => token.select();
+      const url = new URL(pagePath, location.origin);
+      url.searchParams.set("token", grant.Token);
+      // The label belongs only to the token field. Keep the copy action separate.
+      tokenLabel.htmlFor = token.id = "token-" + grant.ID;
+      const copy = button(row, labels.domain_settings_copy_link, async () => {
+        await navigator.clipboard.writeText(url.href);
+        copy.textContent = labels.files_copied;
+      });
+    }
+    expiryControl(card, grant, draft);
+    if (draft) {
+      if (model.protected) {
+        button(card, labels.link_issue, async () => {
+          const reply = await request("issue", {name:grant.Name, term:grant.term, draftID:grant.ID});
+          model.draft = null;
+          await loadLinks(reply.token);
+        }, "btn btn-primary");
+      } else {
+        element(card, "small", labels.link_pending);
+      }
+    } else {
+      element(card, "small", labels.link_rotate_hint);
+      const actions = element(card, "div", "", "actions");
+      button(actions, labels.link_reissue, async () => {
+        const reply = await request("reissue", {id:grant.ID, term:grantTerm(grant), name:grant.Name});
+        await loadLinks(reply.token);
+      });
+      button(actions, labels.link_revoke, async () => {
+        await request("revoke", {id:grant.ID});
+        await loadLinks();
+      }, "btn btn-outline-danger");
+      renderCounts(card, grant);
+    }
+  }
+  function renderCounts(parent, grant) {
+    const counts = element(parent, "small", labels.link_visits + ": " + grant.Visits + " · " +
+      labels.analytics_unique_visitors + ": " + grant.UniqueVisitors, "counts");
+    counts.title = labels.analytics_unique_visitors_hint;
+    if (!grant.UniqueVisitors) return;
+    const addresses = element(parent, "details", "", "addresses");
+    element(addresses, "summary", "IP");
+    const list = element(addresses, "div", "", "ip-list");
+    let lastAddress = "";
+    async function loadAddresses() {
+      const page = await request("addresses", {id:grant.ID, after:lastAddress});
+      list.querySelector("button")?.remove();
+      for (const address of page.addresses) {
+        element(list, "code", address);
+        lastAddress = address;
+      }
+      if (page.more) button(list, labels.account_next_page, loadAddresses);
+    }
+    addresses.ontoggle = () => {
+      if (addresses.open && !list.childElementCount) run(loadAddresses);
+    };
+  }
+  function renderPanel() {
+    panel.replaceChildren();
+    const grants = model.links.filter(active);
+    if (model.draft) {
+      renderToken(model.draft, true);
+      if (grants.length) button(panel, labels.edit_cancel, () => { model.draft = null; renderPanel(); });
+    } else if (grants.length) {
+      const current = grants.find(grant => grant.ID === model.selectedID) || grants[0];
+      if (grants.length > 1) {
+        const recipient = element(panel, "label", labels.link_recipient);
+        const choice = element(recipient, "select");
+        for (const grant of grants) element(choice, "option", grant.Name || labels.link_default).value = grant.ID;
+        choice.value = current.ID;
+        choice.onchange = () => { model.selectedID = choice.value; renderPanel(); };
+      }
+      renderToken(current, false);
+    }
+    if (model.protected && !model.draft) {
+      button(panel, labels.link_add, async () => {
+        await newDraft();
+        renderPanel();
+        panel.querySelector(".grant:last-of-type input:not([readonly])")?.focus();
+      });
+    }
+    const archived = model.links.filter(grant => !active(grant));
+    if (archived.length) {
+      const archive = element(panel, "details", "", "archive");
+      element(archive, "summary", labels.domain_settings_inactive + " (" + archived.length + ")");
+      for (const grant of archived) {
+        element(archive, "p", (grant.Name || labels.link_default) + " · " +
+          (grant.Revoked ? labels.link_revoked : labels.billing_backup_token_expired));
+        renderCounts(archive, grant);
+      }
+    }
+    if (model.protected) {
+      button(panel, labels.menu_remove_password_protection, async () => {
+        if (!window.confirm(labels.confirm_remove_password_protection)) return;
+        await request("remove");
+        dialog.close();
+      }, "btn btn-outline-danger remove");
+    }
+  }
+  password.required = true;
+  dialog.showModal();
+  password.focus();
 }
