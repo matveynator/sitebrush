@@ -52,7 +52,7 @@ func (snapshot *PublicSnapshot) lookup(query Lookup) Decision {
 			return Decision{}
 		}
 	}
-	if cached.policy.RoutingVersion != 3 || snapshot.blocked[cached.policy.Domain] {
+	if cached.policy.RoutingVersion != 4 || snapshot.blocked[cached.policy.Domain] {
 		return Decision{Known: true, Domain: cached.policy.Domain}
 	}
 	decision := decidePolicy(query, cached, snapshot.trust, snapshot.blocked[snapshot.trust.domain])

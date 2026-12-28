@@ -4680,7 +4680,7 @@ func TestContextMenuUsesDirectEditorProfileAndDeleteActions(t *testing.T) {
 		t.Fatalf("status = %d, body=%q", response.Code, response.Body.String())
 	}
 	body := response.Body.String()
-	for _, expectedFragment := range []string{"href='?visual'", "href='?text'", "href='/?mcp'", "data-sitebrush-action='delete'", "data-sitebrush-action='move'", "?delete=" + strconv.FormatInt(revisionID, 10), "data-sitebrush-action='protect_password'", "/p/static/lock.png", "Protect with password", "href='?profile'", "href='?analytics'", "/p/static/analytics.svg"} {
+	for _, expectedFragment := range []string{"href='?visual'", "href='?text'", "href='/?mcp'", "data-sitebrush-action='delete'", "data-sitebrush-action='move'", "?delete=" + strconv.FormatInt(revisionID, 10), "data-sitebrush-action='protect_password'", "/p/static/lock.png", "Page protection", "href='?profile'", "href='?analytics'", "/p/static/analytics.svg"} {
 		if !strings.Contains(body, expectedFragment) {
 			t.Fatalf("context menu missing %q in %s", expectedFragment, body)
 		}
@@ -4706,7 +4706,7 @@ func TestContextMenuUsesDirectEditorProfileAndDeleteActions(t *testing.T) {
 			t.Fatalf("context menu still contains obsolete AI dialog fragment %q: %s", obsoleteAIFragment, body)
 		}
 	}
-	for _, expectedFragment := range []string{`window.location.href = targetHref;`, `closestSitebrushEventElement(browserEvent, "#SiteBrushMenuBox")`, `function closeSitebrushMenu()`, `z-index:2147483647`, `closeSitebrushMenu();`, `data-sitebrush-owned`, `sitebrushContextMenuShadowCSS`, `attachShadow({mode: "open"})`, `menuRoot.appendChild(menuStyleElement)`, `.SiteBrushContextMenuLink:link`, `.SiteBrushContextMenuLink:visited`, `window.addEventListener("contextmenu", onContextMenuOpen, {capture: true, passive: false})`, `installSitebrushLongPressMenu`, `document.addEventListener("pointerdown", startLongPress`, `document.addEventListener("touchstart"`, `positionSitebrushMenuBox(menuBoxElement, menuPoint)`, `max-height:calc(100vh - 16px)`, `@media (pointer: coarse), (max-width: 820px)`, `function openPasswordProtectionDialog`, `function openMovePageDialog`, `modalElement.action = currentPagePath + "?move"`, `csrfInput.value = mutationCSRFToken`, `SiteBrushPasswordInput`, `buildSitebrushAdminMenuEntries(sitebrushContextMenuWasOpenedByMouse(browserEvent))`, `buildSitebrushAdminMenuEntries(false)`, `closestSitebrushEventElement(browserEvent, "[data-sitebrush-owned]")`} {
+	for _, expectedFragment := range []string{`window.location.href = targetHref;`, `closestSitebrushEventElement(browserEvent, "#SiteBrushMenuBox")`, `function closeSitebrushMenu()`, `z-index:2147483647`, `closeSitebrushMenu();`, `data-sitebrush-owned`, `sitebrushContextMenuShadowCSS`, `attachShadow({mode: "open"})`, `menuRoot.appendChild(menuStyleElement)`, `.SiteBrushContextMenuLink:link`, `.SiteBrushContextMenuLink:visited`, `window.addEventListener("contextmenu", onContextMenuOpen, {capture: true, passive: false})`, `installSitebrushLongPressMenu`, `document.addEventListener("pointerdown", startLongPress`, `document.addEventListener("touchstart"`, `positionSitebrushMenuBox(menuBoxElement, menuPoint)`, `max-height:calc(100vh - 16px)`, `@media (pointer: coarse), (max-width: 820px)`, `module.openPageProtection`, `function openMovePageDialog`, `modalElement.action = currentPagePath + "?move"`, `csrfInput.value = mutationCSRFToken`, `SiteBrushPasswordInput`, `buildSitebrushAdminMenuEntries(sitebrushContextMenuWasOpenedByMouse(browserEvent))`, `buildSitebrushAdminMenuEntries(false)`, `closestSitebrushEventElement(browserEvent, "[data-sitebrush-owned]")`} {
 		if !strings.Contains(body, expectedFragment) {
 			t.Fatalf("context menu missing navigation guard %q in %s", expectedFragment, body)
 		}
@@ -4727,7 +4727,7 @@ func TestAdminContextMenuStandardMenuHintIsMouseOnlyAndTranslated(t *testing.T) 
 		if translatedHint == "" {
 			t.Fatalf("missing standard context-menu hint translation for %s", languageCode)
 		}
-		menuScript := buildContextMenuScript(true, false, false, false, true, "/", "example.com", 0, 0, "", "", translationsForLanguageCode(languageCode))
+		menuScript := buildContextMenuScript(true, false, false, true, "/", "example.com", 0, 0, "", "", translationsForLanguageCode(languageCode))
 		for _, expectedFragment := range []string{translatedHint, "buildSitebrushAdminMenuEntries(sitebrushContextMenuWasOpenedByMouse(browserEvent))", "buildSitebrushAdminMenuEntries(false)"} {
 			if !strings.Contains(menuScript, expectedFragment) {
 				t.Fatalf("admin context menu for %s is missing %q", languageCode, expectedFragment)
@@ -4736,7 +4736,7 @@ func TestAdminContextMenuStandardMenuHintIsMouseOnlyAndTranslated(t *testing.T) 
 	}
 }
 
-func TestContextMenuShowsRemovePasswordProtectionForProtectedPrefix(t *testing.T) {
+func TestContextMenuOffersProtectionOnInheritedPage(t *testing.T) {
 	application, rawDB := newTestApplication(t)
 	if _, err := rawDB.Exec(`INSERT INTO users(domain,email,password,is_admin) VALUES(?,?,?,1)`, "localhost", "admin@example.com", "old"); err != nil {
 		t.Fatalf("insert user: %v", err)
@@ -4762,7 +4762,7 @@ func TestContextMenuShowsRemovePasswordProtectionForProtectedPrefix(t *testing.T
 		t.Fatalf("status = %d, body=%q", response.Code, response.Body.String())
 	}
 	body := response.Body.String()
-	for _, expectedFragment := range []string{"data-sitebrush-action='remove_password_protection'", "/p/static/unlock.png", "Remove password protection"} {
+	for _, expectedFragment := range []string{"data-sitebrush-action='protect_password'", "/p/static/lock.png", "Page protection"} {
 		if !strings.Contains(body, expectedFragment) {
 			t.Fatalf("protected context menu missing %q in %s", expectedFragment, body)
 		}
@@ -6167,14 +6167,14 @@ func TestServerManagerEmailTreatsLoopbackAsLocalhost(t *testing.T) {
 	if application.isServerManagerEmail(context.Background(), "example.com", "other@example.com") {
 		t.Fatal("non-owner admin was accepted for effective localhost")
 	}
-	menuScript := buildContextMenuScript(true, true, false, false, true, "/", "example.com", 0, 0, "", "", translationsForLanguageCode("ru"))
+	menuScript := buildContextMenuScript(true, true, false, true, "/", "example.com", 0, 0, "", "", translationsForLanguageCode("ru"))
 	if !strings.Contains(menuScript, "?server-settings") {
 		t.Fatal("server manager menu does not contain server settings link")
 	}
 	if !strings.Contains(menuScript, "Настройки сервера") {
 		t.Fatal("regular server menu does not use the server settings title")
 	}
-	centralMenuScript := buildContextMenuScript(true, true, false, false, true, "/", "sitebrush.com", 0, 0, "", "", translationsForLanguageCode("ru"))
+	centralMenuScript := buildContextMenuScript(true, true, false, true, "/", "sitebrush.com", 0, 0, "", "", translationsForLanguageCode("ru"))
 	if !strings.Contains(centralMenuScript, "Настройки сервера") {
 		t.Fatal("sitebrush.com menu does not use the server settings title")
 	}
@@ -13784,7 +13784,7 @@ func TestPublicTrialSuggestAcceptsImporterSourceAddresses(t *testing.T) {
 }
 
 func TestContextMenuDeleteCarriesSessionCSRF(t *testing.T) {
-	script := buildContextMenuScript(true, false, false, false, true, "/", "example.com", 7, 1, "", "csrf-marker", translationsForLanguageCode("en"))
+	script := buildContextMenuScript(true, false, false, true, "/", "example.com", 7, 1, "", "csrf-marker", translationsForLanguageCode("en"))
 	for _, fragment := range []string{"?delete=7", "account_csrf", "csrf-marker", `actionFormElement.method = "POST"`} {
 		if !strings.Contains(script, fragment) {
 			t.Fatalf("delete menu is missing %q", fragment)
@@ -13810,7 +13810,7 @@ func TestCopySiteDialogKeepsWholeSiteCheckboxInteractive(t *testing.T) {
 		}
 	}
 
-	menuScript := buildContextMenuScript(true, false, false, false, true, "/", "example.com", 0, 0, "", "", translationsForLanguageCode("en"))
+	menuScript := buildContextMenuScript(true, false, false, true, "/", "example.com", 0, 0, "", "", translationsForLanguageCode("en"))
 	if strings.Contains(menuScript, `"copyWholeSite":true`) {
 		t.Fatal("right-menu copy dialog unexpectedly enables whole-site copying by default")
 	}
@@ -14278,7 +14278,7 @@ func TestEditorKeepsAIPageAndMenuConnectsAssistant(t *testing.T) {
 		}
 	}
 
-	menuScript := buildContextMenuScript(true, false, false, false, true, "/", "example.com", 0, 0, "", "", translationsForLanguageCode("en"))
+	menuScript := buildContextMenuScript(true, false, false, true, "/", "example.com", 0, 0, "", "", translationsForLanguageCode("en"))
 	for _, expectedPath := range []string{"href='?visual'", "href='?text'", "href='/?mcp'"} {
 		if !strings.Contains(menuScript, expectedPath) {
 			t.Fatalf("context menu does not expose %q", expectedPath)
@@ -23397,7 +23397,10 @@ func TestDefaultCrawlerDiscoveryFilesExposePublishedContent(t *testing.T) {
 	robotsResponse = httptest.NewRecorder()
 	application.serveDefaultRobotsTXT(robotsResponse, robotsRequest, "example.com")
 
-	for _, expected := range []string{"User-agent: *", "Allow: /", "Disallow: /private", "Sitemap: https://example.com/sitemap.xml"} {
+	if strings.Contains(robotsResponse.Body.String(), "/private") {
+		t.Fatal("robots disclosed a protected path")
+	}
+	for _, expected := range []string{"User-agent: *", "Allow: /", "Sitemap: https://example.com/sitemap.xml"} {
 		if !strings.Contains(robotsResponse.Body.String(), expected) {
 			t.Fatalf("robots missing %q: %s", expected, robotsResponse.Body.String())
 		}
@@ -23439,7 +23442,7 @@ func TestRouteResolvesVerifiedAliasBeforeDefaultCrawlerIndex(t *testing.T) {
 	if robotsResponse.Code != http.StatusOK {
 		t.Fatalf("alias robots status = %d body=%q", robotsResponse.Code, robotsResponse.Body.String())
 	}
-	for _, expected := range []string{"Disallow: /private", "Sitemap: https://alias.example/sitemap.xml"} {
+	for _, expected := range []string{"Sitemap: https://alias.example/sitemap.xml"} {
 		if !strings.Contains(robotsResponse.Body.String(), expected) {
 			t.Fatalf("alias robots missing %q: %s", expected, robotsResponse.Body.String())
 		}
@@ -30067,7 +30070,7 @@ INSERT INTO file_access_rules(domain,file_name,access_mode,protected_page_path) 
 				site := &App{db: database, storagePath: application.storagePath}
 				return site.migrate(contextWithDomain(boundary, domain))
 			}, results)
-			if result := <-results; result.kind != "applied" || result.currentVersion != 17 {
+			if result := <-results; result.kind != "applied" || result.currentVersion != currentSiteDatabaseSchemaVersion {
 				t.Fatalf("startup migration: %+v", result)
 			}
 			if err := runUpdateDatabaseMaintenance(application.storagePath, application.dbPath, true); err != nil {
@@ -35594,7 +35597,7 @@ func TestMCPConnectionAndAIEditorBrowser(t *testing.T) {
 		if r.URL.Query().Get("central") == "1" {
 			domain = "sitebrush.com"
 		}
-		script := buildContextMenuScript(true, true, false, false, true, "/", domain, 1, 2, "32.6 GB / 100.0 GB", "fixture-csrf", translationsForLanguageCode("ru"))
+		script := buildContextMenuScript(true, true, false, true, "/", domain, 1, 2, "32.6 GB / 100.0 GB", "fixture-csrf", translationsForLanguageCode("ru"))
 		script = strings.Replace(script, `const runningVersion = "`+CompileVersion+`";`, `const runningVersion = "938";`, 1)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = io.WriteString(w, "<!doctype html><html><body><h1>Menu fixture</h1>"+script+"</body></html>")
@@ -39679,12 +39682,12 @@ func TestAdminContextMenuOrderSeparatorsAndLanguages(t *testing.T) {
 					if permissions.revision {
 						revisionID = 7
 					}
-					script := buildContextMenuScript(true, permissions.manager, frozen, protected, permissions.logout, "/docs/current", "example.org", revisionID, 3, "", "menu-csrf", translationsForLanguageCode(language))
+					script := buildContextMenuScript(true, permissions.manager, frozen, permissions.logout, "/docs/current", "example.org", revisionID, 3, "", "menu-csrf", translationsForLanguageCode(language))
 					builderStart := strings.Index(script, "function buildSitebrushAdminMenuEntries(")
 					builderEnd := strings.Index(script[builderStart:], "function sitebrushContextMenuWasOpenedByMouse(") + builderStart
 					normalizeStart := strings.Index(script, "function normalizeSitebrushMenuLinks(")
 					normalizeEnd := strings.Index(script[normalizeStart:], "function sitebrushMenuViewportNumber(") + normalizeStart
-					if !strings.Contains(script, `if (actionName === "copy_site") {`+"\n"+`      openCopySiteDialog();`) || !strings.Contains(script, `submitPasswordActionForm("?page_password=protect", passwordText)`) || !strings.Contains(script, `const currentPagePath = "/docs/current"`) {
+					if !strings.Contains(script, `if (actionName === "copy_site") {`+"\n"+`      openCopySiteDialog();`) || !strings.Contains(script, `module.openPageProtection(currentPagePath, mutationCSRFToken,`) || !strings.Contains(script, `const currentPagePath = "/docs/current"`) {
 						t.Fatal("contextual handlers changed")
 					}
 					fixtures = append(fixtures, menuFixture{Language: language, Frozen: frozen, Protected: protected, Manager: permissions.manager, Revision: permissions.revision, Logout: permissions.logout, Builder: script[builderStart:builderEnd], Normalize: script[normalizeStart:normalizeEnd]})
@@ -39737,11 +39740,7 @@ process.stdout.write(JSON.stringify(responses));`)
 		} else {
 			expected = append(expected, "freeze")
 		}
-		if fixture.Protected {
-			expected = append(expected, "remove_password_protection")
-		} else {
-			expected = append(expected, "protect_password")
-		}
+		expected = append(expected, "protect_password")
 		expected = append(expected, "copy_site", "tree", "?files", "?analytics", "?settings")
 		if fixture.Manager {
 			expected = append(expected, "?server-settings")
@@ -39801,18 +39800,18 @@ process.stdout.write(JSON.stringify(responses));`)
 			t.Fatal("browser menu hint behavior changed")
 		}
 	}
-	root := buildContextMenuScript(true, true, false, false, true, "/", "example.org", 7, 3, "", "menu-csrf", translationsForLanguageCode("en"))
+	root := buildContextMenuScript(true, true, false, true, "/", "example.org", 7, 3, "", "menu-csrf", translationsForLanguageCode("en"))
 	if !strings.Contains(root, "data-sitebrush-action='move'") {
 		t.Fatal("root page is missing the move action")
 	}
-	guest := buildContextMenuScript(false, false, false, false, false, "/docs/current", "example.org", 0, 0, "", "", translationsForLanguageCode("en"))
+	guest := buildContextMenuScript(false, false, false, false, "/docs/current", "example.org", 0, 0, "", "", translationsForLanguageCode("en"))
 	if strings.Contains(guest, "buildSitebrushAdminMenuEntries") || strings.Contains(guest, "data-sitebrush-action='copy_site'") || strings.Contains(guest, "data-sitebrush-action='move'") {
 		t.Fatal("guest received administrator actions")
 	}
 }
 
 func TestMovePageDialogSubmitsDestinationAndCSRF(t *testing.T) {
-	script := buildContextMenuScript(true, true, false, false, true, "/family", "example.org", 7, 3, "", "move-csrf", translationsForLanguageCode("en"))
+	script := buildContextMenuScript(true, true, false, true, "/family", "example.org", 7, 3, "", "move-csrf", translationsForLanguageCode("en"))
 	start := strings.Index(script, "function openMovePageDialog()")
 	if start < 0 {
 		t.Fatal("move dialog not found")
@@ -39889,7 +39888,7 @@ func TestMoveAndRedirectTranslationsCoverAllLanguages(t *testing.T) {
 		if !strings.Contains(translations["move_page_hint"], "301") {
 			t.Fatalf("%s missing the permanent redirect explanation", language)
 		}
-		script := buildContextMenuScript(true, true, false, false, true, "/family", "example.org", 7, 3, "", "move-csrf", translationsForLanguageCode(language))
+		script := buildContextMenuScript(true, true, false, true, "/family", "example.org", 7, 3, "", "move-csrf", translationsForLanguageCode(language))
 		for _, key := range []string{"menu_move", "move_page_source", "move_page_prompt", "move_page_hint", "move_page_merge"} {
 			if !strings.Contains(script, template.JSEscapeString(translations[key])) {
 				t.Fatalf("%s move dialog missing %s", language, key)
@@ -41596,5 +41595,372 @@ func TestProtectedAssetDirectUnlockAndSharedSectionCookie(t *testing.T) {
 		if !application.servePublicPublished(opened, open, false) || opened.Code != 200 || opened.Body.String() != "private image bytes" {
 			t.Fatalf("immutable policy lost section session for %s: %d %s", target, opened.Code, opened.Body.String())
 		}
+	}
+}
+
+func TestScopedPageLinksIndependentRecipients(t *testing.T) {
+	app, db := newTestApplication(t)
+	db.SetMaxOpenConns(1)
+	const domain = "clinic.example"
+	const patient = "/health/vera"
+	app.publicStreamer = publicsite.NewStreamer()
+	stop := make(chan struct{})
+	defer close(stop)
+	app.publicCatalog = publicsite.NewCatalog(app.storagePath, stop)
+	app.analyticsFlushInterval = 20 * time.Millisecond
+	app.pageLinkEvents = make(chan pageLinkEvent, 64)
+	done := make(chan struct{})
+	go func() { defer close(done); app.recordPageLinkEvents(stop) }()
+	t.Cleanup(func() { <-done })
+	manage := func(action, name, term, id string) string {
+		request := httptest.NewRequest("POST", "https://"+domain+patient, nil)
+		request.PostForm = url.Values{"password": {"sample"}, "name": {name}, "term": {term}, "id": {id}}
+		response := httptest.NewRecorder()
+		app.managePageLinks(response, request, domain, patient, action)
+		if response.Code != 200 {
+			t.Fatal(action, response.Code, response.Body.String())
+		}
+		var reply struct{ Token string }
+		if err := json.Unmarshal(response.Body.Bytes(), &reply); err != nil {
+			t.Fatal(err)
+		}
+		return reply.Token
+	}
+	doctor := manage("protect", "Doctor", "30", "")
+	agent := manage("issue", "Agent", "hour", "")
+	relative := manage("issue", "Relative", "forever", "")
+	if doctor == agent || agent == relative || doctor == "" {
+		t.Fatal("missing independent secrets")
+	}
+	for _, page := range []string{"/health", "/health/lina"} {
+		if err := app.setPagePasswordRule(context.Background(), domain, page, "another password"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, page := range []string{patient, patient + "/report", "/health", "/health/lina"} {
+		app.writePublishedStaticHTML(domain, page, `<html><body>protected record<a href="/health/lina">Private neighbor</a><a href="/health/vera/report">Visit report</a></body></html>`)
+	}
+	if _, err := db.Exec(`INSERT INTO resource_page_uses(domain,file_name,original_uri,page_path) VALUES(?,?,?,?)`, domain, "scan.pdf", "", patient); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO resource_public_paths(domain,file_name,public_path) VALUES(?,?,?)`, domain, "scan.pdf", "/document.pdf"); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.writeFileInsideStorage(filepath.Join(app.domainFilesDirForDomain(domain), "scan.pdf"), []byte("linked scan"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.writePublicPolicy(domain); err != nil {
+		t.Fatal(err)
+	}
+	exchange := func(token string) *http.Cookie {
+		request := httptest.NewRequest("GET", "https://"+domain+patient+"?token="+token, nil)
+		response := httptest.NewRecorder()
+		app.route(response, request)
+		if response.Code != 303 || response.Header().Get("Location") != patient {
+			t.Fatal("exchange", response.Code)
+		}
+		cookies := response.Result().Cookies()
+		if len(cookies) != 1 || cookies[0].Value == token || !cookies[0].Secure || !cookies[0].HttpOnly {
+			t.Fatal("browser session")
+		}
+		return cookies[0]
+	}
+	read := func(path, token string, cookie *http.Cookie, status int) {
+		t.Helper()
+		request := httptest.NewRequest("GET", "https://"+domain+path, nil)
+		if token != "" {
+			request.Header.Set("Authorization", "Bearer "+token)
+		}
+		if cookie != nil {
+			request.AddCookie(cookie)
+		}
+		response := httptest.NewRecorder()
+		if !app.servePublicPublished(response, request, false) || response.Code != status {
+			t.Fatalf("read %s: %d want %d", path, response.Code, status)
+		}
+		if path == patient && status == 200 && (strings.Contains(response.Body.String(), "Private neighbor") || !strings.Contains(response.Body.String(), "Visit report")) {
+			t.Fatal("navigation scope")
+		}
+
+	}
+	doctorSession := exchange(doctor)
+	agentSession := exchange(agent)
+	relativeSession := exchange(relative)
+	for _, session := range []*http.Cookie{doctorSession, agentSession, relativeSession} {
+		read(patient, "", session, 200)
+		read(patient+"/report", "", session, 200)
+		read("/p/scan.pdf", "", session, 200)
+		read("/document.pdf", "", session, 200)
+		read("/health/lina.html", "", session, 401)
+		read("/health", "", session, 401)
+	}
+	read("/p/scan.pdf", "", nil, 401)
+	read("/document.pdf", "", nil, 401)
+	t.Run("unlock attachment alias", func(t *testing.T) {
+		const alias = "/document.pdf"
+		unlock := func(password string) *httptest.ResponseRecorder {
+			form := url.Values{"password": {password}}
+			request := httptest.NewRequest(http.MethodPost, "https://"+domain+alias+"?page_password_unlock", strings.NewReader(form.Encode()))
+			request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			response := httptest.NewRecorder()
+			app.route(response, request)
+			return response
+		}
+		if response := unlock("another password"); response.Code != http.StatusUnauthorized || len(response.Result().Cookies()) != 0 {
+			t.Fatalf("neighbor password: status %d, cookies %d", response.Code, len(response.Result().Cookies()))
+		}
+		response := unlock("sample")
+		cookies := response.Result().Cookies()
+		if response.Code != http.StatusFound || response.Header().Get("Location") != alias || len(cookies) != 1 {
+			t.Fatalf("unlock: status %d, location %q, cookies %d", response.Code, response.Header().Get("Location"), len(cookies))
+		}
+		request := httptest.NewRequest(http.MethodGet, "https://"+domain+alias, nil)
+		request.AddCookie(cookies[0])
+		attachment := httptest.NewRecorder()
+		if !app.servePublicPublished(attachment, request, false) || attachment.Code != http.StatusOK || attachment.Body.String() != "linked scan" {
+			t.Fatalf("attachment after unlock: status %d", attachment.Code)
+		}
+	})
+	t.Run("download requires page and file credentials", func(t *testing.T) {
+		const name = "report.pdf"
+		if _, err := db.Exec(`INSERT INTO resource_page_uses(domain,file_name,original_uri,page_path) VALUES(?,?,?,?)`, domain, name, "", patient); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`INSERT INTO file_access_rules(domain,file_name,access_mode,token,expires_at) VALUES(?,?,'token','download','')`, domain, name); err != nil {
+			t.Fatal(err)
+		}
+		if err := app.writeFileInsideStorage(filepath.Join(app.domainFilesDirForDomain(domain), name), []byte("report"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		for _, test := range []struct {
+			method, query string
+			cookie        *http.Cookie
+			want          int
+		}{
+			{http.MethodGet, "?token=download", doctorSession, 200},
+			{http.MethodHead, "?token=download", doctorSession, 200},
+			{http.MethodGet, "?token=download", nil, 401},
+			{http.MethodGet, "?token=wrong", doctorSession, 403},
+			{http.MethodGet, "", doctorSession, 403},
+			{http.MethodPost, "?token=download", doctorSession, 401},
+			{http.MethodGet, "?token=download&edit", doctorSession, 401},
+		} {
+			request := httptest.NewRequest(test.method, "https://"+domain+"/p/"+name+test.query, nil)
+			request = request.WithContext(contextWithDomain(request.Context(), domain))
+			if test.cookie != nil {
+				request.AddCookie(test.cookie)
+			}
+			response := httptest.NewRecorder()
+			app.servePublicAsset(response, request)
+			if response.Code != test.want || test.want == 200 && test.method == http.MethodGet && response.Body.String() != "report" {
+				t.Errorf("%s %s with cookie=%t: status %d, want %d", test.method, test.query, test.cookie != nil, response.Code, test.want)
+			}
+		}
+	})
+	read(patient, agent, nil, 200)
+	_, grant, err := app.lookupPageLink(domain, doctor, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manage("revoke", "", "", grant.ID)
+	read(patient, doctor, nil, 401)
+	read("/p/scan.pdf", "", doctorSession, 401)
+	read(patient, "", agentSession, 200)
+	if _, err = db.Exec(`UPDATE page_links SET expires=? WHERE link_hash=?`, time.Now().Unix()-1, dirprotect.LinkDigest(agent)); err != nil {
+		t.Fatal(err)
+	}
+	read(patient, "", agentSession, 401)
+	read(patient, agent, nil, 401)
+	read(patient, "", relativeSession, 200)
+	request := httptest.NewRequest("GET", "https://"+domain+"/?ai=page", nil)
+	request.Header.Set("Authorization", "Bearer "+relative)
+	if result := app.readLinkedPage(request, domain, patient); result.Status != 200 {
+		t.Fatal("machine read", result.Status)
+	}
+	if result := app.readLinkedPage(request, domain, "/health/lina"); result.Status != 403 {
+		t.Fatal("machine scope", result.Status)
+	}
+	app.aiCapabilities = aicapability.NewManager()
+	defer app.aiCapabilities.Close()
+	rpc := func(payload string) string {
+		t.Helper()
+		req := httptest.NewRequest("POST", "https://"+domain+"/?mcp", strings.NewReader(payload))
+		req.Header.Set("Authorization", "Bearer "+relative)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		out := httptest.NewRecorder()
+		app.route(out, req)
+		if out.Code != 200 {
+			t.Fatalf("MCP response %d: %s", out.Code, out.Body.String())
+		}
+		return out.Body.String()
+	}
+	discovery := rpc(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+	if !strings.Contains(discovery, "sitebrush_read_page") || strings.Contains(discovery, "sitebrush_update_page") {
+		t.Fatal("MCP tools exceed page scope")
+	}
+	own := rpc(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"sitebrush_read_page","arguments":{"path":"/health/vera"}}}`)
+	if !strings.Contains(own, "protected record") || strings.Contains(own, "Private neighbor") {
+		t.Fatal("MCP scoped page", own)
+	}
+	sibling := rpc(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"sitebrush_read_page","arguments":{"path":"/health/lina"}}}`)
+	if strings.Contains(sibling, "protected record") || !strings.Contains(sibling, "isError") {
+		t.Fatal("MCP sibling access", sibling)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		links, err := app.listPageLinks(request, domain, patient)
+		if err != nil {
+			t.Fatal(err)
+		}
+		complete := len(links) == 3
+		for _, link := range links {
+			complete = complete && link.Visits >= 2 && link.UniqueVisitors == 1
+		}
+		if complete {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("statistics not recorded separately", links)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	_, relativeGrant, err := app.lookupPageLink(domain, relative, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacement := manage("reissue", "Relative", "7", relativeGrant.ID)
+	read(patient, relative, nil, 401)
+	read(patient, replacement, nil, 200)
+	manage("remove", "", "", "")
+	if _, _, err = app.lookupPageLink(domain, replacement, false); err == nil {
+		t.Fatal("removed rule retained grant")
+	}
+}
+
+func TestPageProtectionMenuWebSocket(t *testing.T) {
+	app, db := newTestApplication(t)
+	if _, err := db.Exec(`INSERT INTO users(domain,email,password,is_admin) VALUES('localhost','admin@example.org','test',1)`); err != nil {
+		t.Fatal(err)
+	}
+	cookie := newAdminSessionCookie(t, app, "admin@example.org")
+	req := httptest.NewRequest("GET", "http://localhost/", nil)
+	req.AddCookie(cookie)
+	server := httptest.NewServer(http.HandlerFunc(app.route))
+	defer server.Close()
+	origin := strings.Replace(server.URL, "127.0.0.1", "localhost", 1)
+	command := func(action, csrf string) map[string]any {
+		t.Helper()
+		config, err := websocket.NewConfig("ws"+strings.TrimPrefix(origin, "http")+"/garage?page_password=manage", origin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		config.Header.Set("Cookie", cookie.String())
+		conn, err := websocket.DialConfig(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		conn.SetDeadline(time.Now().Add(5 * time.Second))
+		if err = websocket.JSON.Send(conn, map[string]string{"action": action, "password": "secret", "term": "hour", "name": "Technician", "csrf": csrf}); err != nil {
+			t.Fatal(err)
+		}
+		var response map[string]any
+		if err = websocket.JSON.Receive(conn, &response); err != nil {
+			t.Fatal(err)
+		}
+		return response
+	}
+	if command("protect", "wrong")["error"] == nil {
+		t.Fatal("missing CSRF validation")
+	}
+	if token, ok := command("protect", accountCSRF(req))["token"].(string); !ok || !strings.HasPrefix(token, dirprotect.LinkPrefix) {
+		t.Fatal("missing initial link")
+	}
+	if listing := command("list", accountCSRF(req)); listing["protected"] != true || listing["token"] != nil {
+		t.Fatal("invalid link listing")
+	}
+}
+
+func TestPageLinkPanelAndBatchedVisitorCounts(t *testing.T) {
+	app := newPartitionedTestApplication(t)
+	const domain = "localhost"
+	ctx := contextWithSiteDatabaseCreation(contextWithDomain(context.Background(), domain))
+	if _, err := app.db.ExecContext(ctx, `INSERT INTO users(domain,email,password,is_admin) VALUES(?,?,?,1)`, domain, "owner@example.org", "test"); err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest("GET", "https://localhost/case", nil).WithContext(ctx)
+	call := func(action string, form url.Values) map[string]any {
+		t.Helper()
+		r := request.Clone(ctx)
+		r.PostForm = form
+		w := httptest.NewRecorder()
+		app.managePageLinks(w, r, domain, "/case", action)
+		if w.Code != 200 {
+			t.Fatal(action, w.Code, w.Body.String())
+		}
+		var reply map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &reply); err != nil {
+			t.Fatal(err)
+		}
+		return reply
+	}
+	draft := call("preview", nil)
+	id := draft["id"].(string)
+	token := draft["token"].(string)
+	if _, _, err := app.lookupPageLink(domain, token, false); err == nil {
+		t.Fatal("preview was already active")
+	}
+	if issued := call("protect", url.Values{"password": {"sample"}, "draft_id": {id}}); issued["token"] != token {
+		t.Fatal("saved link differs from preview")
+	}
+	if _, grant, err := app.lookupPageLink(domain, token, false); err != nil || grant.Expires != 0 {
+		t.Fatal("new link must be indefinite", err)
+	}
+	shown := call("show", nil)["links"].([]any)[0].(map[string]any)
+	if shown["Token"] != token {
+		t.Fatal("reopening advanced mode lost the issued token")
+	}
+	friend := call("issue", url.Values{"name": {"Friend"}})["token"].(string)
+	replacement := call("reissue", url.Values{"id": {id}, "term": {"7"}})["token"].(string)
+	if replacement == token {
+		t.Fatal("duration change kept old token")
+	}
+	if _, _, err := app.lookupPageLink(domain, token, false); err == nil {
+		t.Fatal("old token still active")
+	}
+	_, grant, err := app.lookupPageLink(domain, friend, false)
+	if err != nil {
+		t.Fatal("other recipient lost access")
+	}
+	app.pageLinkEvents = make(chan pageLinkEvent, 4)
+	for _, identity := range []struct{ ip, agent string }{{"192.0.2.1:1234", "browser"}, {"192.0.2.1:5678", "browser"}, {"192.0.2.2:2345", "agent"}, {"192.0.2.2:2345", "other browser"}} {
+		request.RemoteAddr = identity.ip
+		request.Header.Set("User-Agent", identity.agent)
+		app.observePageLink(request, domain, grant.ID)
+	}
+	// A full queue must return even with no consumer running.
+	returned := make(chan struct{})
+	go func() { app.observePageLink(request, domain, grant.ID); close(returned) }()
+	select {
+	case <-returned:
+	case <-time.After(time.Second):
+		t.Fatal("full statistics queue blocked reader")
+	}
+	stopped := make(chan struct{})
+	close(stopped)
+	app.recordPageLinkEvents(stopped)
+	links, err := app.listPageLinks(request, domain, "/case")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, link := range links {
+		if link.ID == grant.ID && (link.Visits != 4 || link.UniqueVisitors != 3) {
+			t.Fatalf("visits=%d unique=%d", link.Visits, link.UniqueVisitors)
+		}
+	}
+	addresses := call("addresses", url.Values{"id": {grant.ID}})["addresses"].([]any)
+	if len(addresses) != 2 || addresses[0] != "192.0.2.1" || addresses[1] != "192.0.2.2" {
+		t.Fatal("visitor IP addresses", addresses)
 	}
 }
