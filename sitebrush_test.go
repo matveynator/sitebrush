@@ -41964,3 +41964,83 @@ func TestPageLinkPanelAndBatchedVisitorCounts(t *testing.T) {
 		t.Fatal("visitor IP addresses", addresses)
 	}
 }
+
+func TestPendingMailCleanupReadsBeforeWriting(t *testing.T) {
+	app, _ := newTestApplication(t)
+	enableMailMonitorForTest(t, app)
+	ctx := context.Background()
+	// A busy writer must not delay idle outbox ticks.
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	writerDone := make(chan error, 1)
+	go func() {
+		writerDone <- app.withServerControlDatabaseWrite(ctx, "test-held-writer", func(*sql.DB) error {
+			close(entered)
+			<-release
+			return nil
+		})
+	}()
+	<-entered
+	cleanupDone := make(chan error, 1)
+	go func() {
+		for range 60 {
+			if err := app.cancelPendingBlockedMail(); err != nil {
+				cleanupDone <- err
+				return
+			}
+		}
+		cleanupDone <- nil
+	}()
+	select {
+	case err := <-cleanupDone:
+		if err != nil {
+			t.Error(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("empty outbox waited for the writer")
+	}
+	close(release)
+	if err := <-writerDone; err != nil {
+		t.Fatal(err)
+	}
+
+	block := mailmonitor.IPBlock{Scope: "installation", OriginInstallationID: "sender", IP: "203.0.113.72"}
+	setBlock := func(blocked bool) {
+		t.Helper()
+		if err := app.withMailOutboxTransaction(ctx, "test-mail-block", func(tx *sql.Tx) error {
+			return (mailmonitor.Store{DB: tx}).SetBlock(ctx, block, blocked)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := app.withMailOutboxTransaction(ctx, "test-mail-batch", func(tx *sql.Tx) error {
+		for i := range 257 {
+			task := mailout.Task{ID: fmt.Sprint(i), Route: mailout.RouteLocal, CreatedAt: time.Now().Add(time.Hour), Message: mailout.Message{To: "recipient@fixture-mail.sitebrush.com", InitiatorIP: block.IP, OriginInstallationID: "sender"}}
+			if _, err := mailout.Insert(ctx, tx, task); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	check := func(want int) {
+		t.Helper()
+		if err := app.cancelPendingBlockedMail(); err != nil {
+			t.Fatal(err)
+		}
+		var pending int
+		if err := app.withServerControlDatabaseRead(ctx, "test-pending", func(db *sql.DB) error {
+			return db.QueryRow("SELECT COUNT(*) FROM mail_outbox WHERE status='pending'").Scan(&pending)
+		}); err != nil || pending != want {
+			t.Fatalf("pending %d, want %d: %v", pending, want, err)
+		}
+	}
+	check(257)
+	setBlock(true)
+	check(1)
+	setBlock(false)
+	check(1)
+	setBlock(true)
+	check(0)
+}
