@@ -42082,3 +42082,29 @@ func TestWWWVerificationRejectsSeparateDelegation(t *testing.T) {
 		}
 	}
 }
+
+func TestSiteTreeShowsInheritedPassword(t *testing.T) {
+	application, db := newTestApplication(t)
+	for _, query := range []string{
+		"INSERT INTO users(domain,email,password,is_admin) VALUES('localhost','owner@example.org','test',1)",
+		"INSERT INTO pages(domain,path,title,html,published) VALUES('localhost','/docs/child','Child','',1),('localhost','/docs-other','Public','',1)",
+		"INSERT INTO page_password_rules(domain,path,password_hash) VALUES('localhost','/docs','test-hash')",
+	} {
+		if _, err := db.Exec(query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	request := httptest.NewRequest(http.MethodGet, "http://localhost:8080/?tree", nil)
+	request.AddCookie(newAdminSessionCookie(t, application, "owner@example.org"))
+	response := httptest.NewRecorder()
+	application.siteTreeJSON(response, request)
+	var tree struct {
+		Protected []string `json:"protected_paths"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &tree); err != nil {
+		t.Fatal(err, response.Code)
+	}
+	if !slices.Equal(tree.Protected, []string{"/docs/child", "/docs"}) {
+		t.Fatalf("protected paths: %v", tree.Protected)
+	}
+}

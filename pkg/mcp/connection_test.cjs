@@ -18,6 +18,21 @@ async function checkConnectionAndEditor() {
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), 'Connection page fits mobile');
       assert.equal(await page.locator('.mcp-guide:visible').count(), 0);
       assert.ok(await page.locator('.mcp-clients img').evaluateAll(icons => icons.length === 11 && icons.every(icon => icon.naturalWidth > 0 && new URL(icon.src).origin === location.origin)));
+      for (const colorScheme of ['light', 'dark']) {
+        await page.emulateMedia({ colorScheme });
+        const invisibleIcons = await page.locator('.mcp-clients img').evaluateAll(icons => icons.filter(icon => {
+          const canvas = document.createElement('canvas');
+          canvas.width = canvas.height = 32;
+          const drawing = canvas.getContext('2d');
+          drawing.fillStyle = getComputedStyle(icon).backgroundColor;
+          drawing.fillRect(0, 0, 32, 32);
+          const background = drawing.getImageData(0, 0, 1, 1).data;
+          drawing.drawImage(icon, 0, 0, 32, 32);
+          const pixels = drawing.getImageData(0, 0, 32, 32).data;
+          return !pixels.some((channel, index) => index % 4 !== 3 && Math.abs(channel - background[index % 4]) > 75);
+        }).map(icon => icon.src));
+        assert.deepEqual(invisibleIcons, [], 'Every logo contrasts with its tile in ' + colorScheme);
+      }
       for (const client of ['chatgpt', 'grok', 'claude']) {
         await page.locator('a[href="#guide-' + client + '"]').click();
         assert.equal(await page.locator('.mcp-guide:visible').getAttribute('id'), 'guide-' + client);
