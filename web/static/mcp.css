@@ -1,0 +1,138 @@
+.technical-page .mcp-page {
+    max-width: 860px;
+}
+
+.mcp-page .page-header {
+    flex-wrap: wrap;
+}
+
+.mcp-page > p {
+    max-width: 76ch;
+    margin-block: 0 24px;
+    color: var(--muted);
+}
+
+.mcp-page .authentication-card {
+    width: 100%;
+    margin-block: 16px;
+}
+
+.mcp-page h2 {
+    margin: 0 0 16px;
+    font-size: clamp(18px, 2.4vw, 23px);
+}
+
+.mcp-page p {
+    line-height: 1.55;
+}
+
+.mcp-page section > :last-child,
+.mcp-guide p:last-child {
+    margin-bottom: 0;
+}
+
+.connection-address {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+.connection-address input {
+    flex: 1 1 15rem;
+    min-width: 0;
+    font-family: monospace;
+}
+
+#copy-status {
+    color: var(--muted);
+    margin-block: 8px;
+}
+
+#copy-status:empty {
+    margin: 0;
+}
+
+.mcp-clients {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr));
+    gap: 8px;
+}
+
+.mcp-clients a {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 10px;
+    line-height: 1.25;
+    color: var(--text);
+    background: var(--panel-soft);
+    border: 1px solid var(--border-cyan);
+    border-radius: var(--theme-radius);
+    text-decoration: none;
+}
+
+.mcp-clients a:hover,
+.mcp-clients a[aria-current] {
+    border-color: var(--cyan);
+}
+
+.mcp-clients a[aria-current] {
+    box-shadow: inset 0 0 0 1px var(--cyan);
+}
+
+.mcp-clients a:focus-visible {
+    outline: 2px solid var(--cyan);
+    outline-offset: 2px;
+}
+
+.mcp-clients img {
+    flex: none;
+    box-sizing: border-box;
+    padding: 5px;
+    background: #242a33;
+    border-radius: 8px;
+    object-fit: contain;
+}
+
+.mcp-guide {
+    display: none;
+    margin-top: 20px;
+    padding-top: 16px;
+    border-top: 1px solid var(--border-cyan);
+    scroll-margin-top: 16px;
+}
+
+.mcp-guide:target {
+    display: block;
+}
+
+.mcp-guide h3 {
+    margin-top: 0;
+}
+
+.mcp-guide pre,
+.mcp-example {
+    padding: 12px 16px;
+    background: var(--panel-soft);
+    border-inline-start: 3px solid var(--cyan);
+    border-radius: var(--theme-radius);
+}
+
+.mcp-guide pre {
+    overflow-x: auto;
+    direction: ltr;
+    text-align: start;
+}
+
+
+@media (max-width: 480px) {
+    .mcp-clients {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    .mcp-clients a {
+        flex-direction: column;
+        align-items: flex-start;
+        overflow-wrap: anywhere;
+    }
+}

@@ -5,37 +5,27 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{{if eq .LanguageCode "ru"}}Подключить AI к SiteBrush{{else}}Connect AI to SiteBrush{{end}}</title>
   <link rel="stylesheet" href="/p/static/technical_pages.css">
-  <style>
-    body{margin:0;font:16px/1.6 system-ui,sans-serif;background:#f6f8fa;color:#18212b}
-    main{max-width:860px;margin:auto;padding:28px 20px 56px}h1{line-height:1.2}section{background:#fff;border:1px solid #d8dee5;border-radius:12px;padding:20px;margin:20px 0}
-    .connection-address{display:flex;gap:10px;flex-wrap:wrap}input{font:inherit;padding:10px;flex:1;min-width:180px}button,.action{font:inherit;padding:10px 14px;cursor:pointer}pre{overflow:auto;padding:12px;background:#eef1f5;border-radius:6px}a{color:#155fbb}li{margin:8px 0}code{overflow-wrap:anywhere}#copy-status{min-height:1.6em}
-    @media(prefers-color-scheme:dark){body{background:#101820;color:#e8edf2}section{background:#19232e;border-color:#3c4958}input,button,pre{background:#243140;color:#e8edf2;border-color:#526278}a{color:#8fc6ff}}
-    .mcp-clients{display:grid;grid-template-columns:repeat(auto-fit,minmax(115px,1fr));gap:8px}
-    .mcp-clients a{display:flex;align-items:center;gap:8px;padding:8px;border:1px solid #8794a2;border-radius:8px;color:inherit;text-decoration:none;line-height:1.3}
-    .mcp-clients a:hover,.mcp-clients a:focus-visible{border-color:currentColor;text-decoration:underline}
-    .mcp-clients img{flex:none;box-sizing:border-box;padding:5px;background:#242a33;border:1px solid #596374;border-radius:8px;object-fit:contain}
-    .mcp-guide{display:none}.mcp-guide:target{display:block}
-  </style>
+  <link rel="stylesheet" href="/p/static/mcp.css">
 </head>
-<body><main>
-  <a href="/">{{.Domain}}</a>
+<body class="technical-page"><main class="container mcp-page">
+  <header class="page-header">
+    <h1 class="section-heading"><img class="section-icon" src="/p/static/ai-assistant.svg" alt=""><span>{{if .PublicDemo}}{{if eq .LanguageCode "ru"}}Редактировать демо с AI{{else}}Edit the demo with AI{{end}}{{else if eq .LanguageCode "ru"}}Подключить AI-помощника{{else}}Connect an AI assistant{{end}}</span></h1>
+    <a class="btn btn-outline-secondary" href="/">{{.Domain}}</a>
+  </header>
   {{if .PublicDemo}}
-  <h1>{{if eq .LanguageCode "ru"}}Редактировать демо с AI{{else}}Edit the demo with AI{{end}}</h1>
   <p>{{if eq .LanguageCode "ru"}}Это открытое демо: любой AI-клиент MCP может сразу читать, редактировать и публиковать сайт. Вход, токен и подтверждение владельца не нужны. Изменения общие для всех посетителей и автоматически сбрасываются. Не размещайте здесь личную информацию.{{else}}This is a public demo: any MCP client can immediately read, edit and publish the site. No sign-in, token or owner approval is required. Changes are shared by all visitors and reset automatically. Keep private information out of the demo.{{end}}</p>
   {{else if eq .LanguageCode "ru"}}
-  <h1>Подключить AI-помощника</h1>
   <p>Подключённые помощники могут читать и редактировать сайт через MCP. Вы входите в SiteBrush и выбираете разрешения; пароль аккаунта помощнику не передаётся.</p>
   {{else}}
-  <h1>Connect an AI assistant</h1>
   <p>Connected assistants can read and edit your site using MCP. Sign in to SiteBrush to approve permissions; your account password is never shared with the assistant.</p>
   {{end}}
-  <section>
+  <section class="authentication-card">
     <h2>{{if eq .LanguageCode "ru"}}1. Скопируйте адрес подключения{{else}}1. Copy the connection URL{{end}}</h2>
-    <div class="connection-address"><input id="mcp-url" aria-label="MCP URL" readonly value="{{.MCPURL}}"><button type="button" id="copy-url">{{if eq .LanguageCode "ru"}}Копировать{{else}}Copy{{end}}</button></div>
+    <div class="connection-address"><input class="form-control" dir="ltr" id="mcp-url" aria-label="MCP URL" readonly value="{{.MCPURL}}"><button class="btn btn-primary" type="button" id="copy-url">{{if eq .LanguageCode "ru"}}Копировать{{else}}Copy{{end}}</button></div>
     <p id="copy-status" role="status"></p>
     <p>{{if eq .LanguageCode "ru"}}Этот адрес нужно добавить в настройках MCP вашей AI-системы. На этой странице токен создавать не требуется.{{else}}Add this URL in your AI system's MCP settings. You do not need to create a token on this page.{{end}}</p>
   </section>
-  <section>
+  <section class="authentication-card">
     <h2>{{if eq .LanguageCode "ru"}}2. Выберите способ подключения{{else}}2. Choose your client{{end}}</h2>
     <nav class="mcp-clients" aria-label="{{if eq .LanguageCode "ru"}}Совместимые системы{{else}}Compatible systems{{end}}">
       {{range .Clients}}<a href="#guide-{{.ID}}"><img src="/p/static/ai-icons/{{.Icon}}.svg" width="32" height="32" alt="">{{.Name}}</a>{{end}}
@@ -54,19 +44,27 @@
     </article>
     {{end}}
   </section>
-  <section>
+  <section class="authentication-card">
     <h2>{{if eq .LanguageCode "ru"}}3. Дайте помощнику задание{{else}}3. Give your assistant a task{{end}}</h2>
-    <p>{{if eq .LanguageCode "ru"}}Например: «Изучи страницы сайта и посещаемость, предложи улучшения главной страницы и подготовь черновик. Покажи изменения перед публикацией».{{else}}For example: “Read the site's pages and traffic report, suggest homepage improvements and prepare a draft. Show me the changes before publishing.”{{end}}</p>
+    <p class="mcp-example">{{if eq .LanguageCode "ru"}}Например: «Изучи страницы сайта и посещаемость, предложи улучшения главной страницы и подготовь черновик. Покажи изменения перед публикацией».{{else}}For example: “Read the site's pages and traffic report, suggest homepage improvements and prepare a draft. Show me the changes before publishing.”{{end}}</p>
     <p>{{if eq .LanguageCode "ru"}}Доступны страницы, файлы, импорт, история изменений, защита паролем, заморозка, публикация и обезличенная аналитика — в пределах выданных прав. Изменения содержимого сохраняются как черновики. Публикация применяет все ожидающие изменения сайта. Защита паролем применяется сразу и распространяется на вложенные страницы.{{else}}Available tools include pages, files, imports, revision history, password protection, freezing, publication and aggregate analytics, according to your granted permissions. Content changes are drafts. Publishing applies all pending site changes. Password protection applies immediately to the page and its descendants.{{end}}</p>
-    {{if .PublicDemo}}<p>{{if eq .LanguageCode "ru"}}Помощник начинает с <code>sitebrush_get_access</code> и <code>sitebrush_get_guide</code>. Отправка ссылки в обычный чат сама по себе не подключает инструменты MCP.{{else}}The assistant starts with <code>sitebrush_get_access</code> and <code>sitebrush_get_guide</code>. Pasting the URL into a regular chat alone does not connect MCP tools.{{end}}</p>{{else if .SignedIn}}<p><a class="action" href="/?profile#ai-access">{{if eq .LanguageCode "ru"}}Разрешения и отзыв подключений{{else}}Permissions and connection revocation{{end}}</a></p>{{else}}<p><a class="action" href="{{.LoginURL}}">{{if eq .LanguageCode "ru"}}Войти в SiteBrush{{else}}Sign in to SiteBrush{{end}}</a></p>{{end}}
+    {{if .PublicDemo}}<p>{{if eq .LanguageCode "ru"}}Помощник начинает с <code>sitebrush_get_access</code> и <code>sitebrush_get_guide</code>. Отправка ссылки в обычный чат сама по себе не подключает инструменты MCP.{{else}}The assistant starts with <code>sitebrush_get_access</code> and <code>sitebrush_get_guide</code>. Pasting the URL into a regular chat alone does not connect MCP tools.{{end}}</p>{{else if .SignedIn}}<p><a class="btn btn-outline-secondary" href="/?profile#ai-access">{{if eq .LanguageCode "ru"}}Разрешения и отзыв подключений{{else}}Permissions and connection revocation{{end}}</a></p>{{else}}<p><a class="btn btn-outline-secondary" href="{{.LoginURL}}">{{if eq .LanguageCode "ru"}}Войти в SiteBrush{{else}}Sign in to SiteBrush{{end}}</a></p>{{end}}
   </section>
-  <section>
+  <section class="authentication-card">
     <h2>{{if eq .LanguageCode "ru"}}Если подключение не работает{{else}}If the connection fails{{end}}</h2>
     {{if not .PublicDemo}}<p>{{if eq .LanguageCode "ru"}}Если стелс режим выключен, подключение доступно любой AI-системе. Войдите в SiteBrush и подтвердите разрешения в окне OAuth. При включённом стелс режиме служебные страницы видны только с разрешённых IP администратора.{{else}}When stealth mode is off, any AI client can discover this connection. Sign in to SiteBrush and approve its permissions in OAuth. With stealth mode on, service pages are available only from allowed administrator IPs.{{end}}</p>{{else}}<p>{{if eq .LanguageCode "ru"}}Демо доступно с любого IP без OAuth. Укажите адрес в настройках удалённого MCP-сервера и включите инструменты SiteBrush в разговоре.{{else}}The demo accepts any IP without OAuth. Add the URL as a remote MCP server and enable the SiteBrush tools in your conversation.{{end}}</p>{{end}}
     <p><a href="/?ai">{{if eq .LanguageCode "ru"}}Открыть встроенный AI-редактор{{else}}Open the built-in AI editor{{end}}</a> · <a href="/?profile#ai-access">{{if eq .LanguageCode "ru"}}Настройки AI{{else}}AI settings{{end}}</a></p>
   </section>
 </main>
 <script>
+function markSelectedClient() {
+  for (const link of document.querySelectorAll('.mcp-clients a')) {
+    if (link.hash === location.hash) link.setAttribute('aria-current', 'location');
+    else link.removeAttribute('aria-current');
+  }
+}
+window.addEventListener('hashchange', markSelectedClient);
+markSelectedClient();
 document.getElementById('copy-url').addEventListener('click', async function copyConnectionURL() {
   const addressInput = document.getElementById('mcp-url');
   const copyStatus = document.getElementById('copy-status');
