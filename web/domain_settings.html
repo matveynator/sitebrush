@@ -181,7 +181,7 @@
         </div>
 
         <div class="status-list">
-          {{if .TXTVerified}}<span class="status-ok">{{index $.T "domain_settings_txt_ok"}}</span>{{else}}<span class="status-bad">{{index $.T "domain_settings_txt_missing"}}</span>{{end}}
+          {{if .InheritedWWW}}{{else if .TXTVerified}}<span class="status-ok">{{index $.T "domain_settings_txt_ok"}}</span>{{else}}<span class="status-bad">{{index $.T "domain_settings_txt_missing"}}</span>{{end}}
           {{if .ARecordVerified}}<span class="status-ok">{{index $.T "domain_settings_a_ok"}}</span>{{else}}<span class="status-bad">{{index $.T "domain_settings_a_missing"}}</span>{{end}}
           {{if .IsActive}}<span class="status-ok">{{index $.T "domain_settings_active"}}</span>{{else}}<span class="status-bad">{{index $.T "domain_settings_inactive"}}</span>{{end}}
           {{if .AutomaticSSL.CertificateValid}}<span class="status-ok">{{index $.T "domain_settings_ssl_valid"}}</span>{{else}}<span class="status-bad">{{index $.T "domain_settings_ssl_invalid"}}</span>{{end}}
@@ -193,12 +193,12 @@
         <details class="settings-disclosure settings-alias-details">
           <summary>{{index $.T "domain_settings_details_label"}}</summary>
         <div class="dns-record-list">
-          <div class="dns-record-row">
+          {{if not .InheritedWWW}}<div class="dns-record-row">
             <span class="dns-record-type">TXT</span>
             <span class="dns-record-field"><span>{{index $.T "domain_settings_dns_host_label"}}</span><code>{{.DNSHostName}}</code></span>
             <span class="dns-record-field"><span>{{index $.T "domain_settings_dns_value_label"}}</span><code>sitebrush={{.VerificationToken}}</code></span>
             <span class="dns-record-help">{{index $.T "domain_settings_dns_txt_help"}}</span>
-          </div>
+          </div>{{end}}
           {{if $.ExternalIP}}
           <div class="dns-record-row">
             <span class="dns-record-type">{{$.ExternalIPRecordType}}</span>

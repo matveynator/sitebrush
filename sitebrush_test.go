@@ -42044,3 +42044,41 @@ func TestPendingMailCleanupReadsBeforeWriting(t *testing.T) {
 	setBlock(true)
 	check(0)
 }
+
+func TestMailDiagnosticUsesPublishedPTRAndAddress(t *testing.T) {
+	previous := exchangeDNSMessage
+	defer func() { exchangeDNSMessage = previous }()
+	domain := "example.org"
+	address := net.ParseIP("195.201.87.33")
+	exchangeDNSMessage = func(_ context.Context, _ string, name dnsmessage.Name, kind dnsmessage.Type) (dnsmessage.Message, error) {
+		answer := dnsmessage.Resource{Header: dnsmessage.ResourceHeader{Name: name, Type: kind, Class: dnsmessage.ClassINET}}
+		switch name.String() {
+		case "33.87.201.195.in-addr.arpa.":
+			answer.Body = &dnsmessage.PTRResource{PTR: mustDNSNameForTest(domain + ".")}
+		case "example.org.":
+			answer.Body = &dnsmessage.AResource{A: [4]byte{195, 201, 87, 33}}
+		default:
+			return dnsmessage.Message{}, os.ErrNotExist
+		}
+		return dnsmessage.Message{Answers: []dnsmessage.Resource{answer}}, nil
+	}
+	if err := verifyPublicMailAddress(context.Background(), address, domain); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWWWVerificationRejectsSeparateDelegation(t *testing.T) {
+	previous := exchangeDNSMessage
+	defer func() { exchangeDNSMessage = previous }()
+	name := mustDNSNameForTest("www.example.org.")
+	delegation := dnsmessage.Resource{Header: dnsmessage.ResourceHeader{Name: name, Type: dnsmessage.TypeNS, Class: dnsmessage.ClassINET}, Body: &dnsmessage.NSResource{NS: mustDNSNameForTest("ns.example.org.")}}
+	for _, message := range []dnsmessage.Message{{Authorities: []dnsmessage.Resource{delegation}}, {Answers: []dnsmessage.Resource{delegation}}} {
+		exchangeDNSMessage = func(context.Context, string, dnsmessage.Name, dnsmessage.Type) (dnsmessage.Message, error) {
+			return message, nil
+		}
+		_, err := walkPublicDNS(context.Background(), name, dnsmessage.TypeNS, authoritativeDNSRootServers, 0, true)
+		if err == nil || errors.Is(err, errPublicDNSAbsent) {
+			t.Fatal("delegated WWW accepted")
+		}
+	}
+}

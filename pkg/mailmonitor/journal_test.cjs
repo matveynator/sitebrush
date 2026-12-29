@@ -126,7 +126,7 @@ diagnosticsContext.renderIncidentHelp(mailDNS, {
 assert.equal(descendants(mailDNS).find(element => element.tagName === 'textarea').value, '@ IN TXT "v=spf1 ip4:46.4.4.46 ip6:2a01:4f8:13b:4224::2 mx -all"');
 assert.match(text(mailDNS), /@ IN SPF "v=spf1/);
 assert.match(text(mailDNS), /46\.4\.4\.46 → sitebrush\.com\./);
-assert.match(text(mailDNS), /@ IN AAAA 2a01:4f8:13b:4224::2/);
+assert.doesNotMatch(text(mailDNS), /@ IN AAAA 2a01:4f8:13b:4224::2/);
 assert.match(text(mailDNS), /sitebrush\.com\. → 127\.0\.0\.1/);
 
 const diagnosticsPanel = new Element('section');

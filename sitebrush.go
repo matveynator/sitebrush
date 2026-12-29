@@ -376,6 +376,7 @@ type systemMailRouteSnapshot struct {
 }
 
 type systemMailDNSCheck struct {
+	deferred  bool
 	domain    string
 	primary   string
 	addresses []net.IP
@@ -4472,6 +4473,7 @@ type DomainAlias struct {
 	Domain            string
 	DNSHostName       string
 	VerificationToken string
+	InheritedWWW      bool
 	TXTVerified       bool
 	ARecordVerified   bool
 	IsActive          bool
@@ -4936,6 +4938,9 @@ type controlIncident struct {
 	Domain        string               `json:"domain,omitempty"`
 	Source        string               `json:"source,omitempty"`
 	SPF           string               `json:"spf,omitempty"`
+	LastReliable  time.Time            `json:"lastReliable,omitzero"`
+	SPFReady      bool                 `json:"spfReady,omitempty"`
+	Deferred      bool                 `json:"deferred,omitempty"`
 	SPFNeedsMerge bool                 `json:"spfNeedsMerge,omitempty"`
 	MailIPs       []string             `json:"mailIPs,omitempty"`
 	PTRIssues     []string             `json:"ptrIssues,omitempty"`
@@ -5094,7 +5099,7 @@ func (a *App) runControlIncidentJournal(stop <-chan struct{}, requests <-chan co
 				case request.event.ID != "":
 					// Closed records keep the occurrence history. Only an open record can absorb new observations.
 					index := slices.IndexFunc(next, func(event controlIncident) bool {
-						return event.ID == request.event.ID && event.ClosedAt.IsZero()
+						return event.ID == request.event.ID && (event.ClosedAt.IsZero() || (event.Event == "smtp-spf" && event.ClosedBy == "SiteBrush"))
 					})
 					event := request.event
 					var previous controlIncident
@@ -5102,14 +5107,30 @@ func (a *App) runControlIncidentJournal(stop <-chan struct{}, requests <-chan co
 						previous = next[index]
 					}
 					if request.transition {
-						if !event.Active && !previous.Active {
+						if !event.Active && !previous.Active && event.Event != "smtp-spf" {
 							request.reply <- controlIncidentResponse{}
 							continue
 						}
 						if previous.Active != event.Active || previous.Detail != event.Detail {
 							log.Print(diagnosticlog.BoundedLine(fmt.Sprintf("CONTROL INCIDENT id=%s event=%s active=%t %s", event.ID, event.Event, event.Active, event.Detail)))
 						}
-						event = mergeControlIncident(previous, event)
+						if event.Deferred && previous.ID != "" {
+							if !previous.Deferred {
+								previous.LastReliable = previous.Updated
+							}
+							previous.Updated = event.Updated
+							previous.Deferred = true
+							event = previous
+						} else {
+							event = mergeControlIncident(previous, event)
+							if event.Event == "smtp-spf" && !event.Active && !event.Deferred {
+								event.ClosedBy = "SiteBrush"
+								event.ClosedAt = previous.ClosedAt
+								if event.ClosedAt.IsZero() {
+									event.ClosedAt = event.Updated
+								}
+							}
+						}
 					} else {
 						event.ReviewedAt, event.ReviewedBy = previous.ReviewedAt, previous.ReviewedBy
 					}
@@ -19165,6 +19186,26 @@ func (a *App) mcpRequestTrace(w http.ResponseWriter, r *http.Request, domain, en
 	return func(phase, operation, outcome string) { trace.log(a, phase, operation, outcome) }
 }
 
+type mcpClientGuide struct {
+	ID, Name, Russian, English, Docs string
+}
+
+func mcpClientGuides() []mcpClientGuide {
+	return []mcpClientGuide{
+		{"chatgpt", "ChatGPT", "В ChatGPT откройте Plugins → «+» → Add custom MCP server. Возможность подключения зависит от тарифа и прав в рабочем пространстве.", "In ChatGPT open Plugins → + → Add custom MCP server. Availability depends on your plan and workspace permissions.", "https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt"},
+		{"claude", "Claude", "В Claude откройте Customize → Connectors → Add custom connector.", "In Claude open Customize → Connectors → Add custom connector.", "https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp"},
+		{"grok", "Grok", "В Grok откройте Connectors → New Connector → Custom.", "In Grok open Connectors → New Connector → Custom.", "https://docs.x.ai/grok/connectors"},
+		{"cursor", "Cursor", "Откройте настройки Cursor → Tools & MCP и добавьте сервер в mcp.json по образцу ниже.", "Open Cursor settings → Tools & MCP and add the server to mcp.json as shown below.", "https://prod.cursor.com/help/customization/mcp"},
+		{"copilot", "GitHub Copilot / VS Code", "В палитре команд VS Code выполните MCP: Add Server и выберите HTTP. Затем включите инструменты SiteBrush в режиме Agent.", "In the VS Code Command Palette run MCP: Add Server and choose HTTP. Enable the SiteBrush tools in Agent mode.", "https://code.visualstudio.com/docs/agent-customization/mcp-servers"},
+		{"gemini-cli", "Gemini CLI", "Выполните команду в терминале и откройте /mcp в Gemini CLI.", "Run the command in your terminal, then open /mcp in Gemini CLI.", "https://github.com/google-gemini/gemini-cli/blob/main/docs/tools/mcp-server.md"},
+		{"qwen-code", "Qwen Code", "Выполните команду в терминале и откройте /mcp в Qwen Code.", "Run the command in your terminal, then open /mcp in Qwen Code.", "https://qwenlm.github.io/qwen-code-docs/ru/users/features/mcp/"},
+		{"kimi-code", "Kimi Code", "В Kimi Code откройте /mcp-config и добавьте удалённый HTTP-сервер.", "In Kimi Code open /mcp-config and add a remote HTTP server.", "https://moonshotai.github.io/kimi-code/en/customization/mcp.html"},
+		{"jan", "Jan", "В Jan откройте Settings → MCP Servers → Add и выберите HTTP.", "In Jan open Settings → MCP Servers → Add and select HTTP.", "https://docs.jan.ai/desktop/integrations/mcp-servers"},
+		{"lm-studio", "LM Studio", "В LM Studio откройте настройки MCP и добавьте сервер в mcp.json по образцу ниже.", "In LM Studio open the MCP settings and add the server to mcp.json as shown below.", "https://lmstudio.ai/docs/integrations/mcp-remote"},
+		{"open-webui", "Open WebUI", "В панели администратора откройте Settings → External Tools и добавьте сервер MCP (Streamable HTTP).", "In the Admin Panel open Settings → External Tools and add an MCP (Streamable HTTP) server.", "https://docs.openwebui.com/features/extensibility/mcp/"},
+	}
+}
+
 func (a *App) siteMCPRoute(w http.ResponseWriter, r *http.Request) bool {
 	endpoint := siteMCPEndpoint(r)
 	if endpoint == "" {
@@ -19203,7 +19244,7 @@ func (a *App) siteMCPRoute(w http.ResponseWriter, r *http.Request) bool {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			outcome = "instructions"
 			if r.Method == http.MethodGet {
-				a.render(w, r, "mcp.html", map[string]any{"MCPURL": resource, "SignedIn": a.isAdminRequest(r), "LoginURL": loginURLForRequest(r), "PublicDemo": publicDemo})
+				a.render(w, r, "mcp.html", map[string]any{"MCPURL": resource, "Clients": mcpClientGuides(), "SignedIn": a.isAdminRequest(r), "LoginURL": loginURLForRequest(r), "PublicDemo": publicDemo})
 			}
 			return true
 		}
@@ -40932,15 +40973,30 @@ func (a *App) inspectSystemMailRoute(dnsChecks chan<- systemMailDNSCheck) system
 		return snapshot
 	}
 	snapshot.domain = systemDomain
-	ipRecords, ipErr := lookupIPRecords(systemDomain)
-	txtRecords, txtErr := lookupTXTRecords(systemDomain)
+	var inventory serverip.Snapshot
 	var serverIPs []net.IP
 	if a.webPublicIPs != nil {
-		inventory, err := a.webIPSnapshot(lookupContext.Done())
+		var err error
+		inventory, err = a.webIPSnapshot(lookupContext.Done())
 		if err != nil {
 			snapshot.err = err
 			return snapshot
 		}
+		if !slices.ContainsFunc(inventory.Addresses, func(ip serverip.Address) bool { return ip.Source == "outgoing" && ip.Active && ip.Public }) && dnsChecks != nil {
+			select {
+			case dnsChecks <- systemMailDNSCheck{domain: systemDomain, deferred: true}:
+			default:
+			}
+			dnsChecks = nil
+			if len(inventory.Candidates()) == 0 {
+				snapshot.err = errors.New("waiting for external IP discovery")
+				return snapshot
+			}
+		}
+	}
+	ipRecords, ipErr := lookupIPRecords(systemDomain)
+	txtRecords, txtErr := lookupTXTRecords(systemDomain)
+	if a.webPublicIPs != nil {
 		primary := inventory.Primary(ipRecords)
 		serverIPs = []net.IP{net.ParseIP(primary)}
 		if dnsChecks != nil {
@@ -40969,14 +41025,36 @@ func (a *App) inspectSystemMailRoute(dnsChecks chan<- systemMailDNSCheck) system
 }
 
 func (a *App) runSystemMailDNSChecks(stop <-chan struct{}, checks <-chan systemMailDNSCheck) {
+	var next time.Time
+	deferred := false
+	for _, incident := range a.exchangeControlIncident(controlIncidentRequest{}, stop).Incidents {
+		if incident.Event == "smtp-spf" && incident.Updated.Add(time.Hour).After(next) {
+			next = incident.Updated.Add(time.Hour)
+			deferred = incident.Deferred
+		}
+	}
 	for {
 		select {
 		case <-stop:
 			return
 		case check := <-checks:
+			if time.Now().Before(next) && !(deferred && !check.deferred) {
+				continue
+			}
+			next = time.Now().Add(time.Hour)
+			deferred = check.deferred
+			if check.deferred || len(check.addresses) == 0 {
+				a.recordMailDNSDeferred(check)
+				continue
+			}
 			a.checkSystemMailDNS(stop, check)
+			a.refreshDomainAliasVerification(contextWithDomain(context.Background(), check.domain), check.domain, "www."+check.domain, check.primary)
 		}
 	}
+}
+
+func (a *App) recordMailDNSDeferred(check systemMailDNSCheck) {
+	a.recordMailIncident(controlIncident{ID: "smtp-spf-" + check.domain, Event: "smtp-spf", Domain: check.domain, Deferred: true, Detail: "Waiting for public DNS or an external IP"})
 }
 
 func (a *App) checkSystemMailDNS(stop <-chan struct{}, check systemMailDNSCheck) {
@@ -40989,15 +41067,23 @@ func (a *App) checkSystemMailDNS(stop <-chan struct{}, check systemMailDNSCheck)
 		case <-boundary.Done():
 		}
 	}()
+	if check.lookupErr != nil && !errors.Is(check.lookupErr, errPublicDNSAbsent) {
+		a.recordMailDNSDeferred(check)
+		return
+	}
 	var issues []string
 	for _, address := range check.addresses {
 		if errors.Is(boundary.Err(), context.Canceled) {
 			return
 		}
 		lookup, finish := context.WithTimeout(boundary, 3*time.Second)
-		err := verifySMTPReverseDNS(lookup, net.DefaultResolver, address, check.domain)
+		err := verifyPublicMailAddress(lookup, address, check.domain)
 		finish()
 		if err != nil {
+			if !errors.Is(err, errSMTPSourceReverseDNS) {
+				a.recordMailDNSDeferred(check)
+				return
+			}
 			issues = append(issues, address.String()+" · "+mailmonitor.SafeError(err))
 		}
 	}
@@ -41007,6 +41093,83 @@ func (a *App) checkSystemMailDNS(stop <-chan struct{}, check systemMailDNSCheck)
 	default:
 	}
 	a.recordSystemMailDNS(boundary, check, issues)
+}
+
+// Each diagnostic owns its resolver so transient failures survive SPF's boolean result.
+type mailDiagnosticResolver struct{ unavailable error }
+
+func (r *mailDiagnosticResolver) query(ctx context.Context, host string, kind dnsmessage.Type) (dnsmessage.Message, error) {
+	message, err := lookupAuthoritativeDNSMessage(ctx, host, kind, 0)
+	if err != nil && !errors.Is(err, errPublicDNSAbsent) {
+		r.unavailable = err
+	}
+	return message, err
+}
+
+func (r *mailDiagnosticResolver) LookupIP(ctx context.Context, network, host string) ([]net.IP, error) {
+	kind := dnsmessage.TypeAAAA
+	if network == "ip4" {
+		kind = dnsmessage.TypeA
+	}
+	message, err := r.query(ctx, host, kind)
+	return ipRecordsFromDNSMessage(message), err
+}
+
+func (r *mailDiagnosticResolver) LookupMX(ctx context.Context, host string) ([]*net.MX, error) {
+	message, err := r.query(ctx, host, dnsmessage.TypeMX)
+	var hosts []*net.MX
+	for _, answer := range message.Answers {
+		if mx, ok := answer.Body.(*dnsmessage.MXResource); ok {
+			hosts = append(hosts, &net.MX{Host: mx.MX.String(), Pref: mx.Pref})
+		}
+	}
+	return hosts, err
+}
+
+func (r *mailDiagnosticResolver) LookupTXT(ctx context.Context, host string) ([]string, error) {
+	message, err := r.query(ctx, host, dnsmessage.TypeTXT)
+	var records []string
+	for _, answer := range message.Answers {
+		if txt, ok := answer.Body.(*dnsmessage.TXTResource); ok {
+			records = append(records, strings.Join(txt.TXT, ""))
+		}
+	}
+	return records, err
+}
+
+func verifyPublicMailAddress(ctx context.Context, address net.IP, domain string) error {
+	var reverse strings.Builder
+	if v4 := address.To4(); v4 != nil {
+		fmt.Fprintf(&reverse, "%d.%d.%d.%d.in-addr.arpa", v4[3], v4[2], v4[1], v4[0])
+	} else {
+		for i := len(address) - 1; i >= 0; i-- {
+			fmt.Fprintf(&reverse, "%x.%x.", address[i]&15, address[i]>>4)
+		}
+		reverse.WriteString("ip6.arpa")
+	}
+	ptr, err := lookupAuthoritativeDNSMessage(ctx, reverse.String(), dnsmessage.TypePTR, 0)
+	if err != nil && !errors.Is(err, errPublicDNSAbsent) {
+		return err
+	}
+	for _, answer := range ptr.Answers {
+		name, ok := answer.Body.(*dnsmessage.PTRResource)
+		if !ok || !strings.EqualFold(strings.TrimSuffix(name.PTR.String(), "."), domain) {
+			continue
+		}
+		family := dnsmessage.TypeAAAA
+		if address.To4() != nil {
+			family = dnsmessage.TypeA
+		}
+		forward, err := lookupAuthoritativeDNSMessage(ctx, domain, family, 0)
+		if err != nil && !errors.Is(err, errPublicDNSAbsent) {
+			return err
+		}
+		if slices.ContainsFunc(ipRecordsFromDNSMessage(forward), address.Equal) {
+			return nil
+		}
+		return fmt.Errorf("%w: %s → %v", errSMTPSourceReverseDNS, domain, ipRecordsFromDNSMessage(forward))
+	}
+	return fmt.Errorf("%w: PTR does not match %s", errSMTPSourceReverseDNS, domain)
 }
 
 func (a *App) recordSystemMailDNS(ctx context.Context, check systemMailDNSCheck, ptrIssues []string) {
@@ -41019,7 +41182,14 @@ func (a *App) recordSystemMailDNS(ctx context.Context, check systemMailDNSCheck,
 	for _, address := range check.addresses {
 		incident.MailIPs = append(incident.MailIPs, address.String())
 		lookup, finish := context.WithTimeout(ctx, 3*time.Second)
-		if check.lookupErr == nil && !smtpSPFAllows(lookup, check.domain, check.records, address) {
+		resolver := mailDiagnosticResolver{}
+		budget := 10
+		if check.lookupErr == nil && !smtpSPFMatch(lookup, &resolver, check.domain, check.records, address, &budget) {
+			if resolver.unavailable != nil {
+				finish()
+				a.recordMailDNSDeferred(check)
+				return
+			}
 			missing = append(missing, address.String())
 		}
 		finish()
@@ -41030,6 +41200,7 @@ func (a *App) recordSystemMailDNS(ctx context.Context, check systemMailDNSCheck,
 	case len(missing) > 0 || invalid:
 		incident.Detail = fmt.Sprintf("SPF needs attention · domain=%s primary=%s covered=%d/%d missing=%s", check.domain, check.primary, len(check.addresses)-len(missing), len(check.addresses), strings.Join(missing, ","))
 	default:
+		incident.SPFReady = true
 		incident.Detail = "SPF covers the public addresses of " + check.domain
 	}
 	if len(ptrIssues) > 0 {
@@ -57468,6 +57639,8 @@ func lookupAuthoritativeIPRecords(domain string) ([]net.IP, error) {
 	return dedupeIPRecords(ipRecords), nil
 }
 
+var errPublicDNSAbsent = errors.New("DNS record absent")
+
 func lookupAuthoritativeDNSMessage(ctx context.Context, domain string, recordType dnsmessage.Type, depth int) (dnsmessage.Message, error) {
 	domainName, err := dnsMessageName(domain)
 	if err != nil {
@@ -57477,6 +57650,9 @@ func lookupAuthoritativeDNSMessage(ctx context.Context, domain string, recordTyp
 }
 
 func lookupAuthoritativeDNSMessageForName(ctx context.Context, domainName dnsmessage.Name, recordType dnsmessage.Type, nameServerIPs []string, depth int) (dnsmessage.Message, error) {
+	return walkPublicDNS(ctx, domainName, recordType, nameServerIPs, depth, false)
+}
+func walkPublicDNS(ctx context.Context, domainName dnsmessage.Name, recordType dnsmessage.Type, nameServerIPs []string, depth int, rejectExactDelegation bool) (dnsmessage.Message, error) {
 	if depth > authoritativeDNSMaxDepth {
 		return dnsmessage.Message{}, fmt.Errorf("authoritative DNS lookup exceeded recursion depth for %s", domainName.String())
 	}
@@ -57486,13 +57662,26 @@ func lookupAuthoritativeDNSMessageForName(ctx context.Context, domainName dnsmes
 		if err != nil {
 			return dnsmessage.Message{}, err
 		}
+		if rejectExactDelegation {
+			for _, referral := range message.Authorities {
+				if referral.Header.Type == dnsmessage.TypeNS && strings.EqualFold(referral.Header.Name.String(), domainName.String()) {
+					return dnsmessage.Message{}, errors.New("independently delegated www")
+				}
+			}
+		}
+		if rejectExactDelegation && messageHasAnswer(message, domainName, dnsmessage.TypeNS) {
+			return dnsmessage.Message{}, errors.New("independently delegated www")
+		}
 		if message.Header.RCode == dnsmessage.RCodeNameError {
-			return dnsmessage.Message{}, fmt.Errorf("authoritative DNS name %s does not exist", domainName.String())
+			return dnsmessage.Message{}, fmt.Errorf("%w: authoritative DNS name %s does not exist", errPublicDNSAbsent, domainName.String())
 		}
 		if messageHasAnswer(message, domainName, recordType) {
 			return message, nil
 		}
 		if cnameName, ok := cnameAnswerTarget(message, domainName); ok {
+			if rejectExactDelegation && recordType == dnsmessage.TypeNS {
+				return dnsmessage.Message{}, errPublicDNSAbsent
+			}
 			return lookupAuthoritativeDNSMessageForName(ctx, cnameName, recordType, authoritativeDNSRootServers, depth+1)
 		}
 		nextNameServerIPs, err := referralNameServerIPs(ctx, message, depth+1)
@@ -57501,7 +57690,7 @@ func lookupAuthoritativeDNSMessageForName(ctx context.Context, domainName dnsmes
 		}
 		if len(nextNameServerIPs) == 0 {
 			if messageHasSOA(message) {
-				return dnsmessage.Message{}, fmt.Errorf("authoritative DNS record %s %s not found", domainName.String(), recordType.String())
+				return dnsmessage.Message{}, fmt.Errorf("%w: authoritative DNS record %s %s not found", errPublicDNSAbsent, domainName.String(), recordType.String())
 			}
 			return dnsmessage.Message{}, fmt.Errorf("authoritative DNS server %s returned no usable referral for %s", nameServerIP, domainName.String())
 		}
@@ -59373,6 +59562,35 @@ func (a *App) refreshDomainAliasVerification(ctx context.Context, siteDomain str
 	} else {
 		aRecordVerified = domainARecordMatches(aliasDomain, externalIP)
 	}
+	if !txtVerified && aRecordVerified && aliasDomain == "www."+siteDomain && a.systemWWWStorageDomain(ctx, aliasDomain) == siteDomain {
+		var claims int
+		err := a.withServerControlDatabaseRead(ctx, "www-domain-ownership", func(db *sql.DB) error {
+			return db.QueryRowContext(ctx, "SELECT COUNT(*) FROM site_registry WHERE domain=?", aliasDomain).Scan(&claims)
+		})
+		if err == nil && claims == 0 {
+			name, err := dnsMessageName(aliasDomain)
+			if err == nil {
+				boundary, cancel := context.WithTimeout(ctx, 8*time.Second)
+				var records []net.IP
+				_, nsErr := walkPublicDNS(boundary, name, dnsmessage.TypeNS, authoritativeDNSRootServers, 0, true)
+				reliable := errors.Is(nsErr, errPublicDNSAbsent)
+				for _, family := range []dnsmessage.Type{dnsmessage.TypeA, dnsmessage.TypeAAAA} {
+					answer, err := walkPublicDNS(boundary, name, family, authoritativeDNSRootServers, 0, true)
+					if err != nil && !errors.Is(err, errPublicDNSAbsent) {
+						reliable = false
+						break
+					}
+					records = append(records, ipRecordsFromDNSMessage(answer)...)
+				}
+				addresses := []net.IP{net.ParseIP(externalIP)}
+				if a.webPublicIPs != nil {
+					addresses, _ = a.webIPCandidates()
+				}
+				txtVerified = reliable && domainIPRecordsMatchAll(records, addresses)
+				cancel()
+			}
+		}
+	}
 	lastCheckedAt := time.Now().Format(time.RFC3339)
 	_, _ = a.db.ExecContext(ctx, `UPDATE domain_aliases SET is_verified=?, dns_a_ok=?, last_checked_at=? WHERE primary_domain=? AND alias_domain=?`,
 		boolToInt(txtVerified), boolToInt(aRecordVerified), lastCheckedAt, siteDomain, aliasDomain)
@@ -60701,6 +60919,7 @@ func (a *App) listDomainAliases(ctx context.Context, siteDomain string) ([]Domai
 		domainAlias.VerificationToken = verificationToken.String
 		domainAlias.LastCheckedAt = lastCheckedAt.String
 		domainAlias.TXTVerified = txtVerified == 1
+		domainAlias.InheritedWWW = domainAlias.TXTVerified && domainAlias.Domain == "www."+siteDomain
 		domainAlias.ARecordVerified = aRecordVerified == 1
 		domainAlias.IsSelected = isSelected == 1
 		domainAlias.IsActive = domainAlias.TXTVerified && domainAlias.ARecordVerified

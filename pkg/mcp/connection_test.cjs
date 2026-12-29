@@ -16,6 +16,12 @@ async function checkConnectionAndEditor() {
       assert.match(await page.textContent('body'), /claude mcp add --transport http/);
       assert.ok(await page.locator('a[href*="login"]').count(), 'Instructions work before sign-in');
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), 'Connection page fits mobile');
+      assert.equal(await page.locator('.mcp-guide:visible').count(), 0);
+      assert.ok(await page.locator('.mcp-clients img').evaluateAll(icons => icons.length === 11 && icons.every(icon => icon.naturalWidth > 0 && new URL(icon.src).origin === location.origin)));
+      for (const client of ['chatgpt', 'grok', 'claude']) {
+        await page.locator('a[href="#guide-' + client + '"]').click();
+        assert.equal(await page.locator('.mcp-guide:visible').getAttribute('id'), 'guide-' + client);
+      }
       const cookieSeparator = cookieText.indexOf('=');
       await browserContext.addCookies([{ name: cookieText.slice(0, cookieSeparator), value: cookieText.slice(cookieSeparator + 1), url: fixtureURL }]);
       let availableVersion = '938';
