@@ -33,7 +33,7 @@ export function openPageProtection(pagePath, csrf, labels) {
   shadow.append(stylesheet);
   document.body.append(host);
 
-  const model = {protected:false, links:[], draft:null, selectedID:"", busy:false};
+  const model = {protected:null, links:[], draft:null, selectedID:"", busy:false};
   function element(parent, tag, content = "", className = "") {
     const control = document.createElement(tag);
     if (className) control.className = className;
@@ -52,7 +52,8 @@ export function openPageProtection(pagePath, csrf, labels) {
   const heading = element(header, "div");
   element(heading, "h2", labels.link_title).id = "protection-title";
   element(heading, "small", pagePath);
-  const passwordLabel = element(controls, "label", labels.billing_password);
+  const passwordLabel = element(controls, "label");
+  const passwordCaption = element(passwordLabel, "span", labels.billing_password);
   const password = element(passwordLabel, "input");
   password.type = "password";
   password.autocomplete = "new-password";
@@ -62,6 +63,12 @@ export function openPageProtection(pagePath, csrf, labels) {
   const feedback = element(form, "p", "", "error");
   feedback.setAttribute("role", "status");
   const footer = element(controls, "footer");
+  const remove = button(footer, labels.menu_remove_password_protection, async () => {
+    if (!window.confirm(labels.confirm_remove_password_protection)) return;
+    await request("remove");
+    dialog.close();
+  }, "btn btn-outline-danger remove");
+  remove.hidden = true;
   button(footer, labels.tree_close, () => dialog.close());
   const save = element(footer, "button", labels.edit_save, "btn btn-primary");
   save.type = "submit";
@@ -98,8 +105,13 @@ export function openPageProtection(pagePath, csrf, labels) {
     const preview = await request("preview");
     model.draft = {ID:preview.id, Token:preview.token, Name:"", term:"forever"};
   }
+  function displayProtectionState() {
+    remove.hidden = !model.protected;
+    passwordCaption.textContent = model.protected ? labels.profile_new_password : labels.billing_password;
+  }
   async function loadLinks(selectedToken) {
     Object.assign(model, await request("show"));
+    displayProtectionState();
     if (selectedToken) model.selectedID = model.links.find(grant => grant.Token === selectedToken)?.ID || "";
     if (!model.links.some(active) && !model.draft) await newDraft();
     renderPanel();
@@ -277,15 +289,15 @@ export function openPageProtection(pagePath, csrf, labels) {
         renderCounts(archive, grant);
       }
     }
-    if (model.protected) {
-      button(panel, labels.menu_remove_password_protection, async () => {
-        if (!window.confirm(labels.confirm_remove_password_protection)) return;
-        await request("remove");
-        dialog.close();
-      }, "btn btn-outline-danger remove");
-    }
   }
   password.required = true;
   dialog.showModal();
   password.focus();
+  request("status").then(response => {
+    if (!dialog.open || model.protected !== null) return;
+    model.protected = response.protected;
+    displayProtectionState();
+  }).catch(error => {
+    if (dialog.open && model.protected === null) feedback.textContent = error.message;
+  });
 }

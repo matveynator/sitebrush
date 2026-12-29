@@ -30,7 +30,7 @@ footer { justify-content:flex-end; margin-top:18px; }
 .addresses,.archive { font-size:13px; overflow-wrap:anywhere; }
 .ip-list { display:flex; flex-wrap:wrap; gap:4px 12px; }
 .ip-list code { font-size:12px; }
-.remove { justify-self:start; }
+footer .remove { margin-inline-end:auto; }
 .error { color:var(--theme-destructive); }
 .error:not(:empty) { margin-top:12px; }
 [hidden] { display:none !important; }

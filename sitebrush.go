@@ -52108,6 +52108,15 @@ func (a *App) managePageLinks(w http.ResponseWriter, r *http.Request, domain, pa
 	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("Content-Type", "application/json")
+	if action == "status" {
+		var count int
+		if err := a.db.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM page_password_rules WHERE domain=? AND path=?`, domain, cleanPath(path)).Scan(&count); err != nil {
+			http.Error(w, "protection status unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]bool{"protected": count > 0})
+		return
+	}
 	if action == "addresses" {
 		id := r.PostFormValue("id")
 		var found int
@@ -53092,7 +53101,7 @@ func buildContextMenuScript(isAdmin bool, isServerManager bool, isFrozen bool, s
 		}
 		passwordActionEntry := "<li class='SiteBrushContextMenu'><button type='button' data-sitebrush-action='protect_password' class='SiteBrushContextMenuLink SiteBrushContextMenuButton'><img src='/p/static/lock.png' class='SiteBrushMenuIcon' alt=''>" + protectPasswordLabel + "</button></li>"
 		linkLabels := make(map[string]string)
-		for _, key := range strings.Fields("account_next_page domain_settings_inactive files_copied analytics_unique_visitors analytics_unique_visitors_hint edit_cancel link_token link_advanced link_name_hint link_add link_default link_pending link_rotate_hint link_term billing_password domain_settings_copy_link link_title link_recipient link_issue link_reissue link_revoke link_revoked link_forever link_visits tree_close edit_save files_access_days_placeholder billing_backup_token_expired menu_remove_password_protection confirm_remove_password_protection") {
+		for _, key := range strings.Fields("account_next_page domain_settings_inactive files_copied analytics_unique_visitors analytics_unique_visitors_hint edit_cancel link_token link_advanced link_name_hint link_add link_default link_pending link_rotate_hint link_term billing_password profile_new_password domain_settings_copy_link link_title link_recipient link_issue link_reissue link_revoke link_revoked link_forever link_visits tree_close edit_save files_access_days_placeholder billing_backup_token_expired menu_remove_password_protection confirm_remove_password_protection") {
 			linkLabels[key] = translations[key]
 		}
 		encodedLinkLabels, _ := json.Marshal(linkLabels)

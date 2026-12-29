@@ -41871,6 +41871,9 @@ func TestPageProtectionMenuWebSocket(t *testing.T) {
 		}
 		return response
 	}
+	if status := command("status", accountCSRF(req)); status["protected"] != false || len(status) != 1 {
+		t.Fatalf("unprotected page status: %v", status)
+	}
 	if command("protect", "wrong")["error"] == nil {
 		t.Fatal("missing CSRF validation")
 	}
@@ -41880,6 +41883,13 @@ func TestPageProtectionMenuWebSocket(t *testing.T) {
 	if listing := command("list", accountCSRF(req)); listing["protected"] != true || listing["token"] != nil {
 		t.Fatal("invalid link listing")
 	}
+	if status := command("status", accountCSRF(req)); status["protected"] != true || len(status) != 1 {
+		t.Fatalf("protected page status: %v", status)
+	}
+	if command("remove", accountCSRF(req))["error"] != nil || command("status", accountCSRF(req))["protected"] != false {
+		t.Fatal("page protection was not removed")
+	}
+
 }
 
 func TestPageLinkPanelAndBatchedVisitorCounts(t *testing.T) {
