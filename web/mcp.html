@@ -10,6 +10,11 @@
     main{max-width:860px;margin:auto;padding:28px 20px 56px}h1{line-height:1.2}section{background:#fff;border:1px solid #d8dee5;border-radius:12px;padding:20px;margin:20px 0}
     .connection-address{display:flex;gap:10px;flex-wrap:wrap}input{font:inherit;padding:10px;flex:1;min-width:180px}button,.action{font:inherit;padding:10px 14px;cursor:pointer}pre{overflow:auto;padding:12px;background:#eef1f5;border-radius:6px}a{color:#155fbb}li{margin:8px 0}code{overflow-wrap:anywhere}#copy-status{min-height:1.6em}
     @media(prefers-color-scheme:dark){body{background:#101820;color:#e8edf2}section{background:#19232e;border-color:#3c4958}input,button,pre{background:#243140;color:#e8edf2;border-color:#526278}a{color:#8fc6ff}}
+    .mcp-clients{display:grid;grid-template-columns:repeat(auto-fit,minmax(115px,1fr));gap:8px}
+    .mcp-clients a{display:flex;align-items:center;gap:8px;padding:8px;border:1px solid #8794a2;border-radius:8px;color:inherit;text-decoration:none;line-height:1.3}
+    .mcp-clients a:hover,.mcp-clients a:focus-visible{border-color:currentColor;text-decoration:underline}
+    .mcp-clients img{flex:none;padding:4px;background:white;border-radius:6px;object-fit:contain}
+    .mcp-guide{display:none}.mcp-guide:target{display:block}
   </style>
 </head>
 <body><main>
@@ -19,10 +24,10 @@
   <p>{{if eq .LanguageCode "ru"}}Это открытое демо: любой AI-клиент MCP может сразу читать, редактировать и публиковать сайт. Вход, токен и подтверждение владельца не нужны. Изменения общие для всех посетителей и автоматически сбрасываются. Не размещайте здесь личную информацию.{{else}}This is a public demo: any MCP client can immediately read, edit and publish the site. No sign-in, token or owner approval is required. Changes are shared by all visitors and reset automatically. Keep private information out of the demo.{{end}}</p>
   {{else if eq .LanguageCode "ru"}}
   <h1>Подключить AI-помощника</h1>
-  <p>Claude и другие системы могут читать и редактировать сайт через MCP. Вы входите в SiteBrush и выбираете разрешения; пароль аккаунта помощнику не передаётся.</p>
+  <p>Подключённые помощники могут читать и редактировать сайт через MCP. Вы входите в SiteBrush и выбираете разрешения; пароль аккаунта помощнику не передаётся.</p>
   {{else}}
   <h1>Connect an AI assistant</h1>
-  <p>Claude and other systems can read and edit your site using MCP. Sign in to SiteBrush to approve permissions; your account password is never shared with the assistant.</p>
+  <p>Connected assistants can read and edit your site using MCP. Sign in to SiteBrush to approve permissions; your account password is never shared with the assistant.</p>
   {{end}}
   <section>
     <h2>{{if eq .LanguageCode "ru"}}1. Скопируйте адрес подключения{{else}}1. Copy the connection URL{{end}}</h2>
@@ -32,18 +37,22 @@
   </section>
   <section>
     <h2>{{if eq .LanguageCode "ru"}}2. Выберите способ подключения{{else}}2. Choose your client{{end}}</h2>
-    <h3>Claude</h3>
-    {{if eq .LanguageCode "ru"}}
-    <ol><li>Откройте Claude → «Настроить» / Customize → «Подключения» / Connectors.</li><li>Добавьте собственное подключение / Add custom connector с названием SiteBrush и адресом выше.</li>{{if .PublicDemo}}<li>Нажмите «Подключить». Демо работает без авторизации.</li>{{else}}<li>Выберите вход через OAuth. При необходимости используйте автоматическую регистрацию OAuth-клиента.</li><li>Нажмите «Подключить», войдите в SiteBrush и подтвердите нужные разрешения.</li>{{end}}<li>Включите подключение SiteBrush в разговоре с Claude.</li></ol>
-    {{else}}
-    <ol><li>Open Claude → Customize → Connectors.</li><li>Add a custom connector named SiteBrush using the URL above.</li>{{if .PublicDemo}}<li>Connect. The demo needs no authorization.</li>{{else}}<li>Choose OAuth sign-in. If needed, select automatic OAuth client registration.</li><li>Connect, sign in to SiteBrush and approve the permissions you want to grant.</li>{{end}}<li>Enable the SiteBrush connector in your conversation.</li></ol>
+    <nav class="mcp-clients" aria-label="{{if eq .LanguageCode "ru"}}Совместимые системы{{else}}Compatible systems{{end}}">
+      {{range .Clients}}<a href="#guide-{{.ID}}"><img src="/p/static/mcp-{{.ID}}.svg" width="32" height="32" alt="">{{.Name}}</a>{{end}}
+    </nav>
+    {{range .Clients}}
+    <article class="mcp-guide" id="guide-{{.ID}}" tabindex="-1">
+      <h3>{{.Name}}</h3>
+      <p>{{if eq $.LanguageCode "ru"}}{{.Russian}}{{else}}{{.English}}{{end}}</p>
+      {{if or (eq .ID "cursor") (eq .ID "lm-studio")}}<pre><code>{"mcpServers":{"sitebrush":{"url":"{{$.MCPURL}}"}}}</code></pre>
+      {{else if eq .ID "gemini-cli"}}<pre><code>gemini mcp add --transport http sitebrush '{{$.MCPURL}}'</code></pre>
+      {{else if eq .ID "qwen-code"}}<pre><code>qwen mcp add --transport http sitebrush '{{$.MCPURL}}'</code></pre>
+      {{else}}<p>{{if eq $.LanguageCode "ru"}}Введите название SiteBrush и скопированный адрес MCP.{{else}}Enter SiteBrush as the name and paste the MCP URL.{{end}}</p>{{end}}
+      <p>{{if $.PublicDemo}}{{if eq $.LanguageCode "ru"}}Для демо выберите подключение без авторизации.{{else}}Connect to the demo without authentication.{{end}}{{else}}{{if eq $.LanguageCode "ru"}}Подключитесь через OAuth, войдите в SiteBrush и подтвердите разрешения.{{else}}Connect with OAuth, sign in to SiteBrush and approve access.{{end}}{{end}}</p>
+      {{if eq .ID "claude"}}<details><summary>Claude Code</summary><pre><code>claude mcp add --transport http sitebrush '{{$.MCPURL}}'</code></pre><p>{{if eq $.LanguageCode "ru"}}Откройте Claude Code и выберите SiteBrush в /mcp.{{else}}Open Claude Code and select SiteBrush in /mcp.{{end}}</p></details>{{end}}
+      <a href="{{.Docs}}" target="_blank" rel="noopener noreferrer">{{if eq $.LanguageCode "ru"}}Документация{{else}}Documentation{{end}} · {{.Name}}</a>
+    </article>
     {{end}}
-    <p><a href="https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp" target="_blank" rel="noopener noreferrer">{{if eq .LanguageCode "ru"}}Инструкция Claude{{else}}Claude instructions{{end}}</a></p>
-    <h3>Claude Code</h3>
-    <pre><code>claude mcp add --transport http sitebrush '{{.MCPURL}}'</code></pre>
-    <p>{{if eq .LanguageCode "ru"}}Затем запустите Claude Code, выполните <code>/mcp</code>, выберите SiteBrush{{if .PublicDemo}}. Авторизация не нужна{{else}} и пройдите авторизацию в браузере{{end}}.{{else}}Then start Claude Code, run <code>/mcp</code>, select SiteBrush{{if .PublicDemo}}. No authorization is needed{{else}} and complete browser authorization{{end}}.{{end}} <a href="https://code.claude.com/docs/en/mcp" target="_blank" rel="noopener noreferrer">Claude Code MCP</a></p>
-    <h3>{{if eq .LanguageCode "ru"}}Другие MCP-клиенты{{else}}Other MCP clients{{end}}</h3>
-    <p>{{if eq .LanguageCode "ru"}}Выберите удалённый сервер HTTP / Streamable HTTP, укажите адрес выше{{if .PublicDemo}} без авторизации{{else}} и авторизацию OAuth{{end}}.{{else}}Choose a remote HTTP / Streamable HTTP server, enter the URL above{{if .PublicDemo}} without authentication{{else}} and use OAuth authorization{{end}}.{{end}}</p>
   </section>
   <section>
     <h2>{{if eq .LanguageCode "ru"}}3. Дайте помощнику задание{{else}}3. Give your assistant a task{{end}}</h2>

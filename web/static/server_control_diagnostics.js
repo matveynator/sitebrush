@@ -60,14 +60,21 @@
     if (russian && incident.event === 'gmail-delivery') label = incident.active ? 'Почта в Gmail не доставляется' : 'Доставка в Gmail восстановлена';
     if (incident.event === 'smtp-spf') {
       label = russian ? 'Настройка DNS для почты не завершена' : 'Mail DNS setup is incomplete';
-      row.className = 'alert alert-warning';
+      if (incident.deferred) label = russian ? 'Проверка DNS отложена' : 'DNS check deferred';
+      else if (!incident.active) label = russian ? 'Почтовый DNS настроен' : 'Mail DNS is ready';
+      row.className = 'alert alert-' + (incident.deferred ? 'secondary' : incident.active ? 'warning' : 'success');
     }
     if (incident.event === 'smtp-source') label = russian ? 'Проверка SPF отправителя' : 'Sender SPF check';
     if (incident.event === 'mail-recipient') label = russian ? 'Домен получателя' : 'Recipient domain';
-    title.textContent = new Date(incident.lastSeen || incident.updated).toLocaleString() + ' · ' + label;
+    title.textContent = new Date(incident.event === 'smtp-spf' ? incident.updated : incident.lastSeen || incident.updated).toLocaleString() + ' · ' + label;
     const detail = document.createElement('p');
     detail.textContent = incident.detail + ' · ' + incident.id;
     row.append(title, detail);
+    if (incident.deferred && incident.lastReliable) {
+      const last = document.createElement('p');
+      last.textContent = (russian ? 'Последний результат DNS · ' : 'Last DNS result · ') + new Date(incident.lastReliable).toLocaleString();
+      row.append(last);
+    }
     if (incident.count) {
       const summary = document.createElement('p');
       summary.textContent = (incident.event === 'smtp-spf' ? (russian ? 'Проверок ' : 'Checks ') : (russian ? 'Срабатываний ' : 'Occurrences ')) + incident.count +
@@ -86,7 +93,17 @@
       days.append(byDay);
       row.append(days);
     }
-    if (incident.active && !incident.closedAt) renderIncidentHelp(row, incident);
+    if (incident.event === 'smtp-spf' && !incident.deferred) {
+      const completed = (incident.mailIPs || []).filter(address => !(incident.ptrIssues || []).some(issue => issue.startsWith(address + ' '))).map(address => 'PTR ↔ A/AAAA · ' + address);
+      if (incident.spfReady) completed.unshift('SPF');
+      completed.forEach(check => {
+        const line = document.createElement('p');
+        line.className = 'text-success';
+        line.textContent = '✓ ' + check;
+        row.append(line);
+      });
+    }
+    if (incident.active && !incident.deferred && !incident.closedAt) renderIncidentHelp(row, incident);
     if (incident.reviewedBy) {
       const review = document.createElement('small');
       review.textContent = (russian ? 'Просмотрено ' : 'Reviewed ') + incident.reviewedBy + ' · ' + new Date(incident.reviewedAt).toLocaleString();
@@ -130,7 +147,7 @@
       hint.textContent = incident.detail.endsWith(' · Recipient domain is invalid or reserved')
         ? (russian ? 'Адрес получателя отклонён до подключения к почтовому серверу. Проверьте email в почтовом журнале.' : 'The recipient address was rejected before connecting to a mail server. Check the email in the mail journal.')
         : (russian ? 'Проверьте адрес получателя и MX или A/AAAA его домена. Для предупреждений о диске проверьте email владельца установки.' : 'Check the recipient address and its MX or A/AAAA records. For disk alerts, check the installation owner’s email.');
-    } else if (incident.event === 'smtp-spf') {
+    } else if (incident.event === 'smtp-spf' && !incident.spfReady) {
       hint.textContent = incident.spfNeedsMerge
         ? (russian ? 'Объедините запись ниже с правилами других отправителей. В DNS должна остаться одна запись SPF.' : 'Merge this record with rules for other senders. Publish one SPF record.')
         : (russian ? 'Обновите единственную запись SPF у DNS-провайдера.' : 'Update the single SPF record at your DNS provider.');
@@ -138,7 +155,7 @@
     if (incident.event === 'gmail-delivery') hint.textContent = mailDeliveryHelp(incident.detail, russian);
     if (hint.textContent) row.append(hint);
     if (incident.event !== 'smtp-spf') return;
-    const addresses = incident.mailIPs || [];
+    const addresses = (incident.mailIPs || []).filter(address => (incident.ptrIssues || []).some(issue => issue.startsWith(address + ' ')));
     if (addresses.length) {
       const ptrHelp = document.createElement('p');
       ptrHelp.textContent = russian ? 'У провайдера IP задайте PTR для каждого адреса на главное имя сервера.' : 'At your IP provider, set the PTR of each address to the main server hostname.';
@@ -159,7 +176,7 @@
       observed.append(heading, issues);
       row.append(observed);
     }
-    if (!incident.spf) return;
+    if (!incident.spf || incident.spfReady) return;
     // TXT character strings are concatenated by the resolver without any separator.
     const quotedSPF = (incident.spf.match(/.{1,255}/g) || []).map(part => JSON.stringify(part)).join(' ');
     const label = document.createElement('label');
@@ -251,13 +268,13 @@
       return incident.event === 'smtp-spf' || (incident.event === 'smtp-source' && incident.code === 'rdns');
     }
     const critical = entries.filter(function needsAttention(incident) { return !incident.closedAt && !mailDNSConfiguration(incident) && (incident.active || !incident.reviewedBy); });
-    const reviewed = entries.filter(function isHistory(incident) { return incident.closedAt || (!mailDNSConfiguration(incident) && !incident.active && incident.reviewedBy); });
+    const reviewed = entries.filter(function isHistory(incident) { return (incident.closedAt && incident.closedBy !== 'SiteBrush') || (!mailDNSConfiguration(incident) && !incident.active && incident.reviewedBy); });
     banner.hidden = critical.length === 0;
     incidents.replaceChildren(...critical.map(incidentRow));
     history.hidden = reviewed.length === 0;
     history.querySelector('ul').replaceChildren(...reviewed.map(incidentRow));
     const mailEntries = [
-      ...entries.filter(function incompleteMailDNS(incident) { return incident.event === 'smtp-spf' && incident.active && !incident.closedAt; }),
+      ...entries.filter(function incompleteMailDNS(incident) { return incident.event === 'smtp-spf' && (!incident.closedAt || incident.closedBy === 'SiteBrush'); }),
       ...critical.filter(function isMailIncident(incident) { return incident.event === 'smtp-source' || incident.event === 'gmail-delivery' || incident.event === 'mail-recipient'; })
     ];
     mailPanels.forEach(function renderMailIncidents(mailPanel) {
