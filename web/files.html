@@ -201,6 +201,7 @@
               <div class="file-link-row">
                 <input type="checkbox" name="name" value="{{.Name}}" form="selectedFilesForm" data-select-file aria-label="{{.Name}}">
                 <a class="file-name-link" href="{{.AssetPath}}" title="{{.Name}}{{if .PagePath}} · {{index $.T "files_uri_label"}} {{.PagePath}}{{end}}">{{.Name}}</a>
+                {{if .PasswordProtected}}<img width="16" height="16" src="/p/static/lock.png" alt="{{index $.T "files_access_page_password"}}" title="{{index $.T "files_access_page_password"}}">{{end}}
                 {{if .IsFavicon}}<span class="badge text-bg-primary">favicon</span>{{end}}
                 <input type="hidden" data-full-link data-asset-path="{{.AssetPath}}">
                 <button class="btn btn-outline-secondary btn-sm file-icon-button" type="button" data-copy-target="full" title="{{index $.T "files_copy"}}" aria-label="{{index $.T "files_copy"}}"><img src="/p/static/copy.png" alt=""></button>

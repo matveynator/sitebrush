@@ -4440,6 +4440,7 @@ type revisionPageText struct {
 }
 
 type ManagedFile struct {
+	PasswordProtected bool
 	ProtectedPagePath string
 	Name              string
 	Size              int64
@@ -19187,22 +19188,22 @@ func (a *App) mcpRequestTrace(w http.ResponseWriter, r *http.Request, domain, en
 }
 
 type mcpClientGuide struct {
-	ID, Name, Russian, English, Docs string
+	ID, Icon, Name, Russian, English, Docs string
 }
 
 func mcpClientGuides() []mcpClientGuide {
 	return []mcpClientGuide{
-		{"chatgpt", "ChatGPT", "В ChatGPT откройте Plugins → «+» → Add custom MCP server. Возможность подключения зависит от тарифа и прав в рабочем пространстве.", "In ChatGPT open Plugins → + → Add custom MCP server. Availability depends on your plan and workspace permissions.", "https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt"},
-		{"claude", "Claude", "В Claude откройте Customize → Connectors → Add custom connector.", "In Claude open Customize → Connectors → Add custom connector.", "https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp"},
-		{"grok", "Grok", "В Grok откройте Connectors → New Connector → Custom.", "In Grok open Connectors → New Connector → Custom.", "https://docs.x.ai/grok/connectors"},
-		{"cursor", "Cursor", "Откройте настройки Cursor → Tools & MCP и добавьте сервер в mcp.json по образцу ниже.", "Open Cursor settings → Tools & MCP and add the server to mcp.json as shown below.", "https://prod.cursor.com/help/customization/mcp"},
-		{"copilot", "GitHub Copilot / VS Code", "В палитре команд VS Code выполните MCP: Add Server и выберите HTTP. Затем включите инструменты SiteBrush в режиме Agent.", "In the VS Code Command Palette run MCP: Add Server and choose HTTP. Enable the SiteBrush tools in Agent mode.", "https://code.visualstudio.com/docs/agent-customization/mcp-servers"},
-		{"gemini-cli", "Gemini CLI", "Выполните команду в терминале и откройте /mcp в Gemini CLI.", "Run the command in your terminal, then open /mcp in Gemini CLI.", "https://github.com/google-gemini/gemini-cli/blob/main/docs/tools/mcp-server.md"},
-		{"qwen-code", "Qwen Code", "Выполните команду в терминале и откройте /mcp в Qwen Code.", "Run the command in your terminal, then open /mcp in Qwen Code.", "https://qwenlm.github.io/qwen-code-docs/ru/users/features/mcp/"},
-		{"kimi-code", "Kimi Code", "В Kimi Code откройте /mcp-config и добавьте удалённый HTTP-сервер.", "In Kimi Code open /mcp-config and add a remote HTTP server.", "https://moonshotai.github.io/kimi-code/en/customization/mcp.html"},
-		{"jan", "Jan", "В Jan откройте Settings → MCP Servers → Add и выберите HTTP.", "In Jan open Settings → MCP Servers → Add and select HTTP.", "https://docs.jan.ai/desktop/integrations/mcp-servers"},
-		{"lm-studio", "LM Studio", "В LM Studio откройте настройки MCP и добавьте сервер в mcp.json по образцу ниже.", "In LM Studio open the MCP settings and add the server to mcp.json as shown below.", "https://lmstudio.ai/docs/integrations/mcp-remote"},
-		{"open-webui", "Open WebUI", "В панели администратора откройте Settings → External Tools и добавьте сервер MCP (Streamable HTTP).", "In the Admin Panel open Settings → External Tools and add an MCP (Streamable HTTP) server.", "https://docs.openwebui.com/features/extensibility/mcp/"},
+		{"chatgpt", "chatgpt", "ChatGPT", "В ChatGPT откройте Plugins → «+» → Add custom MCP server. Возможность подключения зависит от тарифа и прав в рабочем пространстве.", "In ChatGPT open Plugins → + → Add custom MCP server. Availability depends on your plan and workspace permissions.", "https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt"},
+		{"claude", "claude", "Claude", "В Claude откройте Customize → Connectors → Add custom connector.", "In Claude open Customize → Connectors → Add custom connector.", "https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp"},
+		{"grok", "grok", "Grok", "В Grok откройте Connectors → New Connector → Custom.", "In Grok open Connectors → New Connector → Custom.", "https://docs.x.ai/grok/connectors"},
+		{"cursor", "cursor", "Cursor", "Откройте настройки Cursor → Tools & MCP и добавьте сервер в mcp.json по образцу ниже.", "Open Cursor settings → Tools & MCP and add the server to mcp.json as shown below.", "https://prod.cursor.com/help/customization/mcp"},
+		{"copilot", "copilot", "GitHub Copilot / VS Code", "В палитре команд VS Code выполните MCP: Add Server и выберите HTTP. Затем включите инструменты SiteBrush в режиме Agent.", "In the VS Code Command Palette run MCP: Add Server and choose HTTP. Enable the SiteBrush tools in Agent mode.", "https://code.visualstudio.com/docs/agent-customization/mcp-servers"},
+		{"gemini-cli", "gemini", "Gemini CLI", "Выполните команду в терминале и откройте /mcp в Gemini CLI.", "Run the command in your terminal, then open /mcp in Gemini CLI.", "https://github.com/google-gemini/gemini-cli/blob/main/docs/tools/mcp-server.md"},
+		{"qwen-code", "qwen", "Qwen Code", "Выполните команду в терминале и откройте /mcp в Qwen Code.", "Run the command in your terminal, then open /mcp in Qwen Code.", "https://qwenlm.github.io/qwen-code-docs/ru/users/features/mcp/"},
+		{"kimi-code", "kimi", "Kimi Code", "В Kimi Code откройте /mcp-config и добавьте удалённый HTTP-сервер.", "In Kimi Code open /mcp-config and add a remote HTTP server.", "https://moonshotai.github.io/kimi-code/en/customization/mcp.html"},
+		{"jan", "jan", "Jan", "В Jan откройте Settings → MCP Servers → Add и выберите HTTP.", "In Jan open Settings → MCP Servers → Add and select HTTP.", "https://docs.jan.ai/desktop/integrations/mcp-servers"},
+		{"lm-studio", "lmstudio", "LM Studio", "В LM Studio откройте настройки MCP и добавьте сервер в mcp.json по образцу ниже.", "In LM Studio open the MCP settings and add the server to mcp.json as shown below.", "https://lmstudio.ai/docs/integrations/mcp-remote"},
+		{"open-webui", "openwebui", "Open WebUI", "В панели администратора откройте Settings → External Tools и добавьте сервер MCP (Streamable HTTP).", "In the Admin Panel open Settings → External Tools and add an MCP (Streamable HTTP) server.", "https://docs.openwebui.com/features/extensibility/mcp/"},
 	}
 }
 
@@ -25004,7 +25005,7 @@ type pageMoveProtection struct {
 	mounts        []string
 }
 
-func readMovePasswordRules(ctx context.Context, db sqlExecutor, domain string) ([]PagePasswordRule, error) {
+func readPagePasswordRules(ctx context.Context, db sqlExecutor, domain string) ([]PagePasswordRule, error) {
 	rows, err := db.QueryContext(ctx, `SELECT path,password_hash FROM page_password_rules WHERE domain=? ORDER BY path`, domain)
 	if err != nil {
 		return nil, err
@@ -25041,7 +25042,7 @@ func preparePageMoveProtection(ctx context.Context, tx *sql.Tx, domain string, m
 		return plan, err
 	}
 	var err error
-	plan.before, err = readMovePasswordRules(ctx, tx, domain)
+	plan.before, err = readPagePasswordRules(ctx, tx, domain)
 	if err != nil {
 		return plan, err
 	}
@@ -25118,7 +25119,7 @@ func finishPageMoveProtection(ctx context.Context, tx *sql.Tx, domain string, mo
 }
 
 func (plan pageMoveProtection) validateRules(ctx context.Context, tx *sql.Tx, domain string, move pageTreeMove, recovering bool) error {
-	rules, err := readMovePasswordRules(ctx, tx, domain)
+	rules, err := readPagePasswordRules(ctx, tx, domain)
 	if err != nil {
 		return err
 	}
@@ -25146,7 +25147,7 @@ func (plan pageMoveProtection) validateRules(ctx context.Context, tx *sql.Tx, do
 }
 
 func (a *App) writeMovePasswordPrefixes(ctx context.Context, db sqlExecutor, domain string) error {
-	rules, err := readMovePasswordRules(ctx, db, domain)
+	rules, err := readPagePasswordRules(ctx, db, domain)
 	if err != nil {
 		return err
 	}
@@ -47600,6 +47601,18 @@ func (a *App) filesPage(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "File access rules unavailable", http.StatusInternalServerError)
 		return
 	}
+	passwordRules, err := readPagePasswordRules(r.Context(), a.db, domain)
+	if err != nil {
+		http.Error(w, "File protection unavailable", http.StatusInternalServerError)
+		return
+	}
+	protectedPage := func(page string) bool {
+		if page == "" {
+			return false
+		}
+		_, protected := dirprotect.FindBestRule(domain, page, passwordRules)
+		return protected
+	}
 	for index := range fileList {
 		accessRule := accessRulesByName[fileList[index].Name]
 		if strings.TrimSpace(accessRule.AccessMode) == "" {
@@ -47607,6 +47620,7 @@ func (a *App) filesPage(w http.ResponseWriter, r *http.Request) {
 		}
 		fileList[index].AssetPath = "/p/" + fileList[index].Name
 		fileList[index].ProtectedPagePath = accessRule.ProtectedPagePath
+		fileList[index].PasswordProtected = accessRule.AccessMode == "page_password" || protectedPage(fileList[index].PagePath) || slices.ContainsFunc(fileList[index].UsedByPaths, protectedPage)
 		fileList[index].AccessMode = accessRule.AccessMode
 		fileList[index].InlinePreview = fileList[index].InlinePreview && accessRule.AccessMode == "public"
 		fileList[index].Token = accessRule.Token
@@ -53715,7 +53729,7 @@ func buildContextMenuScript(isAdmin bool, isServerManager bool, isFrozen bool, s
         if (!treeResponse.ok) { throw new Error("tree request failed"); }
         return treeResponse.json();
       })
-      .then(function renderTree(treeData) { renderSiteTree(contentElement, treeData); })
+      .then(function renderTree(treeData) { renderSiteTree(contentElement, treeData, "` + template.JSEscapeString(translationOrDefault(translations, "files_access_page_password", "Section password")) + `"); })
       .catch(function showTreeError() { contentElement.textContent = "` + treeLoadErrorLabel + `"; });
   }
   window.__sitebrushAdminMenuLoaded = true;
@@ -54216,6 +54230,7 @@ func contextMenuStylesAndHelpers() string {
 .SiteBrushTreeList{list-style:none;margin:0;padding-left:16px}
 .SiteBrushTreeLink{color:#1f3f6f;text-decoration:none;font-size:14px;line-height:1.6}
 .SiteBrushTreeLink:link,.SiteBrushTreeLink:visited,.SiteBrushTreeLink:active,.SiteBrushTreeLink:hover{color:#1f3f6f;text-decoration:none}
+.SiteBrushTreeLock{margin-inline-start:6px;vertical-align:middle;object-fit:contain}
 .SiteBrushTreeCurrent{font-weight:700;text-decoration:underline}
 @media (pointer: coarse), (max-width: 820px){
   .SiteBrushMenuBox{right:auto;min-width:min(220px,calc(100vw - 12px));max-width:calc(100vw - 12px);max-height:calc(100vh - 12px);border-radius:7px;padding:1px;-webkit-overflow-scrolling:touch}
@@ -54541,9 +54556,10 @@ function buildSiteTreeStateFromPaths(pagePathList, currentPagePath) {
   rootNode.currentPath = currentPagePath;
   return rootNode;
 }
-function renderSiteTree(hostElement, treeData) {
+function renderSiteTree(hostElement, treeData, passwordLabel) {
   hostElement.textContent = "";
   const treeState = buildSiteTreeStateFromPaths(treeData.paths || [], treeData.current_path || "/");
+  const protectedPaths = new Set(treeData.protected_paths || []);
   const branchRootList = document.createElement("ul");
   branchRootList.className = "SiteBrushTreeList";
   hostElement.appendChild(branchRootList);
@@ -54554,6 +54570,16 @@ function renderSiteTree(hostElement, treeData) {
     branchLinkElement.href = branchNode.fullPath;
     branchLinkElement.textContent = branchNode.fullPath;
     if (branchNode.fullPath === treeState.currentPath) { branchLinkElement.classList.add("SiteBrushTreeCurrent"); }
+    if (protectedPaths.has(branchNode.fullPath)) {
+      const lock = document.createElement("img");
+      lock.src = "/p/static/lock.png";
+      lock.width = 16;
+      lock.height = 16;
+      lock.alt = passwordLabel;
+      lock.title = lock.alt;
+      lock.className = "SiteBrushTreeLock";
+      branchLinkElement.appendChild(lock);
+    }
     branchListItemElement.appendChild(branchLinkElement);
     parentListElement.appendChild(branchListItemElement);
     if (branchNode.childList.length === 0) { return; }
@@ -63704,6 +63730,11 @@ func (a *App) siteTreeJSON(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	domain := a.siteDomain(r.Context(), r)
+	rules, err := readPagePasswordRules(r.Context(), a.db, domain)
+	if err != nil {
+		http.Error(w, "Site protection unavailable", http.StatusInternalServerError)
+		return
+	}
 	pageRows, err := a.db.QueryContext(r.Context(), `SELECT path FROM pages WHERE domain=? ORDER BY path ASC`, domain)
 	if err != nil {
 		http.Error(w, "failed to read site tree", http.StatusInternalServerError)
@@ -63718,8 +63749,33 @@ func (a *App) siteTreeJSON(w http.ResponseWriter, r *http.Request) {
 		}
 		pathList = append(pathList, pagePath)
 	}
+	if err := pageRows.Err(); err != nil {
+		http.Error(w, "Site tree unavailable", http.StatusInternalServerError)
+		return
+	}
+	var protectedPaths []string
+	seenPaths := make(map[string]bool)
+	for _, page := range pathList {
+		for node := page; node != "" && !seenPaths[node]; {
+			seenPaths[node] = true
+			if _, protected := dirprotect.FindBestRule(domain, node, rules); protected {
+				protectedPaths = append(protectedPaths, node)
+			}
+			if node == "/" {
+				break
+			}
+			if strings.HasSuffix(node, "/") {
+				node = strings.TrimSuffix(node, "/")
+			} else {
+				node = path.Dir(node)
+				if node == "." {
+					break
+				}
+			}
+		}
+	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"current_path": requestedReturnPath(r), "paths": pathList})
+	_ = json.NewEncoder(w).Encode(map[string]any{"current_path": requestedReturnPath(r), "paths": pathList, "protected_paths": protectedPaths})
 }
 
 func (a *App) setDomainFrozenState(ctx context.Context, domain string, frozenState int) (resultErr error) {

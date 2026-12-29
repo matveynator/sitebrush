@@ -13,7 +13,7 @@
     .mcp-clients{display:grid;grid-template-columns:repeat(auto-fit,minmax(115px,1fr));gap:8px}
     .mcp-clients a{display:flex;align-items:center;gap:8px;padding:8px;border:1px solid #8794a2;border-radius:8px;color:inherit;text-decoration:none;line-height:1.3}
     .mcp-clients a:hover,.mcp-clients a:focus-visible{border-color:currentColor;text-decoration:underline}
-    .mcp-clients img{flex:none;padding:4px;background:white;border-radius:6px;object-fit:contain}
+    .mcp-clients img{flex:none;box-sizing:border-box;padding:5px;background:#242a33;border:1px solid #596374;border-radius:8px;object-fit:contain}
     .mcp-guide{display:none}.mcp-guide:target{display:block}
   </style>
 </head>
@@ -38,7 +38,7 @@
   <section>
     <h2>{{if eq .LanguageCode "ru"}}2. Выберите способ подключения{{else}}2. Choose your client{{end}}</h2>
     <nav class="mcp-clients" aria-label="{{if eq .LanguageCode "ru"}}Совместимые системы{{else}}Compatible systems{{end}}">
-      {{range .Clients}}<a href="#guide-{{.ID}}"><img src="/p/static/mcp-{{.ID}}.svg" width="32" height="32" alt="">{{.Name}}</a>{{end}}
+      {{range .Clients}}<a href="#guide-{{.ID}}"><img src="/p/static/ai-icons/{{.Icon}}.svg" width="32" height="32" alt="">{{.Name}}</a>{{end}}
     </nav>
     {{range .Clients}}
     <article class="mcp-guide" id="guide-{{.ID}}" tabindex="-1">
